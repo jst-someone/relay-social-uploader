@@ -141,7 +141,7 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 
 1. Push this repo to GitHub.
 2. Create a **New Web Service** on Render:
-   - **Build Command:** `npm ci && npm run build`
+   - **Build Command:** `npm ci --include=dev && npm run build` *(required when `NODE_ENV=production` is set so `vite` and `typescript` install)*
    - **Start Command:** `npm start`
    - **Health Check Path:** `/healthz`
 3. Add all variables from `.env.example`.
