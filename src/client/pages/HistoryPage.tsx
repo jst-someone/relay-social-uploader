@@ -1,0 +1,263 @@
+import { useEffect, useMemo, useState } from "react";
+import {
+  Search,
+  Film,
+  Trash2,
+  ArrowUpRight,
+  HardDrive,
+  RefreshCw,
+  CalendarClock
+} from "lucide-react";
+import type { PostStatus, VideoDTO } from "../../shared/types";
+import { formatBytes, formatDuration, PLATFORM_LABELS } from "../../shared/validation";
+import { api } from "../api";
+import { PlatformIcon } from "../components/Icons";
+import { StatusBadge } from "../components/StatusBadge";
+import { useToast } from "../components/Toast";
+
+type FilterKey = "all" | "active" | "published" | "draft_sent" | "scheduled" | "issues";
+
+export function HistoryPage({
+  onOpenVideo,
+  onNewUpload
+}: {
+  onOpenVideo: (videoId: string) => void;
+  onNewUpload: () => void;
+}) {
+  const { notify } = useToast();
+  const [videos, setVideos] = useState<VideoDTO[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [search, setSearch] = useState("");
+  const [filter, setFilter] = useState<FilterKey>("all");
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+
+  const load = async () => {
+    setLoading(true);
+    try {
+      const res = await api.listVideos(100);
+      setVideos(res.videos);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to load history.", "error");
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  useEffect(() => {
+    void load();
+  }, []);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return videos.filter((v) => {
+      if (q) {
+        const hay = `${v.title ?? ""} ${v.originalFilename}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      if (filter === "all") return true;
+      const statuses = v.posts.map((p) => p.status);
+      if (filter === "active")
+        return statuses.some((s) => s === "queued" || s === "uploading" || s === "processing");
+      if (filter === "published") return statuses.includes("published");
+      if (filter === "draft_sent") return statuses.includes("draft_sent");
+      if (filter === "scheduled") return statuses.includes("scheduled");
+      if (filter === "issues")
+        return statuses.some((s) => s === "failed" || s === "needs_check");
+      return true;
+    });
+  }, [videos, search, filter]);
+
+  const handleDelete = async (v: VideoDTO) => {
+    if (!confirm(`Delete "${v.title || v.originalFilename}" from history and remove its R2 media?`)) {
+      return;
+    }
+    setDeletingId(v.id);
+    try {
+      await api.deleteVideo(v.id);
+      setVideos((prev) => prev.filter((item) => item.id !== v.id));
+      notify("Video deleted.", "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Delete failed.", "error");
+    } finally {
+      setDeletingId(null);
+    }
+  };
+
+  const cleanupSummary = (v: VideoDTO): string => {
+    if (v.r2DeletedAt) return `Cleaned ${new Date(v.r2DeletedAt).toLocaleDateString()}`;
+    if (v.cleanupEligibleAt) {
+      return `Auto-cleans ${new Date(v.cleanupEligibleAt).toLocaleDateString()}`;
+    }
+    const hasRisk = v.posts.some((p) => p.status === "failed" || p.status === "needs_check" || p.status === "scheduled");
+    if (hasRisk) return "Kept in R2 (pending/failed)";
+    return "Stored in R2";
+  };
+
+  return (
+    <div className="mx-auto max-w-5xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">History</h1>
+          <p className="mt-1 text-sm text-ink-secondary">
+            Every uploaded video, its per-platform publish status, and R2 storage retention.
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={load} className="studio-btn-secondary text-xs">
+            <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
+            Refresh
+          </button>
+          <button type="button" onClick={onNewUpload} className="studio-btn-primary text-xs">
+            New upload
+          </button>
+        </div>
+      </div>
+
+      {/* Filters */}
+      <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
+        <div className="relative flex-1 max-w-sm">
+          <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+          <input
+            type="text"
+            value={search}
+            onChange={(e) => setSearch(e.target.value)}
+            placeholder="Search title or filename..."
+            className="studio-input pl-9"
+          />
+        </div>
+        <div className="flex flex-wrap gap-1 rounded-lg border border-border bg-surface p-1">
+          {(
+            [
+              ["all", "All"],
+              ["active", "In progress"],
+              ["published", "Published"],
+              ["draft_sent", "Drafts"],
+              ["scheduled", "Scheduled"],
+              ["issues", "Needs action"]
+            ] as Array<[FilterKey, string]>
+          ).map(([key, label]) => (
+            <button
+              key={key}
+              type="button"
+              onClick={() => setFilter(key)}
+              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                filter === key
+                  ? "bg-accent text-accent-ink"
+                  : "text-ink-secondary hover:bg-surface-muted hover:text-ink"
+              }`}
+            >
+              {label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {loading ? (
+        <div className="studio-card p-12 text-center text-sm text-ink-muted">Loading uploads...</div>
+      ) : filtered.length === 0 ? (
+        <div className="studio-card p-12 text-center space-y-3">
+          <Film className="mx-auto h-8 w-8 text-ink-muted" />
+          <p className="text-sm font-medium text-ink">
+            {videos.length === 0 ? "No uploads yet" : "No videos match this filter"}
+          </p>
+          <p className="text-xs text-ink-muted">
+            {videos.length === 0
+              ? "Upload your first video to publish across YouTube, Instagram, Facebook, and TikTok."
+              : "Try clearing your search or switching status tabs."}
+          </p>
+        </div>
+      ) : (
+        <div className="space-y-3">
+          {filtered.map((video) => (
+            <div
+              key={video.id}
+              className="studio-card group flex flex-col md:flex-row md:items-center gap-4 p-4 transition-colors hover:border-border-strong"
+            >
+              <button
+                type="button"
+                onClick={() => onOpenVideo(video.id)}
+                className="flex items-start gap-3.5 text-left flex-1 min-w-0"
+              >
+                <div className="relative h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-border bg-surface-muted flex items-center justify-center">
+                  {video.coverUrl ? (
+                    <img src={video.coverUrl} alt="" className="h-full w-full object-cover" />
+                  ) : (
+                    <Film className="h-5 w-5 text-ink-muted" />
+                  )}
+                  {video.durationSec != null && (
+                    <span className="absolute bottom-1 right-1 rounded bg-black/75 px-1 font-mono text-[9px] text-white">
+                      {formatDuration(video.durationSec)}
+                    </span>
+                  )}
+                </div>
+
+                <div className="min-w-0 flex-1 space-y-1.5">
+                  <div className="flex items-center gap-2">
+                    <h3 className="truncate text-sm font-semibold text-ink group-hover:underline">
+                      {video.title || video.originalFilename}
+                    </h3>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[11px] text-ink-muted">
+                    <span>{formatBytes(video.sizeBytes)}</span>
+                    {video.width && video.height && (
+                      <span>
+                        {video.width}×{video.height}
+                      </span>
+                    )}
+                    <span>{new Date(video.createdAt).toLocaleString()}</span>
+                    <span className="inline-flex items-center gap-1">
+                      <HardDrive className="h-3 w-3" />
+                      {cleanupSummary(video)}
+                    </span>
+                  </div>
+
+                  <div className="flex flex-wrap gap-1.5 pt-1">
+                    {video.posts.length === 0 ? (
+                      <span className="rounded-full border border-border bg-surface-muted px-2 py-0.5 text-[11px] text-ink-muted">
+                        Not published yet
+                      </span>
+                    ) : (
+                      video.posts.map((post) => (
+                        <div
+                          key={post.id}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5"
+                          title={PLATFORM_LABELS[post.platform]}
+                        >
+                          <PlatformIcon platform={post.platform} className="h-3.5 w-3.5" />
+                          <StatusBadge status={post.status as PostStatus} compact />
+                          {post.scheduledFor && post.status === "scheduled" && (
+                            <CalendarClock className="mr-1 h-3 w-3 text-indigo-400" />
+                          )}
+                        </div>
+                      ))
+                    )}
+                  </div>
+                </div>
+              </button>
+
+              <div className="flex items-center gap-2 md:self-center self-end">
+                <button
+                  type="button"
+                  onClick={() => onOpenVideo(video.id)}
+                  className="studio-btn-secondary py-1.5 px-3 text-xs"
+                >
+                  Details
+                  <ArrowUpRight className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  disabled={deletingId === video.id}
+                  onClick={() => handleDelete(video)}
+                  className="studio-btn-ghost p-2 text-rose-500 hover:bg-rose-500/10"
+                  title="Delete video"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+        </div>
+      )}
+    </div>
+  );
+}

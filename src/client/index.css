@@ -1,0 +1,124 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: light;
+  --bg-canvas: #f5f5f3;
+  --bg-surface: #ffffff;
+  --bg-elevated: #fafaf8;
+  --bg-muted: #eeeeea;
+  --border-subtle: #e2e2dd;
+  --border-strong: #c9c9c2;
+  --text-primary: #111214;
+  --text-secondary: #535862;
+  --text-muted: #7f8591;
+  --accent: #111214;
+  --accent-ink: #ffffff;
+}
+
+html.dark {
+  color-scheme: dark;
+  --bg-canvas: #0d0e10;
+  --bg-surface: #14161a;
+  --bg-elevated: #1b1e23;
+  --bg-muted: #22262c;
+  --border-subtle: #252931;
+  --border-strong: #343944;
+  --text-primary: #f3f4f6;
+  --text-secondary: #a2a9b5;
+  --text-muted: #6f7785;
+  --accent: #f3f4f6;
+  --accent-ink: #0d0e10;
+}
+
+@layer base {
+  * {
+    border-color: var(--border-subtle);
+  }
+
+  body {
+    font-family: "Inter", system-ui, -apple-system, sans-serif;
+    background-color: var(--bg-canvas);
+    color: var(--text-primary);
+    -webkit-font-smoothing: antialiased;
+  }
+
+  button,
+  input,
+  textarea,
+  select {
+    font-family: inherit;
+  }
+}
+
+@layer components {
+  .studio-card {
+    @apply rounded-xl border border-border bg-surface shadow-card;
+  }
+
+  .studio-input {
+    @apply w-full rounded-lg border border-border bg-surface-elevated px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-border-strong focus:outline-none focus:ring-2 focus:ring-neutral-500/20;
+  }
+
+  .studio-label {
+    @apply block text-xs font-medium tracking-wide text-ink-secondary;
+  }
+
+  .studio-btn-primary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-accent-ink transition-all hover:opacity-90 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .studio-btn-secondary {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-surface-elevated px-3.5 py-2 text-sm font-medium text-ink transition-colors hover:border-border-strong hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45;
+  }
+
+  .studio-btn-ghost {
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:opacity-45;
+  }
+}
+
+/* Custom sleek scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 999px;
+}
+::-webkit-scrollbar-thumb:hover {
+  background: var(--text-muted);
+}
+
+/* Custom range scrubber */
+input[type="range"].studio-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 6px;
+  border-radius: 999px;
+  background: var(--bg-muted);
+  outline: none;
+}
+input[type="range"].studio-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid var(--bg-surface);
+  cursor: pointer;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+}
+input[type="range"].studio-range::-moz-range-thumb {
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--accent);
+  border: 2px solid var(--bg-surface);
+  cursor: pointer;
+}

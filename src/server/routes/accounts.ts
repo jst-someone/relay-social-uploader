@@ -1,0 +1,103 @@
+import { Router } from "express";
+import { config } from "../config.js";
+import { decryptToken } from "../crypto.js";
+import { query } from "../db.js";
+import { requireAuth } from "../auth.js";
+import { revokeGoogleToken } from "../providers/youtube.js";
+import { queryTikTokCreatorInfo } from "../providers/tiktok.js";
+import { getValidToken } from "../tokens.js";
+import type { SocialAccountDTO } from "../../shared/types.js";
+
+export const accountsRouter = Router();
+
+accountsRouter.use(requireAuth);
+
+interface AccountDbRow {
+  id: string;
+  platform: SocialAccountDTO["platform"];
+  platform_account_id: string;
+  name: string;
+  username: string | null;
+  avatar_url: string | null;
+  status: SocialAccountDTO["status"];
+  expires_at: Date | null;
+  refresh_expires_at: Date | null;
+  scopes: string | null;
+  last_error: string | null;
+  updated_at: Date;
+}
+
+function toDto(row: AccountDbRow): SocialAccountDTO {
+  return {
+    id: row.id,
+    platform: row.platform,
+    platformAccountId: row.platform_account_id,
+    name: row.name,
+    username: row.username,
+    avatarUrl: row.avatar_url,
+    status: row.status,
+    expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
+    refreshExpiresAt: row.refresh_expires_at ? row.refresh_expires_at.toISOString() : null,
+    scopes: row.scopes,
+    lastError: row.last_error,
+    updatedAt: row.updated_at.toISOString()
+  };
+}
+
+accountsRouter.get("/", async (_req, res) => {
+  const result = await query<AccountDbRow>(
+    `SELECT id, platform, platform_account_id, name, username, avatar_url,
+            status, expires_at, refresh_expires_at, scopes, last_error, updated_at
+     FROM social_accounts
+     ORDER BY platform ASC, updated_at DESC`
+  );
+  res.json({ accounts: result.rows.map(toDto) });
+});
+
+accountsRouter.get("/:id/tiktok-creator-info", async (req, res) => {
+  try {
+    const { account, accessToken } = await getValidToken(String(req.params.id));
+    if (account.platform !== "tiktok") {
+      res.status(400).json({ error: "Account is not a TikTok connection." });
+      return;
+    }
+    const info = await queryTikTokCreatorInfo(accessToken);
+    res.json(info);
+  } catch (err) {
+    res.status(400).json({
+      error: err instanceof Error ? err.message : "Failed to query TikTok creator info."
+    });
+  }
+});
+
+accountsRouter.post("/:id/disconnect", async (req, res) => {
+  const id = String(req.params.id);
+  const existing = await query<{
+    id: string;
+    platform: string;
+    access_token_enc: string;
+    refresh_token_enc: string | null;
+  }>(`SELECT id, platform, access_token_enc, refresh_token_enc FROM social_accounts WHERE id = $1`, [
+    id
+  ]);
+
+  if (existing.rowCount === 0) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+
+  const row = existing.rows[0];
+  if (row.platform === "youtube") {
+    try {
+      const tokenToRevoke = row.refresh_token_enc
+        ? decryptToken(row.refresh_token_enc, config.tokenEncKey)
+        : decryptToken(row.access_token_enc, config.tokenEncKey);
+      await revokeGoogleToken(tokenToRevoke);
+    } catch {
+      // Proceed with deletion even if remote revocation fails
+    }
+  }
+
+  await query(`DELETE FROM social_accounts WHERE id = $1`, [id]);
+  res.json({ ok: true });
+});

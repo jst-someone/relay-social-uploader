@@ -1,0 +1,167 @@
+# Relay Studio — Personal Multi-Platform Video Uploader
+
+A single-owner personal web studio to upload a video **once** (direct multipart to private Cloudflare R2), inspect it with FFprobe, review the exact final text and compliance flags per platform, and publish to **YouTube**, **Instagram Reels**, **Facebook Page Reels**, and **TikTok (Draft Mode)**.
+
+---
+
+## Architecture
+
+```text
+Browser ──► POST /api/uploads (presigned multipart URLs) ──► Cloudflare R2 (private)
+Browser ──► POST /api/videos/:id/publish ──► Postgres (platform_posts)
+In-process single-concurrency runner (FOR UPDATE SKIP LOCKED) ──► YouTube | Instagram | Facebook | TikTok
+Browser polls GET /api/videos/:id every 5 s (keeps Render free awake)
+```
+
+- **Backend & Frontend in one service:** Node.js + TypeScript, Express, React + Vite + Tailwind CSS.
+- **Database:** PostgreSQL on Supabase or Neon (*do not use Render free Postgres — it expires after 30 days*).
+- **Storage:** Private Cloudflare R2 bucket (zero egress fees). Files auto-delete `R2_CLEANUP_DAYS` (default `7`) days after **all** platform posts succeed. Files with `failed`, `needs_check`, or `scheduled` posts are kept.
+- **Security:** Single owner (`ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` via Argon2id), HTTP-only Postgres-backed session cookie, rate-limited login, AES-256-GCM encrypted OAuth tokens (`TOKEN_ENC_KEY`), CSRF-verified `state` (+ PKCE for TikTok).
+
+---
+
+## Quick Start (Local Development)
+
+1. **Install dependencies:**
+   ```bash
+   npm install
+   ```
+
+2. **Copy env file and generate secrets:**
+   ```bash
+   cp .env.example .env
+   openssl rand -hex 32   # use for SESSION_SECRET
+   openssl rand -hex 32   # use for TOKEN_ENC_KEY
+   openssl rand -hex 24   # use for CRON_SECRET
+   npm run hash-password -- "your-strong-password"
+   ```
+
+3. **Run database migrations:**
+   ```bash
+   npm run migrate
+   ```
+
+4. **Start dev server (API :3000 + Vite :5173):**
+   ```bash
+   npm run dev
+   ```
+
+5. **Run automated tests & build:**
+   ```bash
+   npm test
+   npm run typecheck
+   npm run build
+   npm start
+   ```
+
+> **UI-only preview (no DB/R2/OAuth needed):** Run `npm run preview:demo` to click through the full studio UI with mocked data at `http://localhost:4173`.
+
+---
+
+## One-Time Cloud & Developer Console Setup
+
+Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.com`). All OAuth redirect URIs follow:
+
+```text
+{APP_URL}/api/oauth/google/callback
+{APP_URL}/api/oauth/facebook/callback
+{APP_URL}/api/oauth/instagram/callback
+{APP_URL}/api/oauth/tiktok/callback
+```
+
+### 1. Cloudflare R2 (Private Bucket + CORS)
+1. Create a private R2 bucket (e.g., `social-uploader-media`).
+2. Create an R2 API Token with **Object Read & Write** scoped to that bucket.
+3. Configure **CORS Policy** on the bucket so browser multipart uploads can read `ETag`:
+   ```json
+   [
+     {
+       "AllowedOrigins": ["https://your-app.onrender.com", "http://localhost:5173"],
+       "AllowedMethods": ["GET", "PUT", "HEAD"],
+       "AllowedHeaders": ["*"],
+       "ExposeHeaders": ["ETag"],
+       "MaxAgeSeconds": 3600
+     }
+   ]
+   ```
+4. Set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`.
+
+### 2. YouTube (Google Cloud Console)
+1. Create a Google Cloud project and enable **YouTube Data API v3**.
+2. Configure **OAuth consent screen**: choose **External**, add your Gmail as a Test User while testing, and switch publishing status to **In production** before daily use (*Testing mode refresh tokens expire after 7 days*).
+3. Create **OAuth 2.0 Client ID** (Web application) with redirect URI:
+   `{APP_URL}/api/oauth/google/callback`
+4. Scopes requested: `youtube.upload`, `youtube.readonly`.
+5. Set `GOOGLE_CLIENT_ID` and `GOOGLE_CLIENT_SECRET`.
+6. *Quota note (verified Dec 2026):* Since June 1, 2026, `videos.insert` has its own dedicated bucket of **100 uploads/day** (separate from the 10,000 units/day general bucket). After uploading, Relay Studio reads back `videos.list` and shows the **actual privacy status** returned (unverified projects may force `private`).
+
+### 3. Facebook Page (Meta for Developers)
+1. Create a Meta App (Business type) and add **Facebook Login**.
+2. Add Valid OAuth Redirect URI:
+   `{APP_URL}/api/oauth/facebook/callback`
+3. Add your Facebook account as Administrator/Developer role holder in App Roles.
+4. Scopes requested: `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`.
+5. Set `META_APP_ID`, `META_APP_SECRET`, and optionally `META_GRAPH_VERSION` (default `v26.0`).
+6. If your account manages multiple Pages, the Connections page opens a Page picker modal after OAuth.
+7. *Limit:* 30 API Reels per 24 hours per Page; Reels must be 3–90 seconds.
+
+### 4. Instagram (Instagram API with Instagram Login)
+1. Ensure your Instagram account is a **Creator** or **Business** account (no Facebook Page link needed).
+2. In your Meta App, add the **Instagram** product → **API setup with Instagram Login**.
+3. Add OAuth Redirect URI:
+   `{APP_URL}/api/oauth/instagram/callback`
+4. Add your Instagram account as an **Instagram Tester** and accept the invite in the Instagram app.
+5. Scopes requested: `instagram_business_basic`, `instagram_business_content_publish`.
+6. Set `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`, and optionally `INSTAGRAM_GRAPH_VERSION` (default `v26.0`).
+7. *Note:* Tokens last ~60 days and auto-refresh 7 days before expiry.
+
+### 5. TikTok (TikTok for Developers)
+1. Create an app in the TikTok Developer Portal and add **Login Kit** + **Content Posting API**.
+2. Add Redirect URI:
+   `{APP_URL}/api/oauth/tiktok/callback`
+3. Add your TikTok account under Sandbox / Target Users.
+4. Request scopes `user.info.basic` and `video.upload` (default Draft Mode).
+5. Set `TIKTOK_CLIENT_KEY` and `TIKTOK_CLIENT_SECRET`.
+6. **Important:** Personal tools are not accepted for TikTok's Direct Post audit. Leave `ENABLE_TIKTOK_DIRECT_POST=false` so videos upload as **Inbox Drafts** (max 5 pending drafts/24h). After sending, Relay Studio shows a **Copy caption** button, video download fallback, and finish checklist.
+
+---
+
+## Deploying to Render (Free Web Service)
+
+1. Push this repo to GitHub.
+2. Create a **New Web Service** on Render:
+   - **Build Command:** `npm ci && npm run build`
+   - **Start Command:** `npm start`
+   - **Health Check Path:** `/healthz`
+3. Add all variables from `.env.example`.
+4. Migrations run automatically on startup.
+5. *(Optional for scheduled Instagram posts & R2 cleanup)* Point a free cron service (e.g. cron-job.org or GitHub Actions) at:
+   `POST {APP_URL}/internal/tick` with header `x-cron-secret: {CRON_SECRET}`.
+
+---
+
+## Verified API Details (as of Dec 2026)
+
+| Spec Item | Current Verified Status |
+|---|---|
+| YouTube `status.containsSyntheticMedia` | Supported on `videos.insert` and readable via `videos.list`. |
+| YouTube `paidProductPlacementDetails` | Supported via `part=snippet,status,paidProductPlacementDetails`. |
+| YouTube `videos.insert` quota | Dedicated **100 uploads/day** bucket since June 1, 2026. |
+| Instagram `is_ai_generated` | Supported since June 22, 2026 on both Instagram Login and Facebook Login (`POST /{ig-id}/media`). |
+| Instagram hashtag limit | App enforces **5 hashtags** since Dec 2025; API still mentions 30. UI warns above 5. |
+| Instagram paid promotion | Not exposed on Content Publishing API; UI displays a reminder when toggled on. |
+| Facebook `video_reels` `is_ai_generated` | Supported on `upload_phase=finish` for Page Reels. |
+| Facebook `video_reels` cover/thumbnail | Custom thumbnail uploaded post-upload via `POST /{video_id}/thumbnails`. |
+| Facebook paid promotion | Not exposed on `video_reels`; UI displays a reminder when toggled on. |
+| TikTok `video.upload` Draft Mode | Max 5 pending drafts per 24h; no caption/privacy/AI flags accepted on API call. |
+| **Still test with real account** | Confirm unverified GCP project privacy lock behavior & TikTok portal access to `video.upload` on your sandbox account. |
+
+---
+
+## Milestone Acceptance Checklist
+
+1. **Foundation:** Login, Postgres migrations, 200 MB R2 multipart upload, FFprobe validation, Compose form.
+2. **YouTube:** Title, description, tags, AI flag, and privacy match in YouTube Studio; resumable upload continues after server restart.
+3. **Instagram & Facebook:** Publish one Reel each; AI label visible; retrying `needs_check` does not duplicate posts.
+4. **TikTok Draft:** Draft appears in TikTok mobile inbox; Copy caption + checklist works.
+5. **History & Cleanup:** Search/filter history, native scheduling (YT/FB), `/internal/tick` scheduling (IG), 7-day R2 cleanup.

@@ -1,0 +1,363 @@
+import { Router } from "express";
+import { z } from "zod";
+import { requireAuth } from "../auth.js";
+import { config, isProviderConfigured } from "../config.js";
+import { decryptToken, encryptToken, pkceChallenge, randomToken, sha256Hex } from "../crypto.js";
+import { query } from "../db.js";
+import type { OAuthProvider, PendingFacebookPage } from "../../shared/types.js";
+import {
+  buildGoogleAuthUrl,
+  exchangeGoogleCode,
+  fetchYouTubeChannel
+} from "../providers/youtube.js";
+import {
+  buildInstagramAuthUrl,
+  exchangeInstagramCode,
+  fetchInstagramProfile,
+  INSTAGRAM_SCOPES
+} from "../providers/instagram.js";
+import {
+  buildFacebookAuthUrl,
+  exchangeFacebookCode,
+  FACEBOOK_SCOPES,
+  fetchFacebookPages,
+  type FacebookPageRecord
+} from "../providers/facebook.js";
+import {
+  buildTikTokAuthUrl,
+  exchangeTikTokCode,
+  fetchTikTokUser
+} from "../providers/tiktok.js";
+
+export const oauthRouter = Router();
+
+const VALID_PROVIDERS = new Set<OAuthProvider>(["google", "facebook", "instagram", "tiktok"]);
+const STATE_TTL_MS = 10 * 60 * 1000;
+
+function redirectWithResult(
+  res: import("express").Response,
+  params: Record<string, string>
+): void {
+  const qs = new URLSearchParams(params).toString();
+  res.redirect(`/connections?${qs}`);
+}
+
+async function upsertAccount(input: {
+  platform: "youtube" | "instagram" | "facebook" | "tiktok";
+  platformAccountId: string;
+  name: string;
+  username: string | null;
+  avatarUrl: string | null;
+  accessToken: string;
+  refreshToken: string | null;
+  expiresAt: Date | null;
+  refreshExpiresAt: Date | null;
+  scopes: string;
+}): Promise<void> {
+  const accessEnc = encryptToken(input.accessToken, config.tokenEncKey);
+  const refreshEnc = input.refreshToken
+    ? encryptToken(input.refreshToken, config.tokenEncKey)
+    : null;
+
+  await query(
+    `INSERT INTO social_accounts (
+       platform, platform_account_id, name, username, avatar_url,
+       access_token_enc, refresh_token_enc, expires_at, refresh_expires_at,
+       scopes, status, last_error, updated_at
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,'connected',NULL,NOW())
+     ON CONFLICT (platform, platform_account_id)
+     DO UPDATE SET
+       name = EXCLUDED.name,
+       username = EXCLUDED.username,
+       avatar_url = EXCLUDED.avatar_url,
+       access_token_enc = EXCLUDED.access_token_enc,
+       refresh_token_enc = COALESCE(EXCLUDED.refresh_token_enc, social_accounts.refresh_token_enc),
+       expires_at = EXCLUDED.expires_at,
+       refresh_expires_at = COALESCE(EXCLUDED.refresh_expires_at, social_accounts.refresh_expires_at),
+       scopes = EXCLUDED.scopes,
+       status = 'connected',
+       last_error = NULL,
+       updated_at = NOW()`,
+    [
+      input.platform,
+      input.platformAccountId,
+      input.name,
+      input.username,
+      input.avatarUrl,
+      accessEnc,
+      refreshEnc,
+      input.expiresAt ? input.expiresAt.toISOString() : null,
+      input.refreshExpiresAt ? input.refreshExpiresAt.toISOString() : null,
+      input.scopes
+    ]
+  );
+}
+
+// Start OAuth flow (session required)
+oauthRouter.get("/:provider/start", requireAuth, async (req, res) => {
+  const provider = String(req.params.provider) as OAuthProvider;
+  if (!VALID_PROVIDERS.has(provider)) {
+    res.status(404).json({ error: "Unknown OAuth provider." });
+    return;
+  }
+  if (!isProviderConfigured(provider)) {
+    redirectWithResult(res, {
+      error: `${provider} credentials are not configured on the server yet.`
+    });
+    return;
+  }
+
+  const rawState = randomToken(32);
+  const stateHash = sha256Hex(rawState);
+  const codeVerifier = provider === "tiktok" ? randomToken(48) : null;
+  const expiresAt = new Date(Date.now() + STATE_TTL_MS);
+
+  await query(
+    `INSERT INTO oauth_states (state_hash, provider, session_id_hash, code_verifier, expires_at)
+     VALUES ($1, $2, $3, $4, $5)`,
+    [stateHash, provider, req.session!.idHash, codeVerifier, expiresAt.toISOString()]
+  );
+  void query(`DELETE FROM oauth_states WHERE expires_at < NOW()`).catch(() => undefined);
+
+  if (provider === "google") {
+    res.redirect(buildGoogleAuthUrl(rawState));
+  } else if (provider === "instagram") {
+    res.redirect(buildInstagramAuthUrl(rawState));
+  } else if (provider === "facebook") {
+    res.redirect(buildFacebookAuthUrl(rawState));
+  } else {
+    res.redirect(buildTikTokAuthUrl(rawState, pkceChallenge(codeVerifier!)));
+  }
+});
+
+// OAuth callback (authenticated by cryptographic state check)
+oauthRouter.get("/:provider/callback", async (req, res) => {
+  const provider = String(req.params.provider) as OAuthProvider;
+  if (!VALID_PROVIDERS.has(provider)) {
+    res.status(404).send("Unknown provider.");
+    return;
+  }
+
+  const errorParam = req.query.error_description || req.query.error;
+  if (typeof errorParam === "string" && errorParam.length > 0) {
+    redirectWithResult(res, { error: `${provider}: ${errorParam}` });
+    return;
+  }
+
+  const rawState = req.query.state;
+  const code = req.query.code;
+  if (typeof rawState !== "string" || typeof code !== "string" || !rawState || !code) {
+    redirectWithResult(res, { error: "Missing OAuth code or state parameter." });
+    return;
+  }
+
+  const stateHash = sha256Hex(rawState);
+  const stateRes = await query<{
+    state_hash: string;
+    provider: OAuthProvider;
+    session_id_hash: string;
+    code_verifier: string | null;
+  }>(
+    `DELETE FROM oauth_states
+     WHERE state_hash = $1 AND provider = $2 AND expires_at > NOW()
+     RETURNING state_hash, provider, session_id_hash, code_verifier`,
+    [stateHash, provider]
+  );
+
+  if (stateRes.rowCount === 0) {
+    redirectWithResult(res, { error: "OAuth state is invalid or expired. Please try connecting again." });
+    return;
+  }
+
+  const stateRow = stateRes.rows[0];
+
+  try {
+    if (provider === "google") {
+      const tokens = await exchangeGoogleCode(code);
+      const channel = await fetchYouTubeChannel(tokens.accessToken);
+      await upsertAccount({
+        platform: "youtube",
+        platformAccountId: channel.id,
+        name: channel.name,
+        username: channel.username,
+        avatarUrl: channel.avatarUrl,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: new Date(Date.now() + tokens.expiresIn * 1000),
+        refreshExpiresAt: null,
+        scopes: tokens.scopes
+      });
+      redirectWithResult(res, { connected: "youtube" });
+      return;
+    }
+
+    if (provider === "instagram") {
+      // Instagram sometimes appends '#_' fragment (stripped by browsers) or trailing whitespace
+      const cleanCode = code.replace(/#_$/, "").trim();
+      const tokens = await exchangeInstagramCode(cleanCode);
+      const profile = await fetchInstagramProfile(tokens.accessToken);
+      await upsertAccount({
+        platform: "instagram",
+        platformAccountId: profile.id,
+        name: profile.name,
+        username: profile.username,
+        avatarUrl: profile.avatarUrl,
+        accessToken: tokens.accessToken,
+        refreshToken: null,
+        expiresAt: new Date(Date.now() + tokens.expiresIn * 1000),
+        refreshExpiresAt: null,
+        scopes: INSTAGRAM_SCOPES.join(",")
+      });
+      redirectWithResult(res, { connected: "instagram" });
+      return;
+    }
+
+    if (provider === "tiktok") {
+      const tokens = await exchangeTikTokCode(code, stateRow.code_verifier);
+      const user = await fetchTikTokUser(tokens.accessToken);
+      await upsertAccount({
+        platform: "tiktok",
+        platformAccountId: user.id,
+        name: user.name,
+        username: user.username,
+        avatarUrl: user.avatarUrl,
+        accessToken: tokens.accessToken,
+        refreshToken: tokens.refreshToken,
+        expiresAt: new Date(Date.now() + tokens.expiresIn * 1000),
+        refreshExpiresAt: new Date(Date.now() + tokens.refreshExpiresIn * 1000),
+        scopes: tokens.scopes
+      });
+      redirectWithResult(res, { connected: "tiktok" });
+      return;
+    }
+
+    // Facebook Page flow
+    const fb = await exchangeFacebookCode(code);
+    const pages = await fetchFacebookPages(fb.userAccessToken);
+    if (pages.length === 0) {
+      redirectWithResult(res, {
+        error: "No Facebook Pages found on this account. Create a Page or grant pages_show_list."
+      });
+      return;
+    }
+
+    if (pages.length === 1) {
+      const page = pages[0];
+      await upsertAccount({
+        platform: "facebook",
+        platformAccountId: page.id,
+        name: page.name,
+        username: page.category ?? null,
+        avatarUrl: page.pictureUrl ?? null,
+        accessToken: page.accessToken,
+        refreshToken: null,
+        expiresAt: null, // Page token minted from long-lived user token
+        refreshExpiresAt: null,
+        scopes: FACEBOOK_SCOPES.join(",")
+      });
+      redirectWithResult(res, { connected: "facebook" });
+      return;
+    }
+
+    // Multiple pages: store encrypted page list briefly so user can pick one on Connections
+    const encPages = pages.map((p) => ({
+      id: p.id,
+      name: p.name,
+      category: p.category,
+      pictureUrl: p.pictureUrl ?? null,
+      accessTokenEnc: encryptToken(p.accessToken, config.tokenEncKey)
+    }));
+
+    const pickRes = await query<{ id: string }>(
+      `INSERT INTO pending_fb_selections (session_id_hash, user_token_enc, user_expires_at, pages_json, expires_at)
+       VALUES ($1, $2, $3, $4::jsonb, $5)
+       RETURNING id`,
+      [
+        stateRow.session_id_hash,
+        encryptToken(fb.userAccessToken, config.tokenEncKey),
+        fb.expiresIn ? new Date(Date.now() + fb.expiresIn * 1000).toISOString() : null,
+        JSON.stringify(encPages),
+        new Date(Date.now() + STATE_TTL_MS).toISOString()
+      ]
+    );
+
+    redirectWithResult(res, { pickFacebookPage: pickRes.rows[0].id });
+  } catch (err) {
+    console.error(`[oauth:${provider}] Callback error:`, err instanceof Error ? err.message : err);
+    redirectWithResult(res, {
+      error: err instanceof Error ? err.message : `Failed to connect ${provider}.`
+    });
+  }
+});
+
+// List pending Facebook Page choices (session required)
+oauthRouter.get("/facebook/pending/:id", requireAuth, async (req, res) => {
+  const result = await query<{
+    pages_json: Array<Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string }>;
+  }>(
+    `SELECT pages_json FROM pending_fb_selections
+     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()`,
+    [String(req.params.id), req.session!.idHash]
+  );
+
+  if (result.rowCount === 0) {
+    res.status(404).json({ error: "Facebook Page selection expired. Please reconnect." });
+    return;
+  }
+
+  const pages: PendingFacebookPage[] = result.rows[0].pages_json.map((p) => ({
+    id: p.id,
+    name: p.name,
+    category: p.category,
+    pictureUrl: p.pictureUrl ?? null
+  }));
+  res.json({ pages });
+});
+
+const selectPageSchema = z.object({
+  selectionId: z.string().uuid(),
+  pageId: z.string().min(1)
+});
+
+oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
+  const parsed = selectPageSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid Facebook Page selection payload." });
+    return;
+  }
+
+  const result = await query<{
+    pages_json: Array<Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string }>;
+  }>(
+    `DELETE FROM pending_fb_selections
+     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
+     RETURNING pages_json`,
+    [parsed.data.selectionId, req.session!.idHash]
+  );
+
+  if (result.rowCount === 0) {
+    res.status(404).json({ error: "Facebook Page selection expired. Please reconnect." });
+    return;
+  }
+
+  const chosen = result.rows[0].pages_json.find((p) => p.id === parsed.data.pageId);
+  if (!chosen) {
+    res.status(404).json({ error: "Selected Page not found." });
+    return;
+  }
+
+  await upsertAccount({
+    platform: "facebook",
+    platformAccountId: chosen.id,
+    name: chosen.name,
+    username: chosen.category ?? null,
+    avatarUrl: chosen.pictureUrl ?? null,
+    accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
+    refreshToken: null,
+    expiresAt: null,
+    refreshExpiresAt: null,
+    scopes: FACEBOOK_SCOPES.join(",")
+  });
+
+  res.json({ ok: true });
+});

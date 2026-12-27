@@ -1,0 +1,400 @@
+import { config, getRedirectUri } from "../config.js";
+import type { TikTokMetadata } from "../../shared/types.js";
+import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
+
+export function getTikTokScopes(): string[] {
+  const scopes = ["user.info.basic", "video.upload"];
+  if (config.tiktok.directPostEnabled) {
+    scopes.push("video.publish");
+  }
+  return scopes;
+}
+
+// TikTok chunk size bounds: 5 MB to 64 MB; single chunk allowed if video < 64 MB
+const TIKTOK_DEFAULT_CHUNK_BYTES = 10 * 1024 * 1024;
+
+export function buildTikTokAuthUrl(state: string, codeChallenge?: string): string {
+  const params = new URLSearchParams({
+    client_key: config.tiktok.clientKey,
+    response_type: "code",
+    scope: getTikTokScopes().join(","),
+    redirect_uri: getRedirectUri("tiktok"),
+    state
+  });
+  if (codeChallenge) {
+    params.set("code_challenge", codeChallenge);
+    params.set("code_challenge_method", "S256");
+  }
+  return `https://www.tiktok.com/v2/auth/authorize/?${params.toString()}`;
+}
+
+export async function exchangeTikTokCode(
+  code: string,
+  codeVerifier?: string | null,
+  fetchFn: typeof fetch = fetch
+): Promise<{
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  refreshExpiresIn: number;
+  openId: string;
+  scopes: string;
+}> {
+  const body = new URLSearchParams({
+    client_key: config.tiktok.clientKey,
+    client_secret: config.tiktok.clientSecret,
+    code,
+    grant_type: "authorization_code",
+    redirect_uri: getRedirectUri("tiktok")
+  });
+  if (codeVerifier) body.set("code_verifier", codeVerifier);
+
+  const res = await fetchFn("https://open.tiktokapis.com/v2/oauth/token/", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body
+  });
+  const text = await res.text();
+  if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_TOKEN_EXCHANGE_FAILED");
+
+  const data = JSON.parse(text) as {
+    access_token: string;
+    refresh_token: string;
+    expires_in: number;
+    refresh_expires_in: number;
+    open_id: string;
+    scope: string;
+    error?: string;
+    error_description?: string;
+  };
+  if (data.error) {
+    throw new ProviderError({
+      code: data.error,
+      message: data.error_description || data.error
+    });
+  }
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    expiresIn: data.expires_in ?? 86_400,
+    refreshExpiresIn: data.refresh_expires_in ?? 365 * 86_400,
+    openId: data.open_id,
+    scopes: data.scope ?? getTikTokScopes().join(",")
+  };
+}
+
+export async function refreshTikTokToken(
+  refreshToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{
+  accessToken: string;
+  refreshToken: string;
+  expiresIn: number;
+  refreshExpiresIn: number;
+}> {
+  const res = await fetchFn("https://open.tiktokapis.com/v2/oauth/token/", {
+    method: "POST",
+    headers: { "Content-Type": "application/x-www-form-urlencoded" },
+    body: new URLSearchParams({
+      client_key: config.tiktok.clientKey,
+      client_secret: config.tiktok.clientSecret,
+      grant_type: "refresh_token",
+      refresh_token: refreshToken
+    })
+  });
+  const text = await res.text();
+  if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_REFRESH_FAILED");
+  const data = JSON.parse(text) as {
+    access_token: string;
+    refresh_token: string;
+    expires_in: number;
+    refresh_expires_in: number;
+    error?: string;
+    error_description?: string;
+  };
+  if (data.error) {
+    throw new ProviderError({
+      code: data.error,
+      message: data.error_description || data.error,
+      needsReconnect: true
+    });
+  }
+  return {
+    accessToken: data.access_token,
+    refreshToken: data.refresh_token,
+    expiresIn: data.expires_in ?? 86_400,
+    refreshExpiresIn: data.refresh_expires_in ?? 365 * 86_400
+  };
+}
+
+export async function fetchTikTokUser(
+  accessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ id: string; name: string; username: string | null; avatarUrl: string | null }> {
+  const res = await fetchFn(
+    "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url,username",
+    {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    }
+  );
+  const text = await res.text();
+  if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_USER_FETCH_FAILED");
+
+  const data = JSON.parse(text) as {
+    data?: {
+      user?: {
+        open_id?: string;
+        display_name?: string;
+        avatar_url?: string;
+        username?: string;
+      };
+    };
+    error?: { code?: string; message?: string };
+  };
+  const user = data.data?.user;
+  if (!user?.open_id) {
+    throw new ProviderError({
+      code: data.error?.code ?? "TIKTOK_NO_USER",
+      message: data.error?.message ?? "TikTok user info returned empty."
+    });
+  }
+  return {
+    id: user.open_id,
+    name: user.display_name ?? user.username ?? "TikTok Account",
+    username: user.username ? `@${user.username.replace(/^@/, "")}` : null,
+    avatarUrl: user.avatar_url ?? null
+  };
+}
+
+export async function queryTikTokCreatorInfo(
+  accessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{
+  privacyLevelOptions: string[];
+  maxVideoPostDurationSec: number;
+  commentDisabled: boolean;
+  duetDisabled: boolean;
+  stitchDisabled: boolean;
+}> {
+  const res = await fetchFn("https://open.tiktokapis.com/v2/post/publish/creator_info/query/", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json; charset=UTF-8"
+    }
+  });
+  const text = await res.text();
+  if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_CREATOR_INFO_FAILED");
+
+  const data = JSON.parse(text) as {
+    data?: {
+      privacy_level_options?: string[];
+      max_video_post_duration_sec?: number;
+      comment_disabled?: boolean;
+      duet_disabled?: boolean;
+      stitch_disabled?: boolean;
+    };
+  };
+  return {
+    privacyLevelOptions: data.data?.privacy_level_options ?? ["SELF_ONLY"],
+    maxVideoPostDurationSec: data.data?.max_video_post_duration_sec ?? 600,
+    commentDisabled: Boolean(data.data?.comment_disabled),
+    duetDisabled: Boolean(data.data?.duet_disabled),
+    stitchDisabled: Boolean(data.data?.stitch_disabled)
+  };
+}
+
+async function readStreamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of stream) {
+    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+  }
+  return Buffer.concat(chunks);
+}
+
+export function computeTikTokChunks(sizeBytes: number): { chunkSize: number; totalChunkCount: number } {
+  if (sizeBytes <= 64 * 1024 * 1024) {
+    return { chunkSize: sizeBytes, totalChunkCount: 1 };
+  }
+  const chunkSize = TIKTOK_DEFAULT_CHUNK_BYTES;
+  // TikTok requires floor(size / chunk_size) chunks with the remainder appended to the last chunk
+  const totalChunkCount = Math.max(1, Math.floor(sizeBytes / chunkSize));
+  return { chunkSize, totalChunkCount };
+}
+
+export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutcome> {
+  const fetchFn = ctx.fetchFn ?? fetch;
+  const meta = ctx.metadata as unknown as TikTokMetadata;
+  const useDirect = meta.mode === "direct" && config.tiktok.directPostEnabled;
+
+  if (meta.mode === "direct" && !config.tiktok.directPostEnabled) {
+    throw new ProviderError({
+      code: "TIKTOK_DIRECT_DISABLED",
+      message: "TikTok Direct Post is disabled by feature flag. Switch to Draft mode."
+    });
+  }
+
+  let publishId = ctx.remoteId;
+  let uploadUrl = ctx.uploadSessionUrl;
+  let offset = ctx.uploadOffset;
+
+  const { chunkSize, totalChunkCount } = computeTikTokChunks(ctx.sizeBytes);
+
+  // Step 1: Init upload (Inbox Draft by default, or Direct Post when feature flag is enabled)
+  if (!publishId) {
+    const endpoint = useDirect
+      ? "https://open.tiktokapis.com/v2/post/publish/video/init/"
+      : "https://open.tiktokapis.com/v2/post/publish/inbox/video/init/";
+
+    const body: Record<string, unknown> = {
+      source_info: {
+        source: "FILE_UPLOAD",
+        video_size: ctx.sizeBytes,
+        chunk_size: chunkSize,
+        total_chunk_count: totalChunkCount
+      }
+    };
+
+    if (useDirect) {
+      body.post_info = {
+        title: (meta.caption ?? "").slice(0, 2200),
+        privacy_level: meta.privacyLevel,
+        disable_comment: !meta.allowComment,
+        disable_duet: !meta.allowDuet,
+        disable_stitch: !meta.allowStitch,
+        is_aigc: Boolean(meta.isAigc),
+        brand_content_toggle: Boolean(meta.brandContentToggle),
+        brand_organic_toggle: Boolean(meta.brandOrganicToggle),
+        ...(meta.videoCoverTimestampMs != null
+          ? { video_cover_timestamp_ms: Math.round(meta.videoCoverTimestampMs) }
+          : {})
+      };
+    }
+
+    const initRes = await fetchFn(endpoint, {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ctx.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8"
+      },
+      body: JSON.stringify(body)
+    });
+    const initText = await initRes.text();
+    if (!initRes.ok) throw classifyHttpError(initRes.status, initText, "TIKTOK_INIT_FAILED");
+
+    const initData = JSON.parse(initText) as {
+      data?: { publish_id?: string; upload_url?: string };
+      error?: { code?: string; message?: string };
+    };
+    if (initData.error?.code && initData.error.code !== "ok") {
+      throw new ProviderError({
+        code: initData.error.code,
+        message: initData.error.message || initData.error.code,
+        retryable: initData.error.code === "rate_limit_exceeded"
+      });
+    }
+    publishId = initData.data?.publish_id ?? null;
+    uploadUrl = initData.data?.upload_url ?? null;
+    if (!publishId || !uploadUrl) {
+      throw new ProviderError({
+        code: "TIKTOK_MISSING_UPLOAD_URL",
+        message: "TikTok did not return publish_id/upload_url.",
+        retryable: true
+      });
+    }
+    offset = 0;
+    await ctx.saveProgress({
+      status: "uploading",
+      remoteId: publishId,
+      uploadSessionUrl: uploadUrl,
+      uploadOffset: 0
+    });
+  }
+
+  // Step 2: Upload video chunks sequentially via PUT
+  if (uploadUrl && offset < ctx.sizeBytes) {
+    let chunkIndex = Math.floor(offset / chunkSize);
+    while (offset < ctx.sizeBytes) {
+      const isLast = chunkIndex >= totalChunkCount - 1;
+      const endInclusive = isLast ? ctx.sizeBytes - 1 : Math.min(offset + chunkSize, ctx.sizeBytes) - 1;
+      const chunkLen = endInclusive - offset + 1;
+
+      const stream = await ctx.getRangeStream(offset, endInclusive);
+      const buffer = await readStreamToBuffer(stream);
+
+      const putRes = await fetchFn(uploadUrl, {
+        method: "PUT",
+        headers: {
+          "Content-Type": ctx.mimeType || "video/mp4",
+          "Content-Length": String(chunkLen),
+          "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
+        },
+        body: buffer
+      });
+
+      if (putRes.status !== 200 && putRes.status !== 201 && putRes.status !== 206) {
+        throw classifyHttpError(putRes.status, await putRes.text(), "TIKTOK_CHUNK_FAILED");
+      }
+
+      offset = endInclusive + 1;
+      chunkIndex++;
+      await ctx.saveProgress({ status: "uploading", uploadOffset: offset });
+    }
+    await ctx.saveProgress({ status: "processing" });
+  }
+
+  // Step 3: Poll publish status
+  const statusRes = await fetchFn("https://open.tiktokapis.com/v2/post/publish/status/fetch/", {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${ctx.accessToken}`,
+      "Content-Type": "application/json; charset=UTF-8"
+    },
+    body: JSON.stringify({ publish_id: publishId })
+  });
+  const statusText = await statusRes.text();
+  if (!statusRes.ok) throw classifyHttpError(statusRes.status, statusText, "TIKTOK_STATUS_FAILED");
+
+  const statusData = JSON.parse(statusText) as {
+    data?: {
+      status?: string;
+      fail_reason?: string;
+      publicaly_available_post_id?: number[];
+    };
+    error?: { code?: string; message?: string };
+  };
+  const ttStatus = statusData.data?.status ?? "PROCESSING_UPLOAD";
+
+  if (ttStatus === "FAILED") {
+    throw new ProviderError({
+      code: statusData.data?.fail_reason || "TIKTOK_PUBLISH_FAILED",
+      message: `TikTok failed processing: ${statusData.data?.fail_reason || "unknown reason"}.`,
+      retryable: false
+    });
+  }
+
+  if (ttStatus === "SEND_TO_USER_INBOX") {
+    return {
+      status: "draft_sent",
+      remoteId: publishId,
+      actualProcessingStatus: ttStatus
+    };
+  }
+
+  if (ttStatus === "PUBLISH_COMPLETE") {
+    const publicId = statusData.data?.publicaly_available_post_id?.[0];
+    return {
+      status: useDirect ? "published" : "draft_sent",
+      remoteId: publicId ? String(publicId) : publishId,
+      actualProcessingStatus: ttStatus,
+      aiLabelVerified: useDirect ? Boolean(meta.isAigc) : null
+    };
+  }
+
+  return {
+    status: "processing",
+    remoteId: publishId,
+    actualProcessingStatus: ttStatus,
+    nextPollDelayMs: 10_000
+  };
+}
