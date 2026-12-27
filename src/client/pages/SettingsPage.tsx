@@ -12,7 +12,11 @@ import type { AppLogDTO, AppSettingsDTO } from "../../shared/types";
 import { api } from "../api";
 import { useToast } from "../components/Toast";
 
-export function SettingsPage() {
+export function SettingsPage({
+  onBrowserNotifsChanged
+}: {
+  onBrowserNotifsChanged?: (enabled: boolean) => void;
+}) {
   const { notify } = useToast();
   const restoreRef = useRef<HTMLInputElement>(null);
 
@@ -34,6 +38,7 @@ export function SettingsPage() {
     try {
       const [sRes, lRes] = await Promise.all([api.getSettings(), api.getLogs(80)]);
       setSettings(sRes.settings);
+      onBrowserNotifsChanged?.(Boolean(sRes.settings.browserNotificationsEnabled));
       setLogs(lRes.logs);
       setLoaded(true);
     } catch (err) {
@@ -41,7 +46,7 @@ export function SettingsPage() {
       setLoadError(msg);
       notify(msg, "error");
     }
-  }, [notify]);
+  }, [notify, onBrowserNotifsChanged]);
 
   useEffect(() => {
     void load();
@@ -53,6 +58,7 @@ export function SettingsPage() {
     try {
       const res = await api.updateSettings(settings);
       setSettings(res.settings);
+      onBrowserNotifsChanged?.(Boolean(res.settings.browserNotificationsEnabled));
       notify("Settings saved.", "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Save failed.", "error");
@@ -61,8 +67,15 @@ export function SettingsPage() {
     }
   };
 
-  const handleEnablePush = async () => {
+  const handleTogglePush = async () => {
     if (!loaded) return;
+    if (settings.browserNotificationsEnabled) {
+      setSettings((s) => ({ ...s, browserNotificationsEnabled: false }));
+      onBrowserNotifsChanged?.(false);
+      await api.updateSettings({ browserNotificationsEnabled: false });
+      notify("Browser notifications disabled.", "info");
+      return;
+    }
     if (!("Notification" in window)) {
       notify("This browser does not support desktop notifications.", "error");
       return;
@@ -70,14 +83,21 @@ export function SettingsPage() {
     const perm = await Notification.requestPermission();
     const granted = perm === "granted";
     setSettings((s) => ({ ...s, browserNotificationsEnabled: granted }));
+    onBrowserNotifsChanged?.(granted);
     await api.updateSettings({ browserNotificationsEnabled: granted });
     notify(granted ? "Browser notifications enabled." : "Permission declined.", granted ? "success" : "info");
   };
 
   const handleRestoreFile = async (file: File) => {
+    if (!loaded) return;
     try {
       const text = await file.text();
-      const parsed = JSON.parse(text) as Record<string, unknown>;
+      const rawParsed: unknown = JSON.parse(text);
+      if (!rawParsed || typeof rawParsed !== "object" || Array.isArray(rawParsed)) {
+        notify("Invalid backup JSON: expected a JSON object.", "error");
+        return;
+      }
+      const parsed = rawParsed as Record<string, unknown>;
       const ruleCount = Array.isArray(parsed.automationRules) ? parsed.automationRules.length : 0;
       const folderCount = Array.isArray(parsed.folders) ? parsed.folders.length : 0;
       const tplCount = Array.isArray(parsed.templates) ? parsed.templates.length : 0;
@@ -185,9 +205,9 @@ export function SettingsPage() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border">
-          <button type="button" disabled={!loaded} onClick={handleEnablePush} className="studio-btn-secondary text-xs">
+          <button type="button" disabled={!loaded} onClick={handleTogglePush} className="studio-btn-secondary text-xs">
             <Bell className="h-3.5 w-3.5" />
-            {settings.browserNotificationsEnabled ? "Browser alerts enabled" : "Enable browser notifications"}
+            {settings.browserNotificationsEnabled ? "Disable browser alerts" : "Enable browser notifications"}
           </button>
           <button type="button" disabled={!loaded || saving} onClick={handleSave} className="studio-btn-primary text-xs">
             <Save className="h-3.5 w-3.5" />
@@ -223,7 +243,7 @@ export function SettingsPage() {
               e.target.value = "";
             }}
           />
-          <button type="button" onClick={() => restoreRef.current?.click()} className="studio-btn-secondary text-xs">
+          <button type="button" disabled={!loaded} onClick={() => restoreRef.current?.click()} className="studio-btn-secondary text-xs">
             <Upload className="h-3.5 w-3.5" />
             Restore backup JSON
           </button>

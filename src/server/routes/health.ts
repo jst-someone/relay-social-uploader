@@ -5,27 +5,39 @@ import { isB2Configured } from "../storage.js";
 export const healthRouter = Router();
 
 const HEALTH_CACHE_TTL_MS = 5_000;
-let cachedAtMs = 0;
-let cachedOk = false;
+const HEALTH_QUERY_TIMEOUT_MS = 2_000;
+let cachedHealthyAtMs = 0;
+let inFlightCheck: Promise<boolean> | null = null;
+
+async function checkDbHealthy(): Promise<boolean> {
+  if (inFlightCheck) return inFlightCheck;
+  inFlightCheck = (async () => {
+    let timer: NodeJS.Timeout | undefined;
+    try {
+      await Promise.race([
+        query("SELECT 1"),
+        new Promise<never>((_, reject) => {
+          timer = setTimeout(() => reject(new Error("Health DB timeout")), HEALTH_QUERY_TIMEOUT_MS);
+          timer.unref?.();
+        })
+      ]);
+      cachedHealthyAtMs = Date.now();
+      return true;
+    } catch {
+      cachedHealthyAtMs = 0;
+      return false;
+    } finally {
+      if (timer) clearTimeout(timer);
+      inFlightCheck = null;
+    }
+  })();
+  return inFlightCheck;
+}
 
 healthRouter.get("/healthz", async (_req, res) => {
   const now = Date.now();
   const storageReady = isB2Configured();
-  if (now - cachedAtMs < HEALTH_CACHE_TTL_MS && cachedAtMs > 0) {
-    res.status(cachedOk ? 200 : 503).json({
-      ok: cachedOk,
-      db: cachedOk ? "ok" : "error",
-      b2Configured: storageReady,
-      r2Configured: storageReady,
-      uptimeSec: Math.round(process.uptime())
-    });
-    return;
-  }
-
-  try {
-    await query("SELECT 1");
-    cachedAtMs = now;
-    cachedOk = true;
+  if (cachedHealthyAtMs > 0 && now - cachedHealthyAtMs < HEALTH_CACHE_TTL_MS) {
     res.json({
       ok: true,
       db: "ok",
@@ -33,9 +45,19 @@ healthRouter.get("/healthz", async (_req, res) => {
       r2Configured: storageReady,
       uptimeSec: Math.round(process.uptime())
     });
-  } catch {
-    cachedAtMs = now;
-    cachedOk = false;
+    return;
+  }
+
+  const ok = await checkDbHealthy();
+  if (ok) {
+    res.json({
+      ok: true,
+      db: "ok",
+      b2Configured: storageReady,
+      r2Configured: storageReady,
+      uptimeSec: Math.round(process.uptime())
+    });
+  } else {
     res.status(503).json({ ok: false, db: "error" });
   }
 });

@@ -310,7 +310,8 @@ export function LibraryPage({
                     if (selectedFolder === f.id) setSelectedFolder("all");
                     await load();
                   }}
-                  className="hidden lg:inline-flex opacity-0 group-hover:opacity-100 p-1 text-ink-muted hover:text-rose-400"
+                  className="inline-flex opacity-100 lg:opacity-0 lg:group-hover:opacity-100 p-1 text-ink-muted hover:text-rose-400 shrink-0"
+                  aria-label={`Delete folder ${f.name}`}
                   title="Delete folder"
                 >
                   <Trash2 className="h-3 w-3" />

@@ -149,8 +149,12 @@ export async function revokeGoogleToken(
   fetchFn: typeof fetch = fetch
 ): Promise<void> {
   await fetchWithTimeout(
-    `https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(token)}`,
-    { method: "POST" },
+    "https://oauth2.googleapis.com/revoke",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({ token })
+    },
     15_000,
     fetchFn
   ).catch(() => undefined);
@@ -299,7 +303,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       const stream = await ctx.getRangeStream(offset, endInclusive);
       const chunkBuffer = await readStreamToBuffer(stream);
 
-      const putRes = await fetchWithTimeout(
+      const { res: putRes, text: putText } = await fetchTextWithTimeout(
         sessionUrl,
         {
           method: "PUT",
@@ -309,7 +313,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
             "Content-Length": String(chunkLen),
             "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
           },
-          body: chunkBuffer
+          body: chunkBuffer,
+          signal: ctx.signal
         },
         UPLOAD_FETCH_TIMEOUT_MS,
         fetchFn
@@ -327,12 +332,11 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         offset = confirmed;
         await ctx.saveProgress({ status: "uploading", uploadOffset: offset });
       } else if (putRes.status === 200 || putRes.status === 201) {
-        const putText = await putRes.text();
         const data = safeJsonParse<{ id?: string }>(putText, {
           code: "YOUTUBE_BAD_JSON",
           needsCheck: true
         });
-        if (!data.id) {
+        if (!data.id || typeof data.id !== "string") {
           throw new ProviderError({
             code: "YOUTUBE_NO_VIDEO_ID",
             message: "YouTube returned 200 OK without a video ID.",
@@ -348,7 +352,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
           uploadOffset: offset
         });
       } else {
-        throw classifyHttpError(putRes.status, await putRes.text(), "YOUTUBE_CHUNK_FAILED");
+        throw classifyHttpError(putRes.status, putText, "YOUTUBE_CHUNK_FAILED");
       }
     }
   }
@@ -373,7 +377,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
             Authorization: `Bearer ${ctx.accessToken}`,
             "Content-Type": coverMimeTypeFromKey(ctx.coverKey)
           },
-          body: coverBuf
+          body: coverBuf,
+          signal: ctx.signal
         },
         undefined,
         fetchFn
@@ -388,7 +393,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   const { res: checkRes, text: checkText } = await fetchTextWithTimeout(
     `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id=${encodeURIComponent(videoId)}`,
     {
-      headers: { Authorization: `Bearer ${ctx.accessToken}` }
+      headers: { Authorization: `Bearer ${ctx.accessToken}` },
+      signal: ctx.signal
     },
     undefined,
     fetchFn
@@ -434,11 +440,11 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       console.warn(`[youtube] Read-back returned no items for video ${videoId}`);
     }
   } else if (wasAlreadyUploaded && meta.publishAt) {
-    // Scheduled status check failed — let runner retry propagation check later
     return {
       status: "scheduled",
       remoteId: videoId,
       publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      actualProcessingStatus: "unverified",
       nextPollDelayMs: 120_000
     };
   } else {
@@ -446,20 +452,21 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     console.warn(`[youtube] Read-back returned HTTP ${checkRes.status} for video ${videoId}`);
   }
 
-  const publishAtMs = meta.publishAt ? Date.parse(meta.publishAt) : NaN;
-  const isFutureScheduled =
-    Boolean(meta.publishAt) &&
-    Number.isFinite(publishAtMs) &&
-    publishAtMs > Date.now() &&
-    actualPrivacy !== "public";
+  // Provider-confirmed transition: when publishAt is set, only mark 'published' once YouTube
+  // confirms privacyStatus === 'public'. Never flip solely based on local clock.
+  const finalStatus = meta.publishAt
+    ? actualPrivacy === "public"
+      ? "published"
+      : "scheduled"
+    : "published";
 
-  const finalStatus = isFutureScheduled ? "scheduled" : "published";
   return {
     status: finalStatus,
     remoteId: videoId,
     publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
     actualPrivacy,
     actualProcessingStatus,
-    aiLabelVerified
+    aiLabelVerified,
+    ...(finalStatus === "scheduled" ? { nextPollDelayMs: 120_000 } : {})
   };
 }

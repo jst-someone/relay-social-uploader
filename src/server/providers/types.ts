@@ -104,6 +104,7 @@ export interface PostJobContext {
   getSignedCoverUrl: (expiresInSec?: number) => Promise<string | null>;
   getCoverBuffer: () => Promise<Buffer | null>;
   fetchFn?: typeof fetch;
+  signal?: AbortSignal;
 }
 
 export interface PublishOutcome {

@@ -1,5 +1,5 @@
 import { config } from "../config.js";
-import { fetchWithTimeout } from "../http.js";
+import { fetchTextWithTimeout } from "../http.js";
 import type { Platform } from "../../shared/types.js";
 
 export type AiTask =
@@ -107,14 +107,27 @@ function extractJsonResponse(raw: string): { text: string; hashtags: string[] } 
   }
 }
 
+function parseRetryAfterMs(headerVal: string | null): number | null {
+  if (!headerVal) return null;
+  const trimmed = headerVal.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(5_000, Math.max(500, Math.round(seconds * 1000)));
+  }
+  const dateMs = Date.parse(trimmed);
+  if (Number.isFinite(dateMs)) {
+    return Math.min(5_000, Math.max(500, dateMs - Date.now()));
+  }
+  return null;
+}
+
 async function fetchLlmOnce(
   url: string,
   init: RequestInit,
   fetchFn: typeof fetch
 ): Promise<{ res: Response; textBody: string }> {
-  const res = await fetchWithTimeout(url, init, LLM_TIMEOUT_MS, fetchFn);
-  const textBody = await res.text();
-  return { res, textBody };
+  const { res, text } = await fetchTextWithTimeout(url, init, LLM_TIMEOUT_MS, fetchFn);
+  return { res, textBody: text };
 }
 
 async function fetchLlmWithRetry(
@@ -122,10 +135,14 @@ async function fetchLlmWithRetry(
   init: RequestInit,
   fetchFn: typeof fetch
 ): Promise<{ res: Response; textBody: string }> {
+  let retryDelayMs = 800;
   try {
     const first = await fetchLlmOnce(url, init, fetchFn);
     if (first.res.status !== 429 && first.res.status < 500) {
       return first;
+    }
+    if (first.res.status === 429) {
+      retryDelayMs = parseRetryAfterMs(first.res.headers.get("retry-after")) ?? retryDelayMs;
     }
   } catch (err) {
     const msg = err instanceof Error ? err.message.toLowerCase() : "";
@@ -133,7 +150,7 @@ async function fetchLlmWithRetry(
       throw err;
     }
   }
-  await new Promise((resolve) => setTimeout(resolve, 800));
+  await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   return fetchLlmOnce(url, init, fetchFn);
 }
 

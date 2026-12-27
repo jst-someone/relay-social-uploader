@@ -231,9 +231,14 @@ export function VideoStatusPage({
                   <div>
                     <h2 className="text-base font-semibold text-ink">
                       {PLATFORM_LABELS[post.platform]}
+                      {post.accountName ? (
+                        <span className="ml-2 text-xs font-normal text-ink-secondary">
+                          {post.accountName}
+                        </span>
+                      ) : null}
                     </h2>
                     <p className="font-mono text-[11px] text-ink-muted">
-                      Attempts: {post.attempts}/5
+                      Attempts: {post.attempts}
                       {post.containerId ? ` · container: ${post.containerId}` : ""}
                       {post.remoteId ? ` · remote: ${post.remoteId}` : ""}
                     </p>

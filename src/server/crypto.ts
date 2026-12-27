@@ -1,6 +1,7 @@
 import crypto from "node:crypto";
 
-const VERSION = "v1";
+const VERSION_V1 = "v1";
+const VERSION_V2 = "v2"; // v2 supports optional AAD binding
 const IV_BYTES = 12;
 const KEY_BYTES = 32;
 
@@ -18,29 +19,58 @@ export function parseEncryptionKey(raw: string): Buffer {
   );
 }
 
-export function encryptToken(plaintext: string, rawKey: string): string {
+export function encryptToken(plaintext: string, rawKey: string, aad?: string): string {
   const key = parseEncryptionKey(rawKey);
   const iv = crypto.randomBytes(IV_BYTES);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
+  if (aad) {
+    cipher.setAAD(Buffer.from(aad, "utf8"));
+  }
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
-  return `${VERSION}:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+  const ver = aad ? VERSION_V2 : VERSION_V1;
+  return `${ver}:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
 }
 
-export function decryptToken(payload: string, rawKey: string): string {
+function decryptWithSingleKey(payload: string, rawKey: string, aad?: string): string {
   const key = parseEncryptionKey(rawKey);
   const parts = payload.split(":");
-  if (parts.length !== 4 || parts[0] !== VERSION) {
+  if (parts.length !== 4 || (parts[0] !== VERSION_V1 && parts[0] !== VERSION_V2)) {
     throw new Error("Invalid encrypted token format.");
   }
-  const [, ivHex, tagHex, dataHex] = parts;
+  const [ver, ivHex, tagHex, dataHex] = parts;
   const iv = Buffer.from(ivHex, "hex");
   const tag = Buffer.from(tagHex, "hex");
   const data = Buffer.from(dataHex, "hex");
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
+  if (ver === VERSION_V2 && aad) {
+    decipher.setAAD(Buffer.from(aad, "utf8"));
+  }
   decipher.setAuthTag(tag);
   const decrypted = Buffer.concat([decipher.update(data), decipher.final()]);
   return decrypted.toString("utf8");
+}
+
+/**
+ * Decrypts a v1 or v2 token payload, trying the active key first and then any
+ * comma-separated fallback keys in TOKEN_ENC_KEYS_OLD for zero-downtime key rotation.
+ */
+export function decryptToken(payload: string, rawKey: string, aad?: string): string {
+  const legacyKeys = (process.env.TOKEN_ENC_KEYS_OLD || "")
+    .split(",")
+    .map((k) => k.trim())
+    .filter(Boolean);
+  const candidates = [rawKey, ...legacyKeys];
+
+  let lastErr: unknown = new Error("Decryption failed.");
+  for (const candidate of candidates) {
+    try {
+      return decryptWithSingleKey(payload, candidate, aad);
+    } catch (err) {
+      lastErr = err;
+    }
+  }
+  throw lastErr instanceof Error ? lastErr : new Error("Invalid encrypted token.");
 }
 
 export function sha256Hex(value: string): string {

@@ -20,12 +20,34 @@ import {
 } from "../shared/validation.js";
 
 const AUTOMATION_ADVISORY_LOCK_ID = 742_918_555;
+const INVALID_METADATA_COOLDOWN_MS = 60 * 60_000; // 1 hour
+const invalidVideoCooldown = new Map<string, number>();
+
+function isOnInvalidCooldown(ruleId: string, videoId: string, nowMs = Date.now()): boolean {
+  const key = `${ruleId}:${videoId}`;
+  const until = invalidVideoCooldown.get(key);
+  if (!until) return false;
+  if (nowMs >= until) {
+    invalidVideoCooldown.delete(key);
+    return false;
+  }
+  return true;
+}
+
+function markInvalidCooldown(ruleId: string, videoId: string, nowMs = Date.now()): void {
+  if (invalidVideoCooldown.size > 5000) {
+    for (const [k, exp] of invalidVideoCooldown.entries()) {
+      if (nowMs >= exp) invalidVideoCooldown.delete(k);
+    }
+  }
+  invalidVideoCooldown.set(`${ruleId}:${videoId}`, nowMs + INVALID_METADATA_COOLDOWN_MS);
+}
 
 /**
  * Evaluates enabled automation rules against library folders.
  * Uses a Postgres advisory lock so concurrent ticks never double-queue, avoids
- * head-of-line blocking on duplicate hashes, checks AI-review pause before slot
- * assignment, validates metadata, and only notifies when rows are actually created.
+ * head-of-line blocking on duplicate hashes or invalid metadata (cooldown),
+ * validates metadata before spending LLM calls, and only notifies when rows are created.
  */
 export async function runAutomationTick(): Promise<number> {
   const lockClient = await getPool().connect();
@@ -173,7 +195,8 @@ export async function runAutomationTick(): Promise<number> {
             slots,
             existingOccupiedRes.rows.map((r) => r.scheduled_for.toISOString()),
             new Date(),
-            rulePlatforms
+            rulePlatforms,
+            { requireAllPlatforms: true }
           );
           if (slots.length > 0 && !nextSlot) {
             continue;
@@ -186,7 +209,11 @@ export async function runAutomationTick(): Promise<number> {
           ? "scheduled"
           : "queued";
 
+        let llmCallsForRule = 0;
+
         for (const video of vidRes.rows) {
+          if (isOnInvalidCooldown(rule.id, video.id)) continue;
+
           // Determine which target accounts actually need this video (skip existing rows & hash duplicates)
           const pendingAccounts: typeof accRes.rows = [];
           for (const acc of accRes.rows) {
@@ -218,7 +245,88 @@ export async function runAutomationTick(): Promise<number> {
           const baseTitle = (video.title || video.original_filename.replace(/\.[^.]+$/, "")).slice(0, 95);
           let tags = templateTags;
 
-          if (rule.use_ai && rule.allow_unreviewed_ai && isLlmConfigured()) {
+          const buildMetadata = (acc: (typeof accRes.rows)[number], captionText: string, tagList: string[]) => {
+            const aiFlag = rule.default_ai_generated || acc.default_ai_generated;
+            return acc.platform === "youtube"
+              ? {
+                  title: baseTitle.replace(/[<>]/g, ""),
+                  description: captionText,
+                  tags: tagList.map((t) => t.replace(/^#/, "")),
+                  categoryId: "22",
+                  defaultLanguage: "en",
+                  privacyStatus: "public",
+                  selfDeclaredMadeForKids: false,
+                  containsSyntheticMedia: aiFlag,
+                  hasPaidProductPlacement: false,
+                  license: "youtube",
+                  embeddable: true,
+                  notifySubscribers: true,
+                  publishAt: null
+                }
+              : acc.platform === "instagram"
+              ? {
+                  caption: captionText.slice(0, 2200),
+                  shareToFeed: true,
+                  thumbOffsetMs: 1000,
+                  coverUrl: null,
+                  collaborators: [],
+                  userTags: [],
+                  locationId: null,
+                  audioName: null,
+                  isAiGenerated: aiFlag,
+                  paidPromotionNote: false
+                }
+              : acc.platform === "facebook"
+              ? {
+                  title: baseTitle.slice(0, 120),
+                  description: captionText,
+                  videoState: "PUBLISHED",
+                  scheduledPublishTime: null,
+                  place: null,
+                  isAiGenerated: aiFlag,
+                  paidPromotionNote: false
+                }
+              : {
+                  mode: "draft",
+                  caption: captionText.slice(0, 2200),
+                  privacyLevel: "",
+                  allowComment: false,
+                  allowDuet: false,
+                  allowStitch: false,
+                  isAigc: aiFlag,
+                  brandContentToggle: false,
+                  brandOrganicToggle: false,
+                  musicUsageConsent: false,
+                  videoCoverTimestampMs: 1000
+                };
+          };
+
+          const validateMeta = (platform: Platform, metadata: Record<string, unknown>) =>
+            platform === "youtube"
+              ? validateYouTubeMetadata(metadata as unknown as YouTubeMetadata)
+              : platform === "instagram"
+              ? validateInstagramMetadata(metadata as unknown as InstagramMetadata)
+              : platform === "facebook"
+              ? validateFacebookMetadata(metadata as unknown as FacebookMetadata)
+              : validateTikTokMetadata(metadata as unknown as TikTokMetadata, false);
+
+          // Pre-validate base template/video metadata BEFORE spending an LLM call
+          const preCaption = composeCaptionWithHashtags(baseCaption, tags);
+          const preValidAccounts = pendingAccounts.filter((acc) =>
+            validateMeta(acc.platform, buildMetadata(acc, preCaption, tags)).valid
+          );
+          if (preValidAccounts.length === 0) {
+            markInvalidCooldown(rule.id, video.id);
+            await recordLog(
+              "warn",
+              "automation",
+              `Skipped "${baseTitle}" for rule "${rule.name}" (cooldown 1h): base metadata invalid for all target accounts.`
+            );
+            continue;
+          }
+
+          if (rule.use_ai && rule.allow_unreviewed_ai && isLlmConfigured() && llmCallsForRule < 1) {
+            llmCallsForRule++;
             try {
               const gen = await generateWithLlm({
                 task: "caption",
@@ -241,70 +349,10 @@ export async function runAutomationTick(): Promise<number> {
           let ruleCreated = 0;
 
           for (const acc of pendingAccounts) {
-            const aiFlag = rule.default_ai_generated || acc.default_ai_generated;
-            const metadata =
-              acc.platform === "youtube"
-                ? {
-                    title: baseTitle.replace(/[<>]/g, ""),
-                    description: finalCaption,
-                    tags: tags.map((t) => t.replace(/^#/, "")),
-                    categoryId: "22",
-                    defaultLanguage: "en",
-                    privacyStatus: "public",
-                    selfDeclaredMadeForKids: false,
-                    containsSyntheticMedia: aiFlag,
-                    hasPaidProductPlacement: false,
-                    license: "youtube",
-                    embeddable: true,
-                    notifySubscribers: true,
-                    publishAt: null
-                  }
-                : acc.platform === "instagram"
-                ? {
-                    caption: finalCaption.slice(0, 2200),
-                    shareToFeed: true,
-                    thumbOffsetMs: 1000,
-                    coverUrl: null,
-                    collaborators: [],
-                    userTags: [],
-                    locationId: null,
-                    audioName: null,
-                    isAiGenerated: aiFlag,
-                    paidPromotionNote: false
-                  }
-                : acc.platform === "facebook"
-                ? {
-                    title: baseTitle.slice(0, 120),
-                    description: finalCaption,
-                    videoState: "PUBLISHED",
-                    scheduledPublishTime: null,
-                    place: null,
-                    isAiGenerated: aiFlag,
-                    paidPromotionNote: false
-                  }
-                : {
-                    mode: "draft",
-                    caption: finalCaption.slice(0, 2200),
-                    privacyLevel: "",
-                    allowComment: false,
-                    allowDuet: false,
-                    allowStitch: false,
-                    isAigc: aiFlag,
-                    brandContentToggle: false,
-                    brandOrganicToggle: false,
-                    musicUsageConsent: false,
-                    videoCoverTimestampMs: 1000
-                  };
+            const metadata = buildMetadata(acc, finalCaption, tags);
 
-            // Validate metadata before inserting so invalid automation posts fail loudly into logs
-            const check =
-              acc.platform === "youtube"
-                ? validateYouTubeMetadata(metadata as unknown as YouTubeMetadata)
-                : acc.platform === "instagram"
-                ? validateInstagramMetadata(metadata as unknown as InstagramMetadata)
-                : acc.platform === "facebook"
-                ? validateFacebookMetadata(metadata as unknown as FacebookMetadata)
-                : validateTikTokMetadata(metadata as unknown as TikTokMetadata, false);
+            // Validate final metadata before inserting so invalid automation posts fail loudly into logs
+            const check = validateMeta(acc.platform, metadata);
             if (!check.valid) {
               await recordLog(
                 "warn",
@@ -345,6 +393,8 @@ export async function runAutomationTick(): Promise<number> {
               videoId: video.id
             });
             break; // One new video per rule per tick
+          } else {
+            markInvalidCooldown(rule.id, video.id);
           }
         }
       } catch (err) {

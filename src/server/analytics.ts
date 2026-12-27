@@ -1,8 +1,12 @@
 import { config } from "./config.js";
 import { query } from "./db.js";
+import { fetchTextWithTimeout, safeJsonParse } from "./http.js";
 import { recordLog } from "./logger.js";
+import { isValidTimeZone } from "./scheduler.js";
 import { getValidToken } from "./tokens.js";
 import type { Platform } from "../shared/types.js";
+
+const ANALYTICS_TIMEOUT_MS = 20_000;
 
 interface SnapshotMetrics {
   views: number | null;
@@ -18,20 +22,46 @@ function toNum(v: unknown): number | null {
   return Number.isFinite(n) ? Math.round(n) : null;
 }
 
+function formatDateInTimeZone(date: Date, timeZone: string): string {
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : "Asia/Kolkata";
+  return new Intl.DateTimeFormat("en-CA", {
+    timeZone: safeTz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(date);
+}
+
+async function fetchJsonSafely<T>(
+  url: string,
+  token: string,
+  fetchFn: typeof fetch
+): Promise<{ ok: true; data: T } | { ok: false; status: number }> {
+  const { res, text } = await fetchTextWithTimeout(
+    url,
+    { headers: { Authorization: `Bearer ${token}` } },
+    ANALYTICS_TIMEOUT_MS,
+    fetchFn
+  );
+  if (!res.ok) return { ok: false, status: res.status };
+  const data = safeJsonParse<T>(text, { code: "ANALYTICS_BAD_JSON" });
+  return { ok: true, data };
+}
+
 async function fetchYouTubeAccountMetrics(
   channelId: string,
   token: string,
   fetchFn: typeof fetch
 ): Promise<SnapshotMetrics> {
-  const res = await fetchFn(
-    `https://www.googleapis.com/youtube/v3/channels?part=statistics&id=${encodeURIComponent(channelId)}`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as {
+  const result = await fetchJsonSafely<{
     items?: Array<{ statistics?: { viewCount?: string; subscriberCount?: string; hiddenSubscriberCount?: boolean } }>;
-  };
-  const stats = data.items?.[0]?.statistics;
+  }>(
+    `https://www.googleapis.com/youtube/v3/channels?part=statistics&id=${encodeURIComponent(channelId)}`,
+    token,
+    fetchFn
+  );
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
+  const stats = result.data.items?.[0]?.statistics;
   return {
     views: stats?.viewCount != null ? toNum(stats.viewCount) : null,
     likes: null,
@@ -47,15 +77,15 @@ async function fetchYouTubeVideoMetrics(
   token: string,
   fetchFn: typeof fetch
 ): Promise<SnapshotMetrics> {
-  const res = await fetchFn(
-    `https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${encodeURIComponent(videoId)}`,
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as {
+  const result = await fetchJsonSafely<{
     items?: Array<{ statistics?: { viewCount?: string; likeCount?: string; commentCount?: string } }>;
-  };
-  const stats = data.items?.[0]?.statistics;
+  }>(
+    `https://www.googleapis.com/youtube/v3/videos?part=statistics&id=${encodeURIComponent(videoId)}`,
+    token,
+    fetchFn
+  );
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
+  const stats = result.data.items?.[0]?.statistics;
   return {
     views: stats?.viewCount != null ? toNum(stats.viewCount) : null,
     likes: stats?.likeCount != null ? toNum(stats.likeCount) : null,
@@ -73,17 +103,16 @@ async function fetchInstagramAccountMetrics(
 ): Promise<SnapshotMetrics> {
   const url = `https://graph.instagram.com/${config.instagram.graphVersion}/${encodeURIComponent(
     igId
-  )}?fields=followers_count,media_count&access_token=${encodeURIComponent(token)}`;
-  const res = await fetchFn(url);
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as { followers_count?: number; media_count?: number };
+  )}?fields=followers_count,media_count`;
+  const result = await fetchJsonSafely<{ followers_count?: number; media_count?: number }>(url, token, fetchFn);
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
   return {
     views: null,
     likes: null,
     comments: null,
     shares: null,
-    followerCount: data.followers_count != null ? toNum(data.followers_count) : null,
-    raw: data as Record<string, unknown>
+    followerCount: result.data.followers_count != null ? toNum(result.data.followers_count) : null,
+    raw: result.data as Record<string, unknown>
   };
 }
 
@@ -94,14 +123,13 @@ async function fetchInstagramMediaMetrics(
 ): Promise<SnapshotMetrics> {
   const url = `https://graph.instagram.com/${config.instagram.graphVersion}/${encodeURIComponent(
     mediaId
-  )}/insights?metric=views,likes,comments,shares&access_token=${encodeURIComponent(token)}`;
-  const res = await fetchFn(url);
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as {
+  )}/insights?metric=views,likes,comments,shares`;
+  const result = await fetchJsonSafely<{
     data?: Array<{ name: string; values?: Array<{ value: number }> }>;
-  };
+  }>(url, token, fetchFn);
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
   const map: Record<string, number | null> = {};
-  for (const row of data.data ?? []) {
+  for (const row of result.data.data ?? []) {
     map[row.name] = row.values?.[0]?.value != null ? toNum(row.values[0].value) : null;
   }
   return {
@@ -121,22 +149,21 @@ async function fetchFacebookAccountMetrics(
 ): Promise<SnapshotMetrics> {
   const url = `https://graph.facebook.com/${config.facebook.graphVersion}/${encodeURIComponent(
     pageId
-  )}?fields=followers_count,fan_count&access_token=${encodeURIComponent(token)}`;
-  const res = await fetchFn(url);
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as { followers_count?: number; fan_count?: number };
+  )}?fields=followers_count,fan_count`;
+  const result = await fetchJsonSafely<{ followers_count?: number; fan_count?: number }>(url, token, fetchFn);
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
   return {
     views: null,
     likes: null,
     comments: null,
     shares: null,
     followerCount:
-      data.followers_count != null
-        ? toNum(data.followers_count)
-        : data.fan_count != null
-        ? toNum(data.fan_count)
+      result.data.followers_count != null
+        ? toNum(result.data.followers_count)
+        : result.data.fan_count != null
+        ? toNum(result.data.fan_count)
         : null,
-    raw: data as Record<string, unknown>
+    raw: result.data as Record<string, unknown>
   };
 }
 
@@ -147,14 +174,13 @@ async function fetchFacebookReelMetrics(
 ): Promise<SnapshotMetrics> {
   const url = `https://graph.facebook.com/${config.facebook.graphVersion}/${encodeURIComponent(
     videoId
-  )}/video_insights?metric=blue_reels_play_count,total_video_views&access_token=${encodeURIComponent(token)}`;
-  const res = await fetchFn(url);
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as {
+  )}/video_insights?metric=blue_reels_play_count,total_video_views`;
+  const result = await fetchJsonSafely<{
     data?: Array<{ name: string; values?: Array<{ value: number }> }>;
-  };
+  }>(url, token, fetchFn);
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
   const map: Record<string, number | null> = {};
-  for (const row of data.data ?? []) {
+  for (const row of result.data.data ?? []) {
     map[row.name] = row.values?.[0]?.value != null ? toNum(row.values[0].value) : null;
   }
   return {
@@ -171,15 +197,15 @@ async function fetchTikTokAccountMetrics(
   token: string,
   fetchFn: typeof fetch
 ): Promise<SnapshotMetrics> {
-  const res = await fetchFn(
-    "https://open.tiktokapis.com/v2/user/info/?fields=follower_count,likes_count,video_count",
-    { headers: { Authorization: `Bearer ${token}` } }
-  );
-  if (!res.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: res.status } };
-  const data = (await res.json()) as {
+  const result = await fetchJsonSafely<{
     data?: { user?: { follower_count?: number; likes_count?: number; video_count?: number } };
-  };
-  const u = data.data?.user;
+  }>(
+    "https://open.tiktokapis.com/v2/user/info/?fields=follower_count,likes_count,video_count",
+    token,
+    fetchFn
+  );
+  if (!result.ok) return { views: null, likes: null, comments: null, shares: null, followerCount: null, raw: { status: result.status } };
+  const u = result.data.data?.user;
   return {
     views: null,
     likes: u?.likes_count != null ? toNum(u.likes_count) : null,
@@ -191,6 +217,14 @@ async function fetchTikTokAccountMetrics(
 }
 
 export async function collectDailyAnalytics(fetchFn: typeof fetch = fetch): Promise<number> {
+  const settingsRes = await query<{ value_json: { timezone?: string } }>(
+    `SELECT value_json FROM app_settings WHERE key = 'general'`
+  );
+  const snapshotDate = formatDateInTimeZone(
+    new Date(),
+    settingsRes.rows[0]?.value_json?.timezone || "Asia/Kolkata"
+  );
+
   const accountsRes = await query<{ id: string; platform: Platform; platform_account_id: string }>(
     `SELECT id, platform, platform_account_id FROM social_accounts WHERE status = 'connected'`
   );
@@ -215,7 +249,7 @@ export async function collectDailyAnalytics(fetchFn: typeof fetch = fetch): Prom
         `INSERT INTO analytics_snapshots (
            social_account_id, platform_post_id, platform, snapshot_date,
            views, likes, comments, shares, follower_count, raw_json
-         ) VALUES ($1, NULL, $2, CURRENT_DATE, $3, $4, $5, $6, $7, $8::jsonb)
+         ) VALUES ($1, NULL, $2, $3::date, $4, $5, $6, $7, $8, $9::jsonb)
          ON CONFLICT (social_account_id, snapshot_date) WHERE platform_post_id IS NULL
          DO UPDATE SET
            views = COALESCE(EXCLUDED.views, analytics_snapshots.views),
@@ -227,6 +261,7 @@ export async function collectDailyAnalytics(fetchFn: typeof fetch = fetch): Prom
         [
           acc.id,
           acc.platform,
+          snapshotDate,
           accMetrics.views,
           accMetrics.likes,
           accMetrics.comments,
@@ -263,7 +298,7 @@ export async function collectDailyAnalytics(fetchFn: typeof fetch = fetch): Prom
           `INSERT INTO analytics_snapshots (
              social_account_id, platform_post_id, platform, snapshot_date,
              views, likes, comments, shares, follower_count, raw_json
-           ) VALUES ($1, $2, $3, CURRENT_DATE, $4, $5, $6, $7, NULL, $8::jsonb)
+           ) VALUES ($1, $2, $3, $4::date, $5, $6, $7, $8, NULL, $9::jsonb)
            ON CONFLICT (social_account_id, platform_post_id, snapshot_date) WHERE platform_post_id IS NOT NULL
            DO UPDATE SET
              views = COALESCE(EXCLUDED.views, analytics_snapshots.views),
@@ -271,7 +306,7 @@ export async function collectDailyAnalytics(fetchFn: typeof fetch = fetch): Prom
              comments = COALESCE(EXCLUDED.comments, analytics_snapshots.comments),
              shares = COALESCE(EXCLUDED.shares, analytics_snapshots.shares),
              raw_json = EXCLUDED.raw_json`,
-          [acc.id, post.id, acc.platform, m.views, m.likes, m.comments, m.shares, JSON.stringify(m.raw)]
+          [acc.id, post.id, acc.platform, snapshotDate, m.views, m.likes, m.comments, m.shares, JSON.stringify(m.raw)]
         );
         saved++;
       }

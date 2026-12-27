@@ -8,10 +8,11 @@ const SECRET_PATTERNS = [
   /rft\.[A-Za-z0-9._-]{20,}/g,
   /AIza[0-9A-Za-z_-]{20,}/g,
   /sk-[A-Za-z0-9_-]{20,}/g,
+  /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /OAuth\s+[A-Za-z0-9._~+/-]+=*/gi,
   /(postgres(?:ql)?:\/\/[^:\s/]+:)([^@\s]+)(@)/gi,
-  /(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier)=([^&\s]+)/gi
+  /\b(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s]+)/gi
 ];
 
 export function redactSecrets(input: string): string {
@@ -26,17 +27,24 @@ export function redactSecrets(input: string): string {
   return out;
 }
 
-export function sanitizeObject(obj: Record<string, unknown>): Record<string, unknown> {
+function sanitizeValue(value: unknown, depth = 0): unknown {
+  if (depth > 5) return "[TRUNCATED]";
+  if (typeof value === "string") return redactSecrets(value);
+  if (Array.isArray(value)) return value.map((item) => sanitizeValue(item, depth + 1));
+  if (value && typeof value === "object") {
+    return sanitizeObject(value as Record<string, unknown>, depth + 1);
+  }
+  return value;
+}
+
+export function sanitizeObject(obj: Record<string, unknown>, depth = 0): Record<string, unknown> {
+  if (depth > 5) return { _: "[TRUNCATED]" };
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (/token|secret|password|cookie|authorization|key/i.test(k)) {
+    if (/token|secret|password|cookie|authorization|api_key|app_key|access_key/i.test(k)) {
       out[k] = "[REDACTED]";
-    } else if (typeof v === "string") {
-      out[k] = redactSecrets(v);
-    } else if (v && typeof v === "object" && !Array.isArray(v)) {
-      out[k] = sanitizeObject(v as Record<string, unknown>);
     } else {
-      out[k] = v;
+      out[k] = sanitizeValue(v, depth);
     }
   }
   return out;

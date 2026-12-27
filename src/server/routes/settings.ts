@@ -38,6 +38,13 @@ settingsRouter.patch("/", async (req, res) => {
     res.status(400).json({ error: "Invalid settings values." });
     return;
   }
+  if (parsed.data.timezone !== undefined) {
+    const { isValidTimeZone } = await import("../scheduler.js");
+    if (!isValidTimeZone(parsed.data.timezone)) {
+      res.status(400).json({ error: `Invalid IANA timezone "${parsed.data.timezone}".` });
+      return;
+    }
+  }
   const existing = await query<{ value_json: Partial<AppSettingsDTO> }>(
     `SELECT value_json FROM app_settings WHERE key = 'general'`
   );
@@ -115,16 +122,29 @@ settingsRouter.post("/restore", async (req, res) => {
     templates?: Array<{ name: string; kind?: string; platform?: string | null; body: string; hashtags?: string[] }>;
     scheduleSlots?: Array<{ label?: string | null; day_of_week?: number | null; time_of_day: string; timezone?: string; platforms?: string[]; enabled?: boolean }>;
   };
-  if (!payload || typeof payload !== "object") {
-    res.status(400).json({ error: "Invalid backup JSON." });
+  if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
+    res.status(400).json({ error: "Invalid backup JSON: expected a JSON object." });
     return;
   }
 
-  const restored = { settings: false, folders: 0, templates: 0, scheduleSlots: 0, skippedAutomationRules: Array.isArray((payload as { automationRules?: unknown[] }).automationRules) ? (payload as { automationRules: unknown[] }).automationRules.length : 0 };
+  const { isValidTimeZone } = await import("../scheduler.js");
+  const restored = {
+    settings: false,
+    folders: 0,
+    templates: 0,
+    scheduleSlots: 0,
+    skippedInvalidSlots: 0,
+    skippedAutomationRules: Array.isArray((payload as { automationRules?: unknown[] }).automationRules)
+      ? (payload as { automationRules: unknown[] }).automationRules.length
+      : 0
+  };
 
   await withTransaction(async (client) => {
-    if (payload.settings) {
+    if (payload.settings && typeof payload.settings === "object" && !Array.isArray(payload.settings)) {
       const merged = { ...DEFAULT_SETTINGS, ...payload.settings };
+      if (!isValidTimeZone(merged.timezone)) {
+        merged.timezone = DEFAULT_SETTINGS.timezone;
+      }
       await client.query(
         `INSERT INTO app_settings (key, value_json, updated_at)
          VALUES ('general', $1::jsonb, NOW())
@@ -134,31 +154,50 @@ settingsRouter.post("/restore", async (req, res) => {
       restored.settings = true;
     }
     for (const f of payload.folders ?? []) {
-      if (!f.name) continue;
+      if (!f || typeof f.name !== "string" || !f.name.trim()) continue;
       const ins = await client.query(
         `INSERT INTO folders (name, description, color) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING`,
-        [f.name, f.description ?? null, f.color ?? "#6B7280"]
+        [f.name.trim(), f.description ?? null, f.color ?? "#6B7280"]
       );
       if (ins.rowCount) restored.folders += ins.rowCount;
     }
     for (const t of payload.templates ?? []) {
-      if (!t.name || !t.body) continue;
-      await client.query(
-        `INSERT INTO templates (name, kind, platform, body, hashtags) VALUES ($1, $2, $3, $4, $5::text[])`,
-        [t.name, t.kind === "ai_prompt" ? "ai_prompt" : "caption", t.platform ?? null, t.body, t.hashtags ?? []]
+      if (!t || typeof t.name !== "string" || !t.name.trim() || typeof t.body !== "string" || !t.body) continue;
+      const ins = await client.query(
+        `INSERT INTO templates (name, kind, platform, body, hashtags)
+         SELECT $1, $2, $3, $4, $5::text[]
+         WHERE NOT EXISTS (SELECT 1 FROM templates WHERE name = $1 AND body = $4)`,
+        [t.name.trim(), t.kind === "ai_prompt" ? "ai_prompt" : "caption", t.platform ?? null, t.body, t.hashtags ?? []]
       );
-      restored.templates++;
+      if (ins.rowCount) restored.templates += ins.rowCount;
     }
     for (const s of payload.scheduleSlots ?? []) {
-      if (!s.time_of_day || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time_of_day)) continue;
+      if (!s || !s.time_of_day || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time_of_day)) {
+        restored.skippedInvalidSlots++;
+        continue;
+      }
+      const tz = s.timezone || "UTC";
+      if (!isValidTimeZone(tz)) {
+        restored.skippedInvalidSlots++;
+        continue;
+      }
       await client.query(
         `INSERT INTO schedule_slots (label, day_of_week, time_of_day, timezone, platforms, enabled)
-         VALUES ($1, $2, $3, $4, $5::text[], $6)`,
-        [s.label ?? null, s.day_of_week ?? null, s.time_of_day, s.timezone ?? "UTC", s.platforms ?? ["youtube", "instagram", "facebook", "tiktok"], s.enabled !== false]
+         SELECT $1, $2, $3, $4, $5::text[], $6
+         WHERE NOT EXISTS (
+           SELECT 1 FROM schedule_slots
+           WHERE day_of_week IS NOT DISTINCT FROM $2 AND time_of_day = $3 AND timezone = $4
+         )`,
+        [s.label ?? null, s.day_of_week ?? null, s.time_of_day, tz, s.platforms ?? ["youtube", "instagram", "facebook", "tiktok"], s.enabled !== false]
       );
       restored.scheduleSlots++;
     }
   });
 
-  res.json({ ok: true, restored });
+  const note =
+    restored.skippedAutomationRules > 0
+      ? `Restored backup. ${restored.skippedAutomationRules} automation rule(s) were skipped because account IDs are not portable across instances — recreate them in Automation.`
+      : undefined;
+
+  res.json({ ok: true, restored, note });
 });

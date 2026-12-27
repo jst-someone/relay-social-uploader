@@ -178,23 +178,27 @@ async function hydrateVideo(
 }
 
 videosRouter.get("/", async (req, res) => {
-  const limit = Math.min(200, Math.max(1, Number(req.query.limit ?? 100)));
+  const rawLimit = Number(req.query.limit ?? 100);
+  const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 100;
   const folderId = typeof req.query.folderId === "string" && req.query.folderId ? req.query.folderId : null;
   const cleanupCfg = await getCleanupSettings();
 
   const videosRes = folderId
     ? await query<VideoDbRow>(
         `SELECT * FROM videos WHERE folder_id = $1 ORDER BY created_at DESC LIMIT $2`,
-        [folderId, limit]
+        [folderId, limit + 1]
       )
-    : await query<VideoDbRow>(`SELECT * FROM videos ORDER BY created_at DESC LIMIT $1`, [limit]);
+    : await query<VideoDbRow>(`SELECT * FROM videos ORDER BY created_at DESC LIMIT $1`, [limit + 1]);
 
   if (videosRes.rows.length === 0) {
-    res.json({ videos: [] });
+    res.json({ videos: [], hasMore: false });
     return;
   }
 
-  const ids = videosRes.rows.map((v) => v.id);
+  const hasMore = videosRes.rows.length > limit;
+  const pageRows = hasMore ? videosRes.rows.slice(0, limit) : videosRes.rows;
+
+  const ids = pageRows.map((v) => v.id);
   const postsRes = await query<PostDbRow>(
     `SELECT pp.*, sa.name AS account_name
      FROM platform_posts pp
@@ -212,9 +216,9 @@ videosRouter.get("/", async (req, res) => {
   }
 
   const videos = await Promise.all(
-    videosRes.rows.map((v) => hydrateVideo(v, grouped.get(v.id) ?? [], cleanupCfg, false))
+    pageRows.map((v) => hydrateVideo(v, grouped.get(v.id) ?? [], cleanupCfg, false))
   );
-  res.json({ videos });
+  res.json({ videos, hasMore });
 });
 
 videosRouter.get("/:id", async (req, res) => {

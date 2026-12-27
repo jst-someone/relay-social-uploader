@@ -182,8 +182,9 @@ async function safeNotify(input: Parameters<typeof createNotification>[0]): Prom
 export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void> {
   const lockToken = job.lock_token;
   let lockLost = false;
+  const lockAbort = new AbortController();
 
-  // Heartbeat refreshes locked_at while long uploads are active; stops itself if lock was lost
+  // Heartbeat refreshes locked_at while long uploads are active; stops itself & aborts in-flight work if lock was lost
   const heartbeat = setInterval(() => {
     if (lockLost) return;
     void query(
@@ -191,7 +192,10 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       [job.id, lockToken]
     )
       .then((res) => {
-        if (res.rowCount === 0) lockLost = true;
+        if (res.rowCount === 0) {
+          lockLost = true;
+          lockAbort.abort(new Error("Job lock was lost to another worker."));
+        }
       })
       .catch(() => undefined);
   }, LOCK_HEARTBEAT_MS);
@@ -249,6 +253,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
     );
     if (updated.rowCount === 0) {
       lockLost = true;
+      lockAbort.abort(new Error("Job lock was lost to another worker."));
       throw new ProviderError({
         code: "LOCK_LOST",
         message: "Job lock was lost to another worker; aborting stale write.",
@@ -275,26 +280,60 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       containerId: job.container_id,
       remoteId: job.remote_id,
       status: job.status,
+      signal: lockAbort.signal,
       saveProgress,
       getRangeStream: async (start, endInclusive) => {
         const { stream } = await getObjectRangeStream(job.storage_key, start, endInclusive);
+        const onAbort = () => {
+          (stream as { destroy?: (err?: Error) => void }).destroy?.(new Error("Job lock lost; aborting range stream."));
+        };
+        if (lockAbort.signal.aborted) {
+          onAbort();
+          throw new ProviderError({ code: "LOCK_LOST", message: "Job lock lost before stream read.", retryable: false });
+        }
+        lockAbort.signal.addEventListener("abort", onAbort, { once: true });
+        stream.once("end", () => lockAbort.signal.removeEventListener("abort", onAbort));
+        stream.once("close", () => lockAbort.signal.removeEventListener("abort", onAbort));
         return stream;
       },
       getSignedVideoUrl: (expiresInSec = 7200) =>
         getPresignedGetUrl(job.storage_key, expiresInSec),
-      getSignedCoverUrl: async (expiresInSec = 7200) =>
-        job.cover_key ? getPresignedGetUrl(job.cover_key, expiresInSec) : null,
-      getCoverBuffer: async () => (job.cover_key ? getObjectBuffer(job.cover_key) : null)
+      getSignedCoverUrl: async (expiresInSec = 7200) => {
+        if (!job.cover_key) return null;
+        try {
+          const { headObject } = await import("../storage.js");
+          await headObject(job.cover_key);
+          return getPresignedGetUrl(job.cover_key, expiresInSec);
+        } catch (err) {
+          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+          if (e?.name === "NoSuchKey" || e?.name === "NotFound" || e?.Code === "NoSuchKey" || e?.$metadata?.httpStatusCode === 404) {
+            return null;
+          }
+          throw err;
+        }
+      },
+      getCoverBuffer: async () => {
+        if (!job.cover_key) return null;
+        try {
+          return await getObjectBuffer(job.cover_key);
+        } catch (err) {
+          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+          if (e?.name === "NoSuchKey" || e?.name === "NotFound" || e?.Code === "NoSuchKey" || e?.$metadata?.httpStatusCode === 404) {
+            return null;
+          }
+          throw err;
+        }
+      }
     });
 
     let outcome: PublishOutcome;
     try {
       outcome = await dispatchToProvider(job.platform, buildCtx(accessToken));
     } catch (firstErr) {
-      // If a long upload crossed token expiry mid-flight (401), refresh once (deduped via staleAccessToken) and resume
+      // If a long upload crossed token expiry mid-flight (401 or Meta code 190/needsReconnect), refresh once (deduped via staleAccessToken) and resume
       if (
         firstErr instanceof ProviderError &&
-        firstErr.httpStatus === 401 &&
+        (firstErr.httpStatus === 401 || firstErr.needsReconnect) &&
         job.platform !== "facebook"
       ) {
         const stale = accessToken;
@@ -317,6 +356,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         );
         if (!latest.rows[0]) {
           lockLost = true;
+          lockAbort.abort(new Error("Job lock lost before refresh retry."));
           throw new ProviderError({ code: "LOCK_LOST", message: "Job lock lost before refresh retry.", retryable: false });
         }
         job.upload_session_url = latest.rows[0].upload_session_url;
@@ -404,17 +444,30 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       return;
     }
 
-    // Native provider scheduling: park at scheduled_for (or +2 min propagation wait if already past due)
+    // Native provider scheduling: park at scheduled_for (or metadata publishAt/scheduledPublishTime) before checking live status
     let nextAttemptAt: string | null = null;
     if (outcome.status === "scheduled") {
-      const targetMs = job.scheduled_for ? job.scheduled_for.getTime() : NaN;
-      if (Number.isFinite(targetMs) && targetMs > Date.now()) {
-        nextAttemptAt = new Date(targetMs).toISOString();
+      const metaPublishIso =
+        typeof job.metadata_json.publishAt === "string" && job.metadata_json.publishAt
+          ? job.metadata_json.publishAt
+          : typeof job.metadata_json.scheduledPublishTime === "string" && job.metadata_json.scheduledPublishTime
+          ? job.metadata_json.scheduledPublishTime
+          : null;
+      const rawTargetMs = job.scheduled_for
+        ? job.scheduled_for.getTime()
+        : metaPublishIso
+        ? Date.parse(metaPublishIso)
+        : NaN;
+      if (Number.isFinite(rawTargetMs) && rawTargetMs > Date.now()) {
+        nextAttemptAt = new Date(rawTargetMs).toISOString();
+      } else if (!Number.isFinite(rawTargetMs)) {
+        // Unknown scheduled time — park +15 min instead of rapid 2-min reparks
+        nextAttemptAt = new Date(Date.now() + 15 * 60_000).toISOString();
       } else {
         // Past publishAt but provider hasn't flipped yet — cap propagation retries via poll_count
         const nextPollCount = job.poll_count + 1;
         if (nextPollCount >= 10) {
-          await query(
+          const timeoutRes = await query(
             `UPDATE platform_posts
              SET status = 'needs_check',
                  poll_count = $3,
@@ -432,6 +485,11 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
               `Scheduled publish time passed on ${job.platform}, but live status could not be confirmed yet. Check the post in ${job.platform}.`
             ]
           );
+          if (!timeoutRes.rowCount) {
+            lockLost = true;
+            await safeRecordLog("warn", "runner", `Lost lock writing SCHEDULE_PROPAGATION_TIMEOUT for post ${job.id}.`);
+            return;
+          }
           await safeNotify({
             kind: "needs_check",
             title: `Check scheduled ${job.platform} post`,
@@ -441,7 +499,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           return;
         }
         nextAttemptAt = new Date(Date.now() + (outcome.nextPollDelayMs ?? 120_000)).toISOString();
-        await query(
+        const reparkRes = await query(
           `UPDATE platform_posts
            SET status = 'scheduled',
                remote_id = COALESCE($3, remote_id),
@@ -467,6 +525,10 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
             nextAttemptAt
           ]
         );
+        if (!reparkRes.rowCount) {
+          lockLost = true;
+          await safeRecordLog("warn", "runner", `Lost lock while reparking scheduled post ${job.id}.`);
+        }
         return;
       }
     }

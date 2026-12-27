@@ -35,15 +35,18 @@ export async function exchangeFacebookCode(
   code: string,
   fetchFn: typeof fetch = fetch
 ): Promise<{ userAccessToken: string; expiresIn: number | null }> {
-  const shortUrl = new URL(`${graphBase()}/oauth/access_token`);
-  shortUrl.searchParams.set("client_id", config.facebook.appId);
-  shortUrl.searchParams.set("client_secret", config.facebook.appSecret);
-  shortUrl.searchParams.set("redirect_uri", getRedirectUri("facebook"));
-  shortUrl.searchParams.set("code", code);
-
   const { res: shortRes, text: shortText } = await fetchTextWithTimeout(
-    shortUrl.toString(),
-    {},
+    `${graphBase()}/oauth/access_token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: config.facebook.appId,
+        client_secret: config.facebook.appSecret,
+        redirect_uri: getRedirectUri("facebook"),
+        code
+      })
+    },
     TOKEN_TIMEOUT_MS,
     fetchFn
   );
@@ -55,15 +58,18 @@ export async function exchangeFacebookCode(
   });
 
   // Exchange for long-lived user token (~60 days); Page tokens minted from it do not expire automatically
-  const longUrl = new URL(`${graphBase()}/oauth/access_token`);
-  longUrl.searchParams.set("grant_type", "fb_exchange_token");
-  longUrl.searchParams.set("client_id", config.facebook.appId);
-  longUrl.searchParams.set("client_secret", config.facebook.appSecret);
-  longUrl.searchParams.set("fb_exchange_token", shortData.access_token);
-
   const { res: longRes, text: longText } = await fetchTextWithTimeout(
-    longUrl.toString(),
-    {},
+    `${graphBase()}/oauth/access_token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        grant_type: "fb_exchange_token",
+        client_id: config.facebook.appId,
+        client_secret: config.facebook.appSecret,
+        fb_exchange_token: shortData.access_token
+      })
+    },
     TOKEN_TIMEOUT_MS,
     fetchFn
   );
@@ -174,15 +180,20 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     );
     if (!startRes.ok) throw classifyHttpError(startRes.status, startText, "FB_REEL_START_FAILED");
 
-    const startData = safeJsonParse<{ video_id?: string; upload_url?: string }>(startText, {
+    const startData = safeJsonParse<{ video_id?: unknown; upload_url?: unknown }>(startText, {
       code: "FB_START_BAD_JSON",
-      retryable: true
+      needsCheck: true
     });
-    if (!startData.video_id || !startData.upload_url) {
+    if (
+      typeof startData.video_id !== "string" ||
+      !startData.video_id ||
+      typeof startData.upload_url !== "string" ||
+      !startData.upload_url
+    ) {
       throw new ProviderError({
         code: "FB_MISSING_UPLOAD_URL",
         message: "Facebook video_reels start phase did not return video_id/upload_url.",
-        retryable: true
+        needsCheck: true
       });
     }
     videoId = startData.video_id;
@@ -303,14 +314,13 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     }
   }
 
-  // Phase 4: Poll Reel processing status
+  // Phase 4: Poll Reel processing status (token in Authorization header, not query string)
   const pollUrl = new URL(`${graphBase()}/${encodeURIComponent(videoId)}`);
   pollUrl.searchParams.set("fields", "status,permalink_url");
-  pollUrl.searchParams.set("access_token", ctx.accessToken);
 
   const { res: pollRes, text: pollText } = await fetchTextWithTimeout(
     pollUrl.toString(),
-    {},
+    { headers: { Authorization: `Bearer ${ctx.accessToken}` }, signal: ctx.signal },
     undefined,
     fetchFn
   );
@@ -357,23 +367,22 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
       : `https://www.facebook.com${pollData.permalink_url}`
     : `https://www.facebook.com/reel/${videoId}`;
 
-  const scheduledMs = meta.scheduledPublishTime ? Date.parse(meta.scheduledPublishTime) : NaN;
-  const isFutureScheduled =
-    meta.videoState === "SCHEDULED" &&
-    Number.isFinite(scheduledMs) &&
-    scheduledMs > Date.now();
-
+  // Provider-confirmed transition: for SCHEDULED Reels, require publishing_phase === 'complete'
+  // before marking published; never flip solely on local clock.
   const finalStatus =
     meta.videoState === "DRAFT"
       ? "draft_sent"
-      : isFutureScheduled
-      ? "scheduled"
+      : meta.videoState === "SCHEDULED"
+      ? pubPhase === "complete"
+        ? "published"
+        : "scheduled"
       : "published";
 
   return {
     status: finalStatus,
     remoteId: videoId,
     publishedUrl,
-    actualProcessingStatus: videoStatus
+    actualProcessingStatus: videoStatus,
+    ...(finalStatus === "scheduled" ? { nextPollDelayMs: 120_000 } : {})
   };
 }

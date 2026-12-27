@@ -1,5 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
-import { fetchTextWithTimeout, fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
+import { fetchTextWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
 import type { TikTokMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -188,7 +188,7 @@ export async function queryTikTokCreatorInfo(
   duetDisabled: boolean;
   stitchDisabled: boolean;
 }> {
-  const res = await fetchWithTimeout(
+  const { res, text } = await fetchTextWithTimeout(
     "https://open.tiktokapis.com/v2/post/publish/creator_info/query/",
     {
       method: "POST",
@@ -200,7 +200,6 @@ export async function queryTikTokCreatorInfo(
     undefined,
     fetchFn
   );
-  const text = await res.text();
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_CREATOR_INFO_FAILED");
 
   const data = safeJsonParse<{
@@ -351,7 +350,7 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
       const stream = await ctx.getRangeStream(offset, endInclusive);
       const buffer = await readStreamToBuffer(stream);
 
-      const putRes = await fetchWithTimeout(
+      const { res: putRes, text: putText } = await fetchTextWithTimeout(
         uploadUrl,
         {
           method: "PUT",
@@ -360,14 +359,15 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
             "Content-Length": String(chunkLen),
             "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
           },
-          body: buffer
+          body: buffer,
+          signal: ctx.signal
         },
         UPLOAD_FETCH_TIMEOUT_MS,
         fetchFn
       );
 
       if (putRes.status !== 200 && putRes.status !== 201 && putRes.status !== 206) {
-        throw classifyHttpError(putRes.status, await putRes.text(), "TIKTOK_CHUNK_FAILED");
+        throw classifyHttpError(putRes.status, putText, "TIKTOK_CHUNK_FAILED");
       }
 
       offset = endInclusive + 1;
@@ -378,7 +378,7 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
   }
 
   // Step 3: Poll publish status
-  const statusRes = await fetchWithTimeout(
+  const { res: statusRes, text: statusText } = await fetchTextWithTimeout(
     "https://open.tiktokapis.com/v2/post/publish/status/fetch/",
     {
       method: "POST",
@@ -386,12 +386,12 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
         Authorization: `Bearer ${ctx.accessToken}`,
         "Content-Type": "application/json; charset=UTF-8"
       },
-      body: JSON.stringify({ publish_id: publishId })
+      body: JSON.stringify({ publish_id: publishId }),
+      signal: ctx.signal
     },
     undefined,
     fetchFn
   );
-  const statusText = await statusRes.text();
   if (!statusRes.ok) throw classifyHttpError(statusRes.status, statusText, "TIKTOK_STATUS_FAILED");
 
   const statusData = safeJsonParse<{

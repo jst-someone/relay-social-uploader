@@ -65,7 +65,14 @@ export function CalendarPage({
   const load = useCallback(async () => {
     setLoading(true);
     try {
-      const [calRes, slotRes] = await Promise.all([api.listCalendarPosts(), api.listSlots()]);
+      const from = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+      from.setDate(from.getDate() - 7);
+      const to = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0);
+      to.setDate(to.getDate() + 8);
+      const [calRes, slotRes] = await Promise.all([
+        api.listCalendarPosts(from.toISOString(), to.toISOString()),
+        api.listSlots()
+      ]);
       setPosts(calRes.posts);
       setSlots(slotRes.slots);
     } catch (err) {
@@ -73,11 +80,20 @@ export function CalendarPage({
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [anchor, notify]);
 
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    if (!selected) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setSelected(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [selected]);
 
   const shiftAnchor = (dir: number) => {
     const next = new Date(anchor);
@@ -453,7 +469,12 @@ export function CalendarPage({
 
       {/* Selected Post Action Modal (bottom sheet on phones) */}
       {selected && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label={`Post details: ${selected.videoTitle}`}
+        >
           <div className="studio-card w-full max-w-md p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">

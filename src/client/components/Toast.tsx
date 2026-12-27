@@ -46,6 +46,8 @@ export function ToastProvider({ children }: { children: ReactNode }) {
           return (
             <div
               key={item.id}
+              role={item.kind === "error" ? "alert" : "status"}
+              aria-live={item.kind === "error" ? "assertive" : "polite"}
               className="pointer-events-auto flex items-start gap-2.5 rounded-xl border border-border-strong bg-surface px-3.5 py-3 shadow-soft"
             >
               <Icon className={`mt-0.5 h-4 w-4 shrink-0 ${tone}`} />

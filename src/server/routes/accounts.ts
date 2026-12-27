@@ -96,38 +96,62 @@ accountsRouter.get("/:id/tiktok-creator-info", async (req, res) => {
 accountsRouter.post("/:id/disconnect", async (req, res) => {
   const id = String(req.params.id);
   const force = req.query.force === "1";
-  const existing = await query<{
-    id: string;
-    platform: string;
-    access_token_enc: string;
-    refresh_token_enc: string | null;
-  }>(`SELECT id, platform, access_token_enc, refresh_token_enc FROM social_accounts WHERE id = $1`, [
-    id
-  ]);
 
-  if (existing.rowCount === 0) {
+  const { withTransaction } = await import("../db.js");
+  const outcome = await withTransaction(async (client) => {
+    const existing = await client.query<{
+      id: string;
+      platform: string;
+      access_token_enc: string;
+      refresh_token_enc: string | null;
+    }>(
+      `SELECT id, platform, access_token_enc, refresh_token_enc
+       FROM social_accounts WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+
+    if (existing.rowCount === 0) {
+      return { status: "not_found" as const };
+    }
+
+    if (!force) {
+      const active = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+         FROM platform_posts
+         WHERE social_account_id = $1
+           AND locked_at IS NOT NULL
+           AND locked_at >= NOW() - interval '5 minutes'`,
+        [id]
+      );
+      if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+        return { status: "busy" as const };
+      }
+    }
+
+    const row = existing.rows[0];
+    // Remove dangling references from automation_rules before deleting the account
+    await client.query(
+      `UPDATE automation_rules
+       SET account_ids = array_remove(account_ids, $1::uuid), updated_at = NOW()
+       WHERE $1::uuid = ANY(account_ids)`,
+      [id]
+    );
+    await client.query(`DELETE FROM social_accounts WHERE id = $1`, [id]);
+    return { status: "deleted" as const, row };
+  });
+
+  if (outcome.status === "not_found") {
     res.status(404).json({ error: "Account not found." });
     return;
   }
-
-  if (!force) {
-    const active = await query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt
-       FROM platform_posts
-       WHERE social_account_id = $1
-         AND locked_at IS NOT NULL
-         AND locked_at >= NOW() - interval '5 minutes'`,
-      [id]
-    );
-    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
-      res.status(409).json({
-        error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
-      });
-      return;
-    }
+  if (outcome.status === "busy") {
+    res.status(409).json({
+      error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
+    });
+    return;
   }
 
-  const row = existing.rows[0];
+  const row = outcome.row;
   if (row.platform === "youtube") {
     try {
       const tokenToRevoke = row.refresh_token_enc
@@ -135,13 +159,13 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
         : decryptToken(row.access_token_enc, config.tokenEncKey);
       await revokeGoogleToken(tokenToRevoke);
     } catch {
-      // Proceed with deletion even if remote revocation fails
+      // Proceed even if remote revocation fails
     }
   } else if (row.platform === "tiktok") {
     try {
-      const { fetchWithTimeout } = await import("../http.js");
+      const { fetchTextWithTimeout } = await import("../http.js");
       const token = decryptToken(row.access_token_enc, config.tokenEncKey);
-      await fetchWithTimeout(
+      const { res: revRes, text: revText } = await fetchTextWithTimeout(
         "https://open.tiktokapis.com/v2/oauth/revoke/",
         {
           method: "POST",
@@ -153,12 +177,14 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
           })
         },
         15_000
-      ).catch(() => undefined);
-    } catch {
-      // Best-effort revoke
+      );
+      if (!revRes.ok) {
+        console.warn(`[accounts] TikTok revoke returned ${revRes.status}: ${revText.slice(0, 200)}`);
+      }
+    } catch (err) {
+      console.warn("[accounts] TikTok revoke warning:", err instanceof Error ? err.message : err);
     }
   }
 
-  await query(`DELETE FROM social_accounts WHERE id = $1`, [id]);
   res.json({ ok: true });
 });

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Upload,
   CalendarDays,
@@ -91,9 +91,9 @@ function AppShell() {
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifOpen, setNotifOpen] = useState(false);
-  const [seenNotifIds] = useState<Set<string>>(() => new Set());
-  const [initialNotifsLoaded, setInitialNotifsLoaded] = useState(false);
-  const [browserNotifsEnabled, setBrowserNotifsEnabled] = useState(false);
+  const seenNotifIdsRef = useRef<Set<string>>(new Set());
+  const initialNotifsLoadedRef = useRef(false);
+  const browserNotifsEnabledRef = useRef(false);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
   const [dark, setDark] = useState(() => {
     try {
@@ -148,34 +148,46 @@ function AppShell() {
     }
   }, []);
 
+  const handleBrowserNotifsChanged = useCallback((enabled: boolean) => {
+    browserNotifsEnabledRef.current = enabled;
+  }, []);
+
   const loadNotifications = useCallback(async () => {
     try {
       const res = await api.listNotifications();
       const list = Array.isArray(res.notifications) ? res.notifications : [];
       if (
-        initialNotifsLoaded &&
-        browserNotifsEnabled &&
+        initialNotifsLoadedRef.current &&
+        browserNotifsEnabledRef.current &&
         typeof Notification !== "undefined" &&
         Notification.permission === "granted"
       ) {
-        for (const n of list) {
-          if (!n.readAt && !seenNotifIds.has(n.id)) {
-            try {
-              new Notification(n.title, { body: n.message, tag: n.id });
-            } catch {
-              // ignore browser notification errors
-            }
+        const fresh = list.filter((n) => !n.readAt && !seenNotifIdsRef.current.has(n.id));
+        if (fresh.length === 1) {
+          try {
+            new Notification(fresh[0].title, { body: fresh[0].message, tag: fresh[0].id });
+          } catch {
+            // ignore browser notification errors
+          }
+        } else if (fresh.length > 1) {
+          try {
+            new Notification(`${fresh.length} new Relay alerts`, {
+              body: `${fresh[0].title} and ${fresh.length - 1} more.`,
+              tag: "relay-batch-alert"
+            });
+          } catch {
+            // ignore browser notification errors
           }
         }
       }
-      for (const n of list) seenNotifIds.add(n.id);
-      if (!initialNotifsLoaded) setInitialNotifsLoaded(true);
+      for (const n of list) seenNotifIdsRef.current.add(n.id);
+      if (!initialNotifsLoadedRef.current) initialNotifsLoadedRef.current = true;
       setNotifications(list);
       setUnreadCount(typeof res.unreadCount === "number" ? res.unreadCount : 0);
     } catch {
       // ignore
     }
-  }, [browserNotifsEnabled, initialNotifsLoaded, seenNotifIds]);
+  }, []);
 
   const checkSession = useCallback(async () => {
     try {
@@ -183,7 +195,9 @@ function AppShell() {
       setConfigStatus(session);
       const settingsPromise = api
         .getSettings()
-        .then((r) => setBrowserNotifsEnabled(Boolean(r.settings.browserNotificationsEnabled)))
+        .then((r) => {
+          browserNotifsEnabledRef.current = Boolean(r.settings.browserNotificationsEnabled);
+        })
         .catch(() => undefined);
       await Promise.all([loadAccounts(), loadNotifications(), settingsPromise]);
     } catch {
@@ -206,9 +220,9 @@ function AppShell() {
 
   const handleLogout = async () => {
     await api.logout().catch(() => undefined);
-    seenNotifIds.clear();
-    setInitialNotifsLoaded(false);
-    setBrowserNotifsEnabled(false);
+    seenNotifIdsRef.current.clear();
+    initialNotifsLoadedRef.current = false;
+    browserNotifsEnabledRef.current = false;
     setNotifications([]);
     setUnreadCount(0);
     setConfigStatus(null);
@@ -502,7 +516,9 @@ function AppShell() {
           {route.page === "connections" && (
             <ConnectionsPage accounts={accounts} configStatus={configStatus} onAccountsChanged={() => void loadAccounts()} />
           )}
-          {route.page === "settings" && <SettingsPage />}
+          {route.page === "settings" && (
+            <SettingsPage onBrowserNotifsChanged={handleBrowserNotifsChanged} />
+          )}
           {route.page === "video" && <VideoStatusPage videoId={route.videoId} onBack={() => navigate({ page: "history" })} />}
           {route.page === "notfound" && (
             <div className="mx-auto max-w-md py-20 text-center space-y-4">

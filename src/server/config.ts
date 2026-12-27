@@ -168,6 +168,15 @@ function isPlaceholder(val: string): boolean {
   );
 }
 
+export function isValidAppUrl(raw: string): boolean {
+  try {
+    const parsed = new URL(raw);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
 export function validateRequiredConfig(cfg: AppConfig): string[] {
   const missing: string[] = [];
   if (!cfg.databaseUrl || (cfg.isProduction && isPlaceholder(cfg.databaseUrl))) missing.push("DATABASE_URL");
@@ -175,5 +184,6 @@ export function validateRequiredConfig(cfg: AppConfig): string[] {
   if (!cfg.sessionSecret || (cfg.isProduction && isPlaceholder(cfg.sessionSecret))) missing.push("SESSION_SECRET");
   if (!cfg.adminEmail || (cfg.isProduction && isPlaceholder(cfg.adminEmail))) missing.push("ADMIN_EMAIL");
   if (!cfg.adminPasswordHash || (cfg.isProduction && isPlaceholder(cfg.adminPasswordHash))) missing.push("ADMIN_PASSWORD_HASH");
+  if (cfg.isProduction && cfg.appUrl && !isValidAppUrl(cfg.appUrl)) missing.push("APP_URL");
   return missing;
 }

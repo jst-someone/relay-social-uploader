@@ -1,5 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
-import { fetchTextWithTimeout, fetchWithTimeout, safeJsonParse } from "../http.js";
+import { fetchTextWithTimeout, safeJsonParse } from "../http.js";
 import type { InstagramMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -56,12 +56,21 @@ export async function exchangeInstagramCode(
   // Step 2: Exchange short-lived token for long-lived (~60 day) token
   const longUrl = new URL("https://graph.instagram.com/access_token");
   longUrl.searchParams.set("grant_type", "ig_exchange_token");
-  longUrl.searchParams.set("client_secret", config.instagram.appSecret);
-  longUrl.searchParams.set("access_token", shortData.access_token);
 
   const { res: longRes, text: longText } = await fetchTextWithTimeout(
     longUrl.toString(),
-    {},
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/x-www-form-urlencoded",
+        Authorization: `Bearer ${shortData.access_token}`
+      },
+      body: new URLSearchParams({
+        grant_type: "ig_exchange_token",
+        client_secret: config.instagram.appSecret,
+        access_token: shortData.access_token
+      })
+    },
     TOKEN_REFRESH_TIMEOUT_MS,
     fetchFn
   );
@@ -82,11 +91,14 @@ export async function refreshInstagramLongLivedToken(
   accessToken: string,
   fetchFn: typeof fetch = fetch
 ): Promise<{ accessToken: string; expiresIn: number }> {
-  const url = new URL("https://graph.instagram.com/refresh_access_token");
-  url.searchParams.set("grant_type", "ig_refresh_token");
-  url.searchParams.set("access_token", accessToken);
-
-  const { res, text } = await fetchTextWithTimeout(url.toString(), {}, TOKEN_REFRESH_TIMEOUT_MS, fetchFn);
+  const { res, text } = await fetchTextWithTimeout(
+    "https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token",
+    {
+      headers: { Authorization: `Bearer ${accessToken}` }
+    },
+    TOKEN_REFRESH_TIMEOUT_MS,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_REFRESH_FAILED");
   const data = safeJsonParse<{ access_token: string; expires_in?: number }>(text, {
     code: "IG_REFRESH_BAD_JSON",
@@ -176,29 +188,28 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
     );
     if (!createRes.ok) throw classifyHttpError(createRes.status, createText, "IG_CONTAINER_FAILED");
 
-    const createData = safeJsonParse<{ id?: string }>(createText, {
+    const createData = safeJsonParse<{ id?: unknown }>(createText, {
       code: "IG_CONTAINER_BAD_JSON",
-      retryable: true
+      needsCheck: true
     });
-    if (!createData.id) {
+    if (typeof createData.id !== "string" || !createData.id) {
       throw new ProviderError({
         code: "IG_NO_CONTAINER_ID",
-        message: "Instagram did not return a container ID.",
-        retryable: true
+        message: "Instagram did not return a valid container ID.",
+        needsCheck: true
       });
     }
     containerId = createData.id;
     await ctx.saveProgress({ status: "processing", containerId });
   }
 
-  // Step 2: Poll container status until FINISHED
+  // Step 2: Poll container status until FINISHED (token in Authorization header, not query string)
   const statusUrl = new URL(`${graphBase()}/${encodeURIComponent(containerId)}`);
   statusUrl.searchParams.set("fields", "status_code,status");
-  statusUrl.searchParams.set("access_token", ctx.accessToken);
 
   const { res: statusRes, text: statusText } = await fetchTextWithTimeout(
     statusUrl.toString(),
-    {},
+    { headers: { Authorization: `Bearer ${ctx.accessToken}` }, signal: ctx.signal },
     undefined,
     fetchFn
   );
@@ -255,8 +266,9 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   let mediaId = ctx.remoteId;
   if (!mediaId) {
     let pubRes: Response;
+    let pubText: string;
     try {
-      pubRes = await fetchWithTimeout(
+      const result = await fetchTextWithTimeout(
         `${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/media_publish`,
         {
           method: "POST",
@@ -264,11 +276,14 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
             Authorization: `Bearer ${ctx.accessToken}`,
             "Content-Type": "application/json"
           },
-          body: JSON.stringify({ creation_id: containerId })
+          body: JSON.stringify({ creation_id: containerId }),
+          signal: ctx.signal
         },
         undefined,
         fetchFn
       );
+      pubRes = result.res;
+      pubText = result.text;
     } catch (err) {
       throw new ProviderError({
         code: "IG_PUBLISH_TIMEOUT",
@@ -277,7 +292,6 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
       });
     }
 
-    const pubText = await pubRes.text();
     if (!pubRes.ok) {
       if (pubRes.status >= 500) {
         throw new ProviderError({
@@ -292,7 +306,7 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
       code: "IG_PUBLISH_BAD_JSON",
       needsCheck: true
     });
-    mediaId = pubData.id ?? null;
+    mediaId = typeof pubData.id === "string" && pubData.id ? pubData.id : null;
   }
 
   if (!mediaId) {
@@ -303,16 +317,15 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
     });
   }
 
-  // Read back permalink & is_ai_generated flag
+  // Read back permalink & is_ai_generated flag (token in header, not query string)
   let publishedUrl: string | null = null;
   let aiLabelVerified: boolean | null = null;
   const infoUrl = new URL(`${graphBase()}/${encodeURIComponent(mediaId)}`);
   infoUrl.searchParams.set("fields", "permalink,is_ai_generated");
-  infoUrl.searchParams.set("access_token", ctx.accessToken);
   try {
     const { res: infoRes, text: infoText } = await fetchTextWithTimeout(
       infoUrl.toString(),
-      {},
+      { headers: { Authorization: `Bearer ${ctx.accessToken}` }, signal: ctx.signal },
       15_000,
       fetchFn
     );

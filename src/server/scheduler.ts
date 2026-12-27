@@ -31,7 +31,8 @@ function getOffsetMsAt(utcMs: number, fmt: Intl.DateTimeFormat): number {
   return asUtcMs - utcMs;
 }
 
-function isValidTimeZone(tz: string): boolean {
+export function isValidTimeZone(tz: string): boolean {
+  if (!tz || typeof tz !== "string") return false;
   try {
     new Intl.DateTimeFormat("en-US", { timeZone: tz });
     return true;
@@ -52,10 +53,12 @@ export function zonedDateTimeToUtc(
   minute: number,
   timeZone: string
 ): Date {
-  const safeTz = isValidTimeZone(timeZone) ? timeZone : "UTC";
+  if (!isValidTimeZone(timeZone)) {
+    throw new Error(`Invalid IANA timezone: "${timeZone}"`);
+  }
   const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
   const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone: safeTz,
+    timeZone,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -78,17 +81,22 @@ export function findNextFreeSlotUtc(
   slots: SlotDefinition[],
   occupiedIsoTimes: string[],
   now: Date = new Date(),
-  targetPlatforms?: string[]
+  targetPlatforms?: string[],
+  options?: { requireAllPlatforms?: boolean }
 ): Date | null {
+  const requireAll = Boolean(options?.requireAllPlatforms);
   const active = slots.filter((s) => {
     if (!s.enabled || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.timeOfDay)) return false;
+    if (!isValidTimeZone(s.timezone)) return false;
     if (
       targetPlatforms &&
       targetPlatforms.length > 0 &&
       Array.isArray(s.platforms) &&
       s.platforms.length > 0
     ) {
-      return targetPlatforms.some((p) => s.platforms!.includes(p));
+      return requireAll
+        ? targetPlatforms.every((p) => s.platforms!.includes(p))
+        : targetPlatforms.some((p) => s.platforms!.includes(p));
     }
     return true;
   });
@@ -100,7 +108,7 @@ export function findNextFreeSlotUtc(
 
   for (const slot of active) {
     const [hh, mm] = slot.timeOfDay.split(":").map(Number);
-    const tz = slot.timezone && isValidTimeZone(slot.timezone) ? slot.timezone : "UTC";
+    const tz = slot.timezone;
 
     const dayFmt = new Intl.DateTimeFormat("en-US", {
       timeZone: tz,

@@ -57,6 +57,19 @@ export function classifyRefreshFailure(err: unknown): "reconnect" | "retryable" 
     if (err.httpStatus === 400 || err.httpStatus === 403) return "reconnect";
     return "retryable";
   }
+  if (err instanceof Error) {
+    const msg = err.message.toLowerCase();
+    if (
+      msg.includes("invalid encrypted token") ||
+      msg.includes("unsupported state or unable to authenticate data") ||
+      msg.includes("token_enc_key") ||
+      msg.includes("bad decrypt") ||
+      msg.includes("missing google refresh token") ||
+      msg.includes("missing tiktok refresh token")
+    ) {
+      return "reconnect";
+    }
+  }
   return "retryable";
 }
 

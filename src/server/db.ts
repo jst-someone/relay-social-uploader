@@ -15,6 +15,19 @@ const MIGRATION_ADVISORY_LOCK_ID = 742_918_304;
 
 let poolInstance: pg.Pool | null = null;
 
+function stripSslModeFromUrl(rawUrl: string): string {
+  try {
+    const parsed = new URL(rawUrl);
+    parsed.searchParams.delete("sslmode");
+    parsed.searchParams.delete("sslcert");
+    parsed.searchParams.delete("sslkey");
+    parsed.searchParams.delete("sslrootcert");
+    return parsed.toString();
+  } catch {
+    return rawUrl;
+  }
+}
+
 export function getPool(): pg.Pool {
   if (!poolInstance) {
     if (!config.databaseUrl) {
@@ -26,8 +39,12 @@ export function getPool(): pg.Pool {
       config.databaseUrl.includes("supabase") ||
       config.databaseUrl.includes("neon.tech");
     const rejectUnauthorized = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
+    // pg parses sslmode= from connectionString and overrides explicit ssl options,
+    // which would silently ignore DB_SSL_REJECT_UNAUTHORIZED=false. Strip sslmode
+    // when we configure the ssl object explicitly.
+    const connectionString = useSsl ? stripSslModeFromUrl(config.databaseUrl) : config.databaseUrl;
     poolInstance = new Pool({
-      connectionString: config.databaseUrl,
+      connectionString,
       max: 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,

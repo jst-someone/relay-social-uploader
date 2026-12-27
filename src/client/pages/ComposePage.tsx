@@ -129,6 +129,7 @@ export function ComposePage({
   const [hashtagDraft, setHashtagDraft] = useState("");
   const [hashtags, setHashtags] = useState<string[]>([]);
   const [aiGenerated, setAiGenerated] = useState(false); // Always defaults OFF unless user enables or account default applies
+  const [aiAccountOverrides, setAiAccountOverrides] = useState<Record<string, boolean>>({});
   const [paidPromotion, setPaidPromotion] = useState(false);
   const [showAiModal, setShowAiModal] = useState(false);
 
@@ -234,6 +235,15 @@ export function ComposePage({
 
   const [showReview, setShowReview] = useState(false);
   const [publishing, setPublishing] = useState(false);
+
+  useEffect(() => {
+    if (!showReview) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setShowReview(false);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [showReview]);
 
   const directPostAllowed = configStatus?.features.tiktokDirectPost ?? false;
 
@@ -614,6 +624,14 @@ export function ComposePage({
       setShowReview(false);
       if (res.createdCount === 0) {
         notify("These accounts already have a post queued or published for this video.", "info");
+      } else if (res.createdCount < readyAccounts.length) {
+        const skipped = readyAccounts.length - res.createdCount;
+        notify(
+          scheduledForUtc
+            ? `Scheduled ${res.createdCount} account(s) (${skipped} skipped — already posted/queued).`
+            : `Queued ${res.createdCount} account(s) (${skipped} skipped — already posted/queued).`,
+          "info"
+        );
       } else {
         notify(
           scheduledForUtc
@@ -641,11 +659,13 @@ export function ComposePage({
     if (first) accountNames[p] = first.username || first.name;
   }
 
+  // Track all SELECTED platforms (including invalid ones) so tab error dots actually show
+  const selectedAccounts = accounts.filter((a) => selectedAccountIds.includes(a.id));
   const enabledMap: Record<Platform, boolean> = {
-    youtube: readyAccounts.some((a) => a.platform === "youtube"),
-    instagram: readyAccounts.some((a) => a.platform === "instagram"),
-    facebook: readyAccounts.some((a) => a.platform === "facebook"),
-    tiktok: readyAccounts.some((a) => a.platform === "tiktok")
+    youtube: selectedAccounts.some((a) => a.platform === "youtube"),
+    instagram: selectedAccounts.some((a) => a.platform === "instagram"),
+    facebook: selectedAccounts.some((a) => a.platform === "facebook"),
+    tiktok: selectedAccounts.some((a) => a.platform === "tiktok")
   };
 
   return (
@@ -1386,7 +1406,12 @@ export function ComposePage({
 
       {/* FINAL REVIEW MODAL (bottom sheet on phones) */}
       {showReview && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Review before publishing"
+        >
           <div className="studio-card flex max-h-[92dvh] sm:max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl rounded-b-none sm:rounded-xl">
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 sm:px-5 py-3.5 sm:py-4">
               <div className="min-w-0">
@@ -1407,7 +1432,10 @@ export function ComposePage({
                 const p = acc.platform;
                 const title = p === "youtube" ? ytMeta.title : p === "facebook" ? fbMeta.title : null;
                 const body = p === "youtube" ? ytMeta.description : p === "instagram" ? igMeta.caption : p === "facebook" ? fbMeta.description : ttMeta.caption;
-                const effectiveAi = acc.defaultAiGenerated || aiGenerated;
+                const hasOverride = Object.prototype.hasOwnProperty.call(aiAccountOverrides, acc.id);
+                const effectiveAi = hasOverride
+                  ? aiAccountOverrides[acc.id]
+                  : acc.defaultAiGenerated || aiGenerated;
 
                 return (
                   <div key={acc.id} className="rounded-xl border border-border bg-surface-elevated p-3.5 sm:p-4 space-y-2">
@@ -1417,9 +1445,19 @@ export function ComposePage({
                         {PLATFORM_LABELS[p]} · <span className="font-normal text-ink-secondary">{acc.name}</span>
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
-                        <span className={`rounded px-1.5 py-0.5 border ${effectiveAi ? "border-amber-500/30 bg-amber-500/10 text-amber-400" : "border-border bg-canvas text-ink-muted"}`}>
-                          AI: {effectiveAi ? (acc.defaultAiGenerated ? "ON (account default)" : "ON") : "OFF"}
-                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            setAiAccountOverrides((prev) => ({
+                              ...prev,
+                              [acc.id]: !effectiveAi
+                            }))
+                          }
+                          title="Click to override AI-generated label for this video"
+                          className={`rounded px-1.5 py-0.5 border cursor-pointer transition-colors ${effectiveAi ? "border-amber-500/30 bg-amber-500/10 text-amber-400" : "border-border bg-canvas text-ink-muted hover:text-ink"}`}
+                        >
+                          AI: {effectiveAi ? (!hasOverride && acc.defaultAiGenerated ? "ON (default)" : "ON") : hasOverride ? "OFF (override)" : "OFF"}
+                        </button>
                         {p === "youtube" && (
                           <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">{ytMeta.privacyStatus}</span>
                         )}

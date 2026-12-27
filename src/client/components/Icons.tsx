@@ -8,7 +8,7 @@ export function PlatformIcon({
   platform: Platform;
   className?: string;
 }) {
-  const igGradId = useId();
+  const igGradId = useId().replace(/:/g, "");
   switch (platform) {
     case "youtube":
       return (

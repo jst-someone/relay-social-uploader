@@ -73,11 +73,11 @@ const CARDS: CardSpec[] = [
   }
 ];
 
-function formatExpiry(iso: string | null): string {
+function formatExpiry(iso: string | null, autoRefreshable = false): string {
   if (!iso) return "No fixed expiry";
   const ms = Date.parse(iso) - Date.now();
   if (Number.isNaN(ms)) return "Unknown";
-  if (ms <= 0) return "Expired";
+  if (ms <= 0) return autoRefreshable ? "Auto-refreshes" : "Expired";
   const hours = Math.floor(ms / 3_600_000);
   if (hours < 48) return `Refreshes in ${Math.max(1, hours)}h`;
   return `${Math.round(hours / 24)}d remaining`;
@@ -122,6 +122,15 @@ export function ConnectionsPage({
       window.history.replaceState({}, "", "/connections");
     }
   }, [notify, onAccountsChanged]);
+
+  useEffect(() => {
+    if (!fbSelectionId) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setFbSelectionId(null);
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [fbSelectionId]);
 
   const handleDisconnect = async (acc: SocialAccountDTO) => {
     if (!confirm(`Disconnect ${acc.name} (${acc.platform})? Tokens will be revoked where supported and deleted.`)) {
@@ -266,8 +275,14 @@ export function ConnectionsPage({
                 ) : (
                   <div className="space-y-2.5">
                     {platformAccounts.map((account) => {
+                      const autoRefreshable =
+                        card.platform === "youtube" ||
+                        card.platform === "tiktok" ||
+                        card.platform === "instagram";
                       const isExpired =
-                        account.expiresAt !== null && Date.parse(account.expiresAt) <= Date.now();
+                        !autoRefreshable &&
+                        account.expiresAt !== null &&
+                        Date.parse(account.expiresAt) <= Date.now();
                       const needsReconnect = account.status === "needs_reconnect" || isExpired;
                       return (
                         <div
@@ -287,7 +302,7 @@ export function ConnectionsPage({
                                 <p className="truncate text-sm font-medium text-ink">{account.name}</p>
                                 <p className="truncate font-mono text-[10px] text-ink-muted">
                                   {account.username ? `${account.username} · ` : ""}
-                                  {formatExpiry(account.expiresAt)}
+                                  {formatExpiry(account.expiresAt, autoRefreshable)}
                                 </p>
                               </div>
                             </div>
@@ -390,7 +405,12 @@ export function ConnectionsPage({
 
       {/* Facebook Page Picker Modal */}
       {fbSelectionId && (
-        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4">
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Select Facebook Page"
+        >
           <div className="studio-card w-full max-w-md p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
             <div className="flex items-start justify-between">
               <div>

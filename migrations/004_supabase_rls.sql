@@ -2,6 +2,8 @@
 -- On Neon or direct Postgres (where anon/authenticated roles do not exist),
 -- the owner role bypasses RLS unless FORCE ROW LEVEL SECURITY is set, so
 -- app queries continue working identically.
+-- IMPORTANT: If connecting with a non-owner database role, grant BYPASSRLS
+-- or add explicit policies for that role; otherwise RLS will block its queries.
 
 DO $$
 DECLARE

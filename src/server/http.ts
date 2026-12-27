@@ -3,11 +3,79 @@ import { ProviderError } from "./providers/types.js";
 
 export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 export const UPLOAD_FETCH_TIMEOUT_MS = 180_000;
+export const DEFAULT_MAX_BODY_BYTES = 5 * 1024 * 1024; // 5 MiB safety cap for JSON/text bodies
+
+function createTimeoutController(
+  timeoutMs: number,
+  parentSignal?: AbortSignal | null
+): { controller: AbortController; cleanup: () => void } {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal?.reason);
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort(parentSignal.reason);
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)),
+    timeoutMs
+  );
+  return {
+    controller,
+    cleanup: () => {
+      clearTimeout(timer);
+      if (parentSignal) {
+        parentSignal.removeEventListener("abort", onParentAbort);
+      }
+    }
+  };
+}
+
+/**
+ * Reads a Response body as UTF-8 text while enforcing a maximum byte cap so
+ * oversized upstream payloads cannot exhaust server memory.
+ */
+async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
+  const contentLen = Number(res.headers?.get?.("content-length") ?? "0");
+  if (Number.isFinite(contentLen) && contentLen > maxBytes) {
+    throw new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+  }
+  if (!res.body || typeof res.body.getReader !== "function") {
+    const text = await res.text();
+    if (Buffer.byteLength(text, "utf8") > maxBytes) {
+      throw new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+    }
+    return text;
+  }
+
+  const reader = res.body.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel().catch(() => undefined);
+          throw new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+        }
+        chunks.push(value);
+      }
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  return Buffer.concat(chunks.map((c) => Buffer.from(c))).toString("utf8");
+}
 
 /**
  * Wraps fetch with an AbortController timeout covering the response headers.
  * Prefer fetchTextWithTimeout when reading text/JSON bodies so the timer stays
- * active until the entire body has been consumed.
+ * active until the entire body has been consumed and capped.
  */
 export async function fetchWithTimeout(
   url: string | URL,
@@ -15,63 +83,32 @@ export async function fetchWithTimeout(
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
   fetchFn: typeof fetch = fetch
 ): Promise<Response> {
-  const controller = new AbortController();
-  const parentSignal = init.signal;
-  const onParentAbort = () => controller.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      controller.abort();
-    } else {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
-    }
-  }
-  const timer = setTimeout(
-    () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)),
-    timeoutMs
-  );
+  const { controller, cleanup } = createTimeoutController(timeoutMs, init.signal);
   try {
     return await fetchFn(url, { ...init, signal: controller.signal });
   } finally {
-    clearTimeout(timer);
-    if (parentSignal) {
-      parentSignal.removeEventListener("abort", onParentAbort);
-    }
+    cleanup();
   }
 }
 
 /**
  * Performs fetch AND reads the full response text under a single AbortController
- * timeout so a stalled body read can never hold a job lock or starve the queue.
+ * timeout and byte-size cap so a stalled or huge body can never starve the queue.
  */
 export async function fetchTextWithTimeout(
   url: string | URL,
   init: RequestInit = {},
   timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  maxBytes = DEFAULT_MAX_BODY_BYTES
 ): Promise<{ res: Response; text: string }> {
-  const controller = new AbortController();
-  const parentSignal = init.signal;
-  const onParentAbort = () => controller.abort();
-  if (parentSignal) {
-    if (parentSignal.aborted) {
-      controller.abort();
-    } else {
-      parentSignal.addEventListener("abort", onParentAbort, { once: true });
-    }
-  }
-  const timer = setTimeout(
-    () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)),
-    timeoutMs
-  );
+  const { controller, cleanup } = createTimeoutController(timeoutMs, init.signal);
   try {
     const res = await fetchFn(url, { ...init, signal: controller.signal });
-    const text = await res.text();
+    const text = await readResponseTextCapped(res, maxBytes);
     return { res, text };
   } finally {
-    clearTimeout(timer);
-    if (parentSignal) {
-      parentSignal.removeEventListener("abort", onParentAbort);
-    }
+    cleanup();
   }
 }
 

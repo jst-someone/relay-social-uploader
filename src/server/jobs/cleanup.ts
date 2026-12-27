@@ -35,32 +35,6 @@ export async function runR2Cleanup(): Promise<number> {
 
   if (!isR2Configured()) return 0;
 
-  // Reap abandoned multipart uploads older than 24 hours so orphaned parts don't pile up in Backblaze B2
-  const abandoned = await query<{ id: string; storage_key: string; multipart_upload_id: string }>(
-    `SELECT id, storage_key, multipart_upload_id
-     FROM videos
-     WHERE upload_status = 'uploading'
-       AND multipart_upload_id IS NOT NULL
-       AND created_at < NOW() - interval '24 hours'
-     LIMIT 20`
-  ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string; multipart_upload_id: string }> }));
-
-  for (const row of abandoned.rows) {
-    try {
-      const { abortMultipartUpload } = await import("../storage.js");
-      await abortMultipartUpload(row.storage_key, row.multipart_upload_id).catch(() => undefined);
-      await query(
-        `UPDATE videos
-         SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours.', updated_at = NOW()
-         WHERE id = $1 AND upload_status = 'uploading'`,
-        [row.id]
-      );
-      await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
-    } catch {
-      // retry next cycle
-    }
-  }
-
   const settingsRes = await query<{
     value_json: { autoCleanupEnabled?: boolean; autoCleanupDays?: number };
   }>(`SELECT value_json FROM app_settings WHERE key = 'general'`);
@@ -69,6 +43,69 @@ export async function runR2Cleanup(): Promise<number> {
   // Per spec: auto-cleanup is optional (off by default unless enabled)
   if (!settings?.autoCleanupEnabled) {
     return 0;
+  }
+
+  // Reap abandoned multipart uploads inactive for >24 hours (only when auto-cleanup is enabled)
+  const abandoned = await query<{ id: string }>(
+    `SELECT id
+     FROM videos
+     WHERE upload_status = 'uploading'
+       AND multipart_upload_id IS NOT NULL
+       AND updated_at < NOW() - interval '24 hours'
+     LIMIT 20`
+  ).catch(() => ({ rows: [] as Array<{ id: string }> }));
+
+  for (const candidate of abandoned.rows) {
+    try {
+      await withTransaction(async (client) => {
+        const lockRes = await client.query<{
+          id: string;
+          storage_key: string;
+          multipart_upload_id: string;
+        }>(
+          `SELECT id, storage_key, multipart_upload_id
+           FROM videos
+           WHERE id = $1
+             AND upload_status = 'uploading'
+             AND multipart_upload_id IS NOT NULL
+             AND updated_at < NOW() - interval '24 hours'
+           FOR UPDATE SKIP LOCKED`,
+          [candidate.id]
+        );
+        if (lockRes.rowCount === 0) return;
+        const row = lockRes.rows[0];
+
+        const { abortMultipartUpload } = await import("../storage.js");
+        try {
+          await abortMultipartUpload(row.storage_key, row.multipart_upload_id);
+        } catch (err) {
+          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+          const alreadyGone =
+            e?.name === "NoSuchUpload" ||
+            e?.Code === "NoSuchUpload" ||
+            e?.$metadata?.httpStatusCode === 404;
+          if (!alreadyGone) {
+            throw err;
+          }
+        }
+
+        await client.query(
+          `UPDATE videos
+           SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
+           WHERE id = $1 AND upload_status = 'uploading'`,
+          [row.id]
+        );
+      });
+      await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${candidate.id}.`).catch(() => undefined);
+    } catch (err) {
+      await recordLog(
+        "warn",
+        "cleanup",
+        `Failed to reap abandoned multipart upload for video ${candidate.id} (will retry next cycle): ${
+          err instanceof Error ? err.message : err
+        }`
+      ).catch(() => undefined);
+    }
   }
 
   const rawDays = Number(settings.autoCleanupDays || config.r2CleanupDays);
@@ -137,9 +174,7 @@ export async function runR2Cleanup(): Promise<number> {
           try {
             await deleteObject(row.cover_key);
           } catch (err) {
-            if (!isNotFoundError(err)) {
-              console.warn(`[cleanup] Cover delete warning for ${row.id}:`, err instanceof Error ? err.message : err);
-            }
+            if (!isNotFoundError(err)) throw err;
           }
         }
 

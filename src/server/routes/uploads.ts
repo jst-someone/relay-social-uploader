@@ -46,9 +46,23 @@ const initSchema = z.object({
   defaultCaption: z.string().max(5000).nullable().optional()
 });
 
-function safeExt(filename: string): string {
+const MIME_TO_EXTS: Record<string, string[]> = {
+  "video/mp4": [".mp4", ".m4v"],
+  "video/quicktime": [".mov", ".mp4"],
+  "video/webm": [".webm"],
+  "video/x-m4v": [".m4v", ".mp4"],
+  "video/mpeg": [".mpeg", ".mpg"],
+  "video/3gpp": [".3gp"],
+  "video/x-matroska": [".mkv"]
+};
+
+function safeExt(filename: string, normalizedMime: string): string {
   const ext = path.extname(filename).toLowerCase().replace(/[^a-z0-9.]/g, "");
-  return ALLOWED_EXTS.has(ext) ? ext : ".mp4";
+  const allowedForMime = MIME_TO_EXTS[normalizedMime];
+  if (ext && ALLOWED_EXTS.has(ext) && (!allowedForMime || allowedForMime.includes(ext))) {
+    return ext;
+  }
+  return allowedForMime?.[0] ?? ".mp4";
 }
 
 uploadsRouter.post("/", async (req, res) => {
@@ -71,10 +85,16 @@ uploadsRouter.post("/", async (req, res) => {
     res.status(400).json({ error: `Unsupported video MIME type "${mimeType}". Use MP4, MOV, or WebM.` });
     return;
   }
+  const rawExt = path.extname(filename).toLowerCase().replace(/[^a-z0-9.]/g, "");
+  const allowedForMime = MIME_TO_EXTS[normalizedMime];
+  if (rawExt && ALLOWED_EXTS.has(rawExt) && allowedForMime && !allowedForMime.includes(rawExt)) {
+    res.status(400).json({ error: `File extension "${rawExt}" does not match MIME type "${normalizedMime}".` });
+    return;
+  }
 
   const videoId = crypto.randomUUID();
   const datePrefix = new Date().toISOString().slice(0, 10);
-  const storageKey = `videos/${datePrefix}/${videoId}${safeExt(filename)}`;
+  const storageKey = `videos/${datePrefix}/${videoId}${safeExt(filename, normalizedMime)}`;
 
   const partSize = DEFAULT_PART_SIZE_BYTES;
   const partCount = Math.max(1, Math.ceil(sizeBytes / partSize));
@@ -117,6 +137,11 @@ uploadsRouter.post("/", async (req, res) => {
   } catch (err) {
     // Prevent orphaned multipart uploads in Backblaze B2 when DB insert or signing fails
     await abortMultipartUpload(storageKey, uploadId).catch(() => undefined);
+    const pgCode = (err as { code?: string })?.code;
+    if (pgCode === "23503") {
+      res.status(400).json({ error: "Selected folder does not exist." });
+      return;
+    }
     throw err;
   }
 });
@@ -268,17 +293,19 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
   const actualSize = meta.sizeBytes;
   const declaredSize = Number(row.size_bytes);
   if (actualSize <= 0 || actualSize > MAX_UPLOAD_BYTES || actualSize !== declaredSize) {
-    await deleteObject(row.storage_key).catch(() => undefined);
     const msg =
       actualSize !== declaredSize
         ? `Uploaded size (${actualSize} bytes) does not match declared size (${declaredSize} bytes).`
         : "Uploaded file size is invalid or exceeds 4 GB limit.";
-    await query(
+    const failRes = await query(
       `UPDATE videos
        SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = $2, updated_at = NOW()
        WHERE id = $1 AND upload_status = 'uploading'`,
       [id, msg]
     );
+    if (failRes.rowCount && failRes.rowCount > 0) {
+      await deleteObject(row.storage_key).catch(() => undefined);
+    }
     res.status(400).json({ error: msg });
     return;
   }
@@ -303,13 +330,14 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
       probeError = "File does not appear to contain a valid video stream.";
     }
   } catch (err) {
-    probeError = err instanceof Error ? err.message : "Failed to inspect video metadata.";
+    const { redactSecrets } = await import("../logger.js");
+    probeError = redactSecrets(err instanceof Error ? err.message : "Failed to inspect video metadata.");
     console.warn(`[probe] Video ${id} probe warning:`, probeError);
   }
 
   const validation = validateVideoForPlatforms(probeInfo, probeError);
 
-  await query(
+  const updRes = await query(
     `UPDATE videos
      SET upload_status = 'uploaded',
          multipart_upload_id = NULL,
@@ -337,6 +365,18 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
       JSON.stringify(validation)
     ]
   );
+
+  if (!updRes.rowCount) {
+    // Another concurrent /complete request already finalized this video
+    res.json({
+      ok: true,
+      videoId: id,
+      probe: probeInfo,
+      probeError,
+      validation
+    });
+    return;
+  }
 
   res.json({
     ok: true,
