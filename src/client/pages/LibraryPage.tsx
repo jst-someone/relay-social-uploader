@@ -1,0 +1,467 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  FolderPlus,
+  Folder,
+  Search,
+  UploadCloud,
+  Pin,
+  PinOff,
+  Trash2,
+  HardDrive,
+  Film,
+  ArrowUpRight,
+  CopyCheck
+} from "lucide-react";
+import type { FolderDTO, VideoDTO } from "../../shared/types";
+import { formatBytes, formatDuration } from "../../shared/validation";
+import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
+import { PlatformIcon } from "../components/Icons";
+import { StatusBadge } from "../components/StatusBadge";
+import { useToast } from "../components/Toast";
+
+export function LibraryPage({
+  onOpenVideo,
+  onReuseVideo
+}: {
+  onOpenVideo: (videoId: string) => void;
+  onReuseVideo: (videoId: string) => void;
+}) {
+  const { notify } = useToast();
+  const bulkInputRef = useRef<HTMLInputElement>(null);
+
+  const [folders, setFolders] = useState<FolderDTO[]>([]);
+  const [videos, setVideos] = useState<VideoDTO[]>([]);
+  const [storage, setStorage] = useState<{
+    usedBytes: number;
+    keptBytes: number;
+    activeVideos: number;
+    budgetGb: number;
+    autoCleanupEnabled: boolean;
+    autoCleanupDays: number;
+  } | null>(null);
+  const [selectedFolder, setSelectedFolder] = useState<string>("all");
+  const [statusFilter, setStatusFilter] = useState<"all" | "unpublished" | "published">("all");
+  const [search, setSearch] = useState("");
+  const [newFolderName, setNewFolderName] = useState("");
+  const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string }>>([]);
+  const [loading, setLoading] = useState(true);
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [fRes, vRes, sRes] = await Promise.all([
+        api.listFolders(),
+        api.listVideos(200),
+        api.getStorageStats()
+      ]);
+      setFolders(fRes.folders);
+      setVideos(vRes.videos);
+      setStorage(sRes);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to load media library.", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleCreateFolder = async () => {
+    if (!newFolderName.trim()) return;
+    try {
+      await api.createFolder({ name: newFolderName.trim() });
+      setNewFolderName("");
+      notify("Folder created.", "success");
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to create folder.", "error");
+    }
+  };
+
+  const handleBulkUpload = async (files: FileList) => {
+    const arr = Array.from(files).filter((f) => f.type.startsWith("video/"));
+    if (arr.length === 0) return;
+
+    const targetFolder = selectedFolder === "all" || selectedFolder === "unfiled" ? null : selectedFolder;
+    setBulkQueue(arr.map((f) => ({ name: f.name, pct: 0, status: "Queued" })));
+
+    for (let i = 0; i < arr.length; i++) {
+      const file = arr[i];
+      setBulkQueue((prev) =>
+        prev.map((it, idx) => (idx === i ? { ...it, status: "Hashing..." } : it))
+      );
+      try {
+        const hash = await computeFileSha256(file);
+        const dup = hash ? await api.checkDuplicates(hash) : { matches: [] };
+        if (dup.matches.length > 0) {
+          notify(`Note: "${file.name}" matches an existing file (${dup.matches[0].title}).`, "info");
+        }
+
+        const init = await api.initUpload(file.name, file.size, file.type || "video/mp4", {
+          folderId: targetFolder,
+          fileHash: hash,
+          title: file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")
+        });
+        const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
+        const parts: Array<{ partNumber: number; etag: string }> = [];
+        let committed = 0;
+
+        for (let pNum = 1; pNum <= init.partCount; pNum++) {
+          if (!urlMap.has(pNum)) {
+            const batch = Array.from({ length: Math.min(50, init.partCount - pNum + 1) }, (_, k) => pNum + k);
+            const more = await api.signMoreParts(init.videoId, batch);
+            for (const item of more.parts) urlMap.set(item.partNumber, item.url);
+          }
+          const start = (pNum - 1) * init.partSize;
+          const end = Math.min(start + init.partSize, file.size);
+          const etag = await uploadChunkWithProgress(urlMap.get(pNum)!, file.slice(start, end), (loaded) => {
+            const pct = Math.min(100, Math.round(((committed + loaded) / file.size) * 100));
+            setBulkQueue((prev) =>
+              prev.map((it, idx) => (idx === i ? { ...it, pct, status: "Uploading" } : it))
+            );
+          });
+          committed += end - start;
+          parts.push({ partNumber: pNum, etag });
+        }
+
+        await api.completeUpload(init.videoId, parts);
+        setBulkQueue((prev) =>
+          prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Done" } : it))
+        );
+      } catch (err) {
+        setBulkQueue((prev) =>
+          prev.map((it, idx) =>
+            idx === i ? { ...it, status: err instanceof Error ? err.message : "Failed" } : it
+          )
+        );
+      }
+    }
+    notify(`Bulk upload finished (${arr.length} file(s)).`, "success");
+    await load();
+  };
+
+  const hashCounts = useMemo(() => {
+    const map = new Map<string, number>();
+    for (const v of videos) {
+      if (v.fileHash) map.set(v.fileHash, (map.get(v.fileHash) ?? 0) + 1);
+    }
+    return map;
+  }, [videos]);
+
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    return videos.filter((v) => {
+      if (selectedFolder === "unfiled" && v.folderId !== null) return false;
+      if (selectedFolder !== "all" && selectedFolder !== "unfiled" && v.folderId !== selectedFolder) return false;
+      const isPublished = v.posts.some((p) => p.status === "published" || p.status === "draft_sent");
+      if (statusFilter === "published" && !isPublished) return false;
+      if (statusFilter === "unpublished" && isPublished) return false;
+      if (q) {
+        const hay = `${v.title ?? ""} ${v.originalFilename} ${v.tags.join(" ")}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+  }, [videos, selectedFolder, statusFilter, search]);
+
+  const budgetBytes = (storage?.budgetGb ?? 10) * 1024 * 1024 * 1024;
+  const usedPct = storage ? Math.min(100, Math.round((storage.usedBytes / budgetBytes) * 100)) : 0;
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">Media Library</h1>
+          <p className="mt-1 text-sm text-ink-secondary">
+            Organize videos in library folders, bulk upload to R2, protect files with Keep, and feed automation rules.
+          </p>
+        </div>
+        <div>
+          <input
+            ref={bulkInputRef}
+            type="file"
+            multiple
+            accept="video/*"
+            className="hidden"
+            onChange={(e) => {
+              if (e.target.files) void handleBulkUpload(e.target.files);
+              e.target.value = "";
+            }}
+          />
+          <button
+            type="button"
+            onClick={() => bulkInputRef.current?.click()}
+            className="studio-btn-primary text-xs"
+          >
+            <UploadCloud className="h-4 w-4" />
+            Bulk upload videos
+          </button>
+        </div>
+      </div>
+
+      {/* Storage Monitor Bar */}
+      {storage && (
+        <div className="studio-card p-4 flex flex-col sm:flex-row sm:items-center gap-4">
+          <div className="flex items-center gap-2.5 shrink-0">
+            <HardDrive className="h-4 w-4 text-ink-secondary" />
+            <span className="text-xs font-medium text-ink">R2 Storage Budget</span>
+          </div>
+          <div className="flex-1 space-y-1">
+            <div className="h-2 w-full rounded-full bg-surface-muted overflow-hidden">
+              <div
+                className={`h-full rounded-full transition-all ${usedPct > 85 ? "bg-rose-500" : usedPct > 65 ? "bg-amber-500" : "bg-accent"}`}
+                style={{ width: `${Math.max(usedPct, storage.usedBytes > 0 ? 2 : 0)}%` }}
+              />
+            </div>
+            <div className="flex flex-wrap justify-between gap-2 font-mono text-[11px] text-ink-muted">
+              <span>
+                {formatBytes(storage.usedBytes)} / {storage.budgetGb} GB ({storage.activeVideos} active files)
+              </span>
+              <span>
+                Keep: {formatBytes(storage.keptBytes)} · Auto-cleanup:{" "}
+                {storage.autoCleanupEnabled ? `ON (${storage.autoCleanupDays}d)` : "OFF"}
+              </span>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Bulk upload progress */}
+      {bulkQueue.length > 0 && (
+        <div className="studio-card p-4 space-y-2">
+          <div className="flex items-center justify-between">
+            <p className="text-xs font-semibold text-ink">Bulk upload queue</p>
+            <button type="button" onClick={() => setBulkQueue([])} className="studio-btn-ghost py-0.5 px-2 text-xs">
+              Dismiss
+            </button>
+          </div>
+          {bulkQueue.map((item, idx) => (
+            <div key={idx} className="flex items-center gap-3 text-xs">
+              <span className="truncate flex-1 text-ink">{item.name}</span>
+              <div className="w-32 h-1.5 rounded-full bg-surface-muted overflow-hidden">
+                <div className="h-full bg-accent" style={{ width: `${item.pct}%` }} />
+              </div>
+              <span className="font-mono text-[11px] text-ink-muted w-20 text-right">{item.status}</span>
+            </div>
+          ))}
+        </div>
+      )}
+
+      <div className="grid gap-6 lg:grid-cols-12 items-start">
+        {/* Folders sidebar */}
+        <div className="lg:col-span-3 studio-card p-3.5 space-y-3">
+          <p className="text-xs font-semibold text-ink px-1">Folders</p>
+          <div className="space-y-0.5">
+            <button
+              type="button"
+              onClick={() => setSelectedFolder("all")}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                selectedFolder === "all" ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted"
+              }`}
+            >
+              <span>All videos</span>
+              <span className="font-mono text-[10px] text-ink-muted">{videos.length}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setSelectedFolder("unfiled")}
+              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                selectedFolder === "unfiled" ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted"
+              }`}
+            >
+              <span>Unfiled</span>
+              <span className="font-mono text-[10px] text-ink-muted">
+                {videos.filter((v) => !v.folderId).length}
+              </span>
+            </button>
+            {folders.map((f) => (
+              <div key={f.id} className="group flex items-center gap-1">
+                <button
+                  type="button"
+                  onClick={() => setSelectedFolder(f.id)}
+                  className={`flex flex-1 min-w-0 items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                    selectedFolder === f.id ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted"
+                  }`}
+                >
+                  <span className="inline-flex items-center gap-2 truncate">
+                    <Folder className="h-3.5 w-3.5 shrink-0" style={{ color: f.color }} />
+                    <span className="truncate">{f.name}</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-ink-muted">{f.videoCount}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    if (!confirm(`Delete folder "${f.name}"? Videos will move to Unfiled.`)) return;
+                    await api.deleteFolder(f.id);
+                    if (selectedFolder === f.id) setSelectedFolder("all");
+                    await load();
+                  }}
+                  className="opacity-0 group-hover:opacity-100 p-1 text-ink-muted hover:text-rose-400"
+                  title="Delete folder"
+                >
+                  <Trash2 className="h-3 w-3" />
+                </button>
+              </div>
+            ))}
+          </div>
+
+          <div className="pt-2 border-t border-border flex gap-1.5">
+            <input
+              type="text"
+              value={newFolderName}
+              onChange={(e) => setNewFolderName(e.target.value)}
+              onKeyDown={(e) => {
+                if (e.key === "Enter") void handleCreateFolder();
+              }}
+              placeholder="New folder..."
+              className="studio-input py-1.5 text-xs"
+            />
+            <button type="button" onClick={handleCreateFolder} className="studio-btn-secondary p-1.5" title="Create folder">
+              <FolderPlus className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        </div>
+
+        {/* Video Grid */}
+        <div className="lg:col-span-9 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div className="relative flex-1 min-w-[200px] max-w-sm">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
+              <input
+                type="text"
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+                placeholder="Search title, filename, or tags..."
+                className="studio-input pl-9"
+              />
+            </div>
+            <div className="flex gap-1 rounded-lg border border-border bg-surface p-1">
+              {(["all", "unpublished", "published"] as const).map((k) => (
+                <button
+                  key={k}
+                  type="button"
+                  onClick={() => setStatusFilter(k)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium capitalize ${
+                    statusFilter === k ? "bg-accent text-accent-ink" : "text-ink-secondary hover:bg-surface-muted"
+                  }`}
+                >
+                  {k}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          {loading ? (
+            <div className="studio-card p-12 text-center text-sm text-ink-muted">Loading library...</div>
+          ) : filtered.length === 0 ? (
+            <div className="studio-card p-12 text-center space-y-2">
+              <Film className="mx-auto h-8 w-8 text-ink-muted" />
+              <p className="text-sm font-medium text-ink">No videos here yet</p>
+              <p className="text-xs text-ink-muted">Use Bulk upload above or upload from New upload.</p>
+            </div>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
+              {filtered.map((v) => {
+                const isDup = v.fileHash ? (hashCounts.get(v.fileHash) ?? 0) > 1 : false;
+                return (
+                  <div key={v.id} className="studio-card p-3.5 flex flex-col gap-3">
+                    <div className="flex gap-3">
+                      <div className="relative h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-border bg-surface-muted flex items-center justify-center">
+                        {v.coverUrl ? (
+                          <img src={v.coverUrl} alt="" className="h-full w-full object-cover" />
+                        ) : (
+                          <Film className="h-5 w-5 text-ink-muted" />
+                        )}
+                        <span className="absolute bottom-0.5 right-0.5 rounded bg-black/75 px-1 font-mono text-[9px] text-white">
+                          {formatDuration(v.durationSec)}
+                        </span>
+                      </div>
+                      <div className="min-w-0 flex-1 space-y-1">
+                        <p className="truncate text-xs font-semibold text-ink">
+                          {v.title || v.originalFilename}
+                        </p>
+                        <p className="font-mono text-[10px] text-ink-muted">
+                          {formatBytes(v.sizeBytes)}
+                          {v.width && v.height ? ` · ${v.width}×${v.height}` : ""}
+                        </p>
+                        <div className="flex flex-wrap gap-1 pt-0.5">
+                          {v.keep && (
+                            <span className="inline-flex items-center gap-0.5 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-500">
+                              <Pin className="h-2.5 w-2.5" />
+                              Keep
+                            </span>
+                          )}
+                          {isDup && (
+                            <span className="inline-flex items-center gap-0.5 rounded border border-amber-500/25 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-400">
+                              <CopyCheck className="h-2.5 w-2.5" />
+                              Duplicate hash
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap gap-1">
+                      {v.posts.length === 0 ? (
+                        <span className="text-[10px] text-ink-muted">Unpublished</span>
+                      ) : (
+                        v.posts.map((p) => (
+                          <span key={p.id} className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-elevated pl-1 pr-0.5 py-0.5">
+                            <PlatformIcon platform={p.platform} className="h-3 w-3" />
+                            <StatusBadge status={p.status} compact />
+                          </span>
+                        ))
+                      )}
+                    </div>
+
+                    <div className="flex items-center gap-1.5 pt-2 border-t border-border">
+                      <select
+                        value={v.folderId ?? ""}
+                        onChange={async (e) => {
+                          await api.updateLibraryVideo(v.id, { folderId: e.target.value || null });
+                          await load();
+                        }}
+                        className="studio-input py-1 px-2 text-[11px] flex-1 min-w-0"
+                        title="Move to folder"
+                      >
+                        <option value="">Unfiled</option>
+                        {folders.map((f) => (
+                          <option key={f.id} value={f.id}>
+                            {f.name}
+                          </option>
+                        ))}
+                      </select>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.updateLibraryVideo(v.id, { keep: !v.keep });
+                          notify(v.keep ? "Removed Keep protection." : "Marked Keep (never auto-cleaned).", "info");
+                          await load();
+                        }}
+                        className="studio-btn-ghost p-1.5"
+                        title={v.keep ? "Unpin Keep" : "Keep forever (skip auto-cleanup)"}
+                      >
+                        {v.keep ? <PinOff className="h-3.5 w-3.5 text-emerald-500" /> : <Pin className="h-3.5 w-3.5" />}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => (v.posts.length > 0 ? onOpenVideo(v.id) : onReuseVideo(v.id))}
+                        className="studio-btn-secondary py-1 px-2 text-[11px]"
+                        title={v.posts.length > 0 ? "View status" : "Publish"}
+                      >
+                        <ArrowUpRight className="h-3 w-3" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

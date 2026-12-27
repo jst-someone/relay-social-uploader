@@ -1,0 +1,234 @@
+import { useCallback, useEffect, useRef, useState } from "react";
+import {
+  Save,
+  Download,
+  Upload,
+  Bell,
+  FileText,
+  RefreshCw,
+  ShieldCheck
+} from "lucide-react";
+import type { AppLogDTO, AppSettingsDTO } from "../../shared/types";
+import { api } from "../api";
+import { useToast } from "../components/Toast";
+
+export function SettingsPage() {
+  const { notify } = useToast();
+  const restoreRef = useRef<HTMLInputElement>(null);
+
+  const [settings, setSettings] = useState<AppSettingsDTO>({
+    timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata",
+    r2BudgetGb: 10,
+    autoCleanupEnabled: false,
+    autoCleanupDays: 7,
+    automationGlobalPaused: false,
+    browserNotificationsEnabled: false
+  });
+  const [logs, setLogs] = useState<AppLogDTO[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  const load = useCallback(async () => {
+    try {
+      const [sRes, lRes] = await Promise.all([api.getSettings(), api.getLogs(80)]);
+      setSettings(sRes.settings);
+      setLogs(lRes.logs);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to load settings.", "error");
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const handleSave = async () => {
+    setSaving(true);
+    try {
+      const res = await api.updateSettings(settings);
+      setSettings(res.settings);
+      notify("Settings saved.", "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Save failed.", "error");
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const handleEnablePush = async () => {
+    if (!("Notification" in window)) {
+      notify("This browser does not support desktop notifications.", "error");
+      return;
+    }
+    const perm = await Notification.requestPermission();
+    const granted = perm === "granted";
+    setSettings((s) => ({ ...s, browserNotificationsEnabled: granted }));
+    await api.updateSettings({ browserNotificationsEnabled: granted });
+    notify(granted ? "Browser notifications enabled." : "Permission declined.", granted ? "success" : "info");
+  };
+
+  const handleRestoreFile = async (file: File) => {
+    try {
+      const text = await file.text();
+      const parsed = JSON.parse(text) as Record<string, unknown>;
+      await api.restoreBackup(parsed);
+      notify("Backup restored (tokens excluded).", "success");
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Invalid backup JSON.", "error");
+    }
+  };
+
+  return (
+    <div className="mx-auto max-w-4xl space-y-6">
+      <div>
+        <h1 className="text-2xl font-semibold tracking-tight text-ink">Settings</h1>
+        <p className="mt-1 text-sm text-ink-secondary">
+          Timezone, R2 storage cleanup policy, browser alerts, token-free backups, and sanitized logs.
+        </p>
+      </div>
+
+      {/* General Settings */}
+      <div className="studio-card p-5 space-y-4">
+        <h2 className="text-sm font-semibold text-ink">General & storage policy</h2>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <div className="space-y-1.5">
+            <label className="studio-label">Display timezone (IANA)</label>
+            <input
+              type="text"
+              value={settings.timezone}
+              onChange={(e) => setSettings((s) => ({ ...s, timezone: e.target.value }))}
+              placeholder="Asia/Kolkata"
+              className="studio-input font-mono text-xs"
+            />
+          </div>
+          <div className="space-y-1.5">
+            <label className="studio-label">R2 storage budget (GB)</label>
+            <input
+              type="number"
+              min={1}
+              max={10000}
+              value={settings.r2BudgetGb}
+              onChange={(e) => setSettings((s) => ({ ...s, r2BudgetGb: Number(e.target.value) || 10 }))}
+              className="studio-input font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="grid gap-3 sm:grid-cols-2 pt-1">
+          <label className="flex items-start gap-2.5 rounded-lg border border-border bg-surface-elevated p-3 cursor-pointer text-xs">
+            <input
+              type="checkbox"
+              checked={settings.autoCleanupEnabled}
+              onChange={(e) => setSettings((s) => ({ ...s, autoCleanupEnabled: e.target.checked }))}
+              className="mt-0.5 accent-accent"
+            />
+            <div>
+              <p className="font-medium text-ink">Optional R2 auto-cleanup</p>
+              <p className="text-[11px] text-ink-muted">
+                Deletes completed files after {settings.autoCleanupDays}d. Never deletes videos marked <strong>Keep</strong>.
+              </p>
+            </div>
+          </label>
+          <div className="space-y-1.5">
+            <label className="studio-label">Auto-cleanup delay (days after all posts finish)</label>
+            <input
+              type="number"
+              min={1}
+              max={365}
+              value={settings.autoCleanupDays}
+              onChange={(e) => setSettings((s) => ({ ...s, autoCleanupDays: Number(e.target.value) || 7 }))}
+              className="studio-input font-mono text-xs"
+            />
+          </div>
+        </div>
+
+        <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border">
+          <button type="button" onClick={handleEnablePush} className="studio-btn-secondary text-xs">
+            <Bell className="h-3.5 w-3.5" />
+            {settings.browserNotificationsEnabled ? "Browser alerts enabled" : "Enable browser notifications"}
+          </button>
+          <button type="button" disabled={saving} onClick={handleSave} className="studio-btn-primary text-xs">
+            <Save className="h-3.5 w-3.5" />
+            {saving ? "Saving..." : "Save settings"}
+          </button>
+        </div>
+      </div>
+
+      {/* Backup & Restore */}
+      <div className="studio-card p-5 space-y-3">
+        <div className="flex items-start gap-2.5">
+          <ShieldCheck className="h-4 w-4 text-emerald-500 mt-0.5" />
+          <div>
+            <h2 className="text-sm font-semibold text-ink">Backup & restore</h2>
+            <p className="text-xs text-ink-muted">
+              Exports settings, folders, templates, schedule slots, and automation rules as JSON. OAuth tokens and secrets are strictly excluded.
+            </p>
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-2 pt-1">
+          <a href="/api/settings/backup" className="studio-btn-secondary text-xs">
+            <Download className="h-3.5 w-3.5" />
+            Download backup JSON
+          </a>
+          <input
+            ref={restoreRef}
+            type="file"
+            accept="application/json"
+            className="hidden"
+            onChange={(e) => {
+              const f = e.target.files?.[0];
+              if (f) void handleRestoreFile(f);
+              e.target.value = "";
+            }}
+          />
+          <button type="button" onClick={() => restoreRef.current?.click()} className="studio-btn-secondary text-xs">
+            <Upload className="h-3.5 w-3.5" />
+            Restore backup JSON
+          </button>
+        </div>
+      </div>
+
+      {/* Sanitized Logs */}
+      <div className="studio-card overflow-hidden">
+        <div className="flex flex-wrap items-center justify-between gap-2 border-b border-border px-5 py-3.5">
+          <div className="flex items-center gap-2">
+            <FileText className="h-4 w-4 text-ink-secondary" />
+            <h2 className="text-sm font-semibold text-ink">Sanitized logs (tokens redacted)</h2>
+          </div>
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={load} className="studio-btn-ghost py-1 px-2 text-xs">
+              <RefreshCw className="h-3.5 w-3.5" />
+              Refresh
+            </button>
+            <a href="/api/settings/logs?download=1&limit=500" className="studio-btn-secondary py-1 px-2.5 text-xs">
+              <Download className="h-3.5 w-3.5" />
+              Download logs
+            </a>
+          </div>
+        </div>
+        <div className="max-h-72 overflow-y-auto divide-y divide-border font-mono text-[11px]">
+          {logs.length === 0 ? (
+            <p className="p-6 text-center text-ink-muted font-sans text-xs">No log entries recorded yet.</p>
+          ) : (
+            logs.map((l) => (
+              <div key={l.id} className="px-4 py-2 flex gap-3 items-start">
+                <span className="text-ink-muted shrink-0">
+                  {new Date(l.createdAt).toLocaleTimeString()}
+                </span>
+                <span
+                  className={`uppercase font-semibold shrink-0 w-10 ${
+                    l.level === "error" ? "text-rose-400" : l.level === "warn" ? "text-amber-400" : "text-ink-secondary"
+                  }`}
+                >
+                  {l.level}
+                </span>
+                <span className="text-ink-muted shrink-0">[{l.scope}]</span>
+                <span className="text-ink break-words flex-1">{l.message}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}

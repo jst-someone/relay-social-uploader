@@ -5,7 +5,8 @@ import {
   XCircle,
   Loader2,
   Inbox,
-  CalendarClock
+  CalendarClock,
+  PauseCircle
 } from "lucide-react";
 import type { PostStatus } from "../../shared/types";
 
@@ -44,6 +45,11 @@ const CONFIG: Record<
     label: "Scheduled",
     className: "bg-indigo-500/10 text-indigo-400 border-indigo-500/20",
     icon: CalendarClock
+  },
+  paused: {
+    label: "Paused",
+    className: "bg-neutral-500/10 text-ink-secondary border-border-strong",
+    icon: PauseCircle
   },
   failed: {
     label: "Failed",

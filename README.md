@@ -160,8 +160,12 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 
 ## Milestone Acceptance Checklist
 
-1. **Foundation:** Login, Postgres migrations, 200 MB R2 multipart upload, FFprobe validation, Compose form.
+1. **Foundation:** Login, Postgres migrations (`001_initial.sql`, `002_v2_features.sql`), 200 MB R2 multipart upload, FFprobe validation, Compose form.
 2. **YouTube:** Title, description, tags, AI flag, and privacy match in YouTube Studio; resumable upload continues after server restart.
 3. **Instagram & Facebook:** Publish one Reel each; AI label visible; retrying `needs_check` does not duplicate posts.
 4. **TikTok Draft:** Draft appears in TikTok mobile inbox; Copy caption + checklist works.
-5. **History & Cleanup:** Search/filter history, native scheduling (YT/FB), `/internal/tick` scheduling (IG), 7-day R2 cleanup.
+5. **History, Scheduling, Calendar, Notifications:** Unified UTC scheduler (`scheduled_for`), Day/Week/Month calendar, recurring slots, external cron (`POST /internal/tick` every 10 min), in-app & browser notifications.
+6. **AI Assistant & Templates:** Set `LLM_API_KEY` + `LLM_MODEL` (optional `LLM_BASE_URL`) for caption/title/hashtag/hook/idea/rewrite drafts and saved templates.
+7. **Media Library, Bulk Upload & Automation:** Library folders, duplicate hash check, `Keep` protection, optional auto-cleanup, folder automation rules with global/per-rule pause, multiple accounts per platform.
+8. **Analytics:** Daily snapshots (`analytics_snapshots`), weekly/monthly dashboard, platform comparison, best performers; missing metrics display as `Not available`.
+9. **Themes, Mobile Polish, Backup & Logs:** Dark/light themes, token-free JSON backup/restore, downloadable sanitized logs (tokens redacted).

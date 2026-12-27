@@ -241,7 +241,13 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     });
   }
 
-  if (videoStatus === "processing" && pubPhase !== "complete") {
+  const stillWorking =
+    videoStatus === "processing" ||
+    videoStatus === "uploading" ||
+    videoStatus === "upload_complete" ||
+    (videoStatus !== "ready" && pubPhase !== "complete");
+
+  if (stillWorking && pubPhase !== "complete") {
     return {
       status: "processing",
       remoteId: videoId,

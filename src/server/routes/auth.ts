@@ -61,7 +61,10 @@ authRouter.get("/me", async (req, res) => {
   const dto: ConfigStatusDTO = {
     email: session.email,
     features: {
-      tiktokDirectPost: config.tiktok.directPostEnabled
+      tiktokDirectPost: config.tiktok.directPostEnabled,
+      llmConfigured: Boolean(config.llm.apiKey),
+      llmModel: config.llm.model,
+      analyticsScopesEnabled: config.enableAnalyticsScopes
     },
     providersConfigured: {
       google: isProviderConfigured("google"),
@@ -84,7 +87,10 @@ authRouter.get("/config", requireAuth, (_req, res) => {
   const dto: ConfigStatusDTO = {
     email: config.adminEmail,
     features: {
-      tiktokDirectPost: config.tiktok.directPostEnabled
+      tiktokDirectPost: config.tiktok.directPostEnabled,
+      llmConfigured: Boolean(config.llm.apiKey),
+      llmModel: config.llm.model,
+      analyticsScopesEnabled: config.enableAnalyticsScopes
     },
     providersConfigured: {
       google: isProviderConfigured("google"),

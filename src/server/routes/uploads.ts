@@ -24,7 +24,13 @@ uploadsRouter.use(requireAuth);
 const initSchema = z.object({
   filename: z.string().min(1).max(255),
   sizeBytes: z.number().int().positive().max(4 * 1024 * 1024 * 1024),
-  mimeType: z.string().min(1).max(100).default("video/mp4")
+  mimeType: z.string().min(1).max(100).default("video/mp4"),
+  folderId: z.string().uuid().nullable().optional(),
+  tags: z.array(z.string()).optional(),
+  fileHash: z.string().max(128).nullable().optional(),
+  keep: z.boolean().optional(),
+  title: z.string().max(255).nullable().optional(),
+  defaultCaption: z.string().max(5000).nullable().optional()
 });
 
 function safeExt(filename: string): string {
@@ -46,7 +52,7 @@ uploadsRouter.post("/", async (req, res) => {
     return;
   }
 
-  const { filename, sizeBytes, mimeType } = parsed.data;
+  const { filename, sizeBytes, mimeType, folderId, tags, fileHash, keep, title, defaultCaption } = parsed.data;
   const videoId = crypto.randomUUID();
   const datePrefix = new Date().toISOString().slice(0, 10);
   const storageKey = `videos/${datePrefix}/${videoId}${safeExt(filename)}`;
@@ -60,9 +66,24 @@ uploadsRouter.post("/", async (req, res) => {
   const parts = await signMultipartPartUrls(storageKey, uploadId, partNumbers, 3600);
 
   await query(
-    `INSERT INTO videos (id, original_filename, storage_key, mime_type, size_bytes, multipart_upload_id, upload_status)
-     VALUES ($1, $2, $3, $4, $5, $6, 'uploading')`,
-    [videoId, filename, storageKey, mimeType, sizeBytes, uploadId]
+    `INSERT INTO videos (
+       id, title, default_caption, original_filename, storage_key, mime_type, size_bytes,
+       multipart_upload_id, upload_status, folder_id, tags, file_hash, keep
+     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'uploading',$9,$10::text[],$11,$12)`,
+    [
+      videoId,
+      title ?? null,
+      defaultCaption ?? null,
+      filename,
+      storageKey,
+      mimeType,
+      sizeBytes,
+      uploadId,
+      folderId ?? null,
+      (tags ?? []).map((t) => t.trim()).filter(Boolean),
+      fileHash ?? null,
+      Boolean(keep)
+    ]
   );
 
   res.status(201).json({

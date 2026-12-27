@@ -9,7 +9,9 @@ import {
   ShieldCheck,
   ChevronDown,
   ChevronUp,
-  X
+  X,
+  Plus,
+  Sparkles
 } from "lucide-react";
 import type {
   ConfigStatusDTO,
@@ -40,7 +42,7 @@ const CARDS: CardSpec[] = [
     subtitle: "Resumable uploads & Shorts via YouTube Data API v3",
     tokenNote: "Auto-refreshed via offline Google refresh token. Keep consent screen In production.",
     envHint: "GOOGLE_CLIENT_ID / GOOGLE_CLIENT_SECRET",
-    scopes: ["youtube.upload", "youtube.readonly"]
+    scopes: ["youtube.upload", "youtube.readonly", "yt-analytics.readonly (optional)"]
   },
   {
     platform: "instagram",
@@ -49,16 +51,16 @@ const CARDS: CardSpec[] = [
     subtitle: "Instagram API with Instagram Login (no linked Page needed)",
     tokenNote: "Long-lived token (~60 days), refreshed automatically before expiry. Business or Creator account required.",
     envHint: "INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET",
-    scopes: ["instagram_business_basic", "instagram_business_content_publish"]
+    scopes: ["instagram_business_basic", "instagram_business_content_publish", "instagram_business_manage_insights (optional)"]
   },
   {
     platform: "facebook",
     provider: "facebook",
     title: "Facebook Page",
     subtitle: "3-phase Page Reels publishing via Meta Graph API",
-    tokenNote: "Stores the selected Page token minted from a long-lived user token. Reconnect on auth errors.",
+    tokenNote: "Stores each selected Page token minted from a long-lived user token. Reconnect on auth errors.",
     envHint: "META_APP_ID / META_APP_SECRET",
-    scopes: ["pages_show_list", "pages_read_engagement", "pages_manage_posts"]
+    scopes: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "read_insights (optional)"]
   },
   {
     platform: "tiktok",
@@ -67,7 +69,7 @@ const CARDS: CardSpec[] = [
     subtitle: "Uploads videos to your TikTok inbox as drafts (default)",
     tokenNote: "Access token rotates frequently; refresh token is updated atomically on every refresh.",
     envHint: "TIKTOK_CLIENT_KEY / TIKTOK_CLIENT_SECRET",
-    scopes: ["user.info.basic", "video.upload"]
+    scopes: ["user.info.basic", "video.upload", "user.info.stats / video.list (optional)"]
   }
 ];
 
@@ -94,7 +96,6 @@ export function ConnectionsPage({
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
   const [showSetup, setShowSetup] = useState(false);
 
-  // Facebook multi-page picker state
   const [fbSelectionId, setFbSelectionId] = useState<string | null>(null);
   const [fbPages, setFbPages] = useState<PendingFacebookPage[]>([]);
   const [selectingPage, setSelectingPage] = useState(false);
@@ -129,12 +130,27 @@ export function ConnectionsPage({
     setDisconnectingId(acc.id);
     try {
       await api.disconnectAccount(acc.id);
-      notify(`Disconnected ${acc.platform}.`, "info");
+      notify(`Disconnected ${acc.name}.`, "info");
       onAccountsChanged();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to disconnect.", "error");
     } finally {
       setDisconnectingId(null);
+    }
+  };
+
+  const handleToggleDefaultAi = async (acc: SocialAccountDTO) => {
+    try {
+      await api.updateAccountDefaultAi(acc.id, !acc.defaultAiGenerated);
+      notify(
+        !acc.defaultAiGenerated
+          ? `Saved default "AI-generated" ON for ${acc.name}.`
+          : `Turned off default AI label for ${acc.name}.`,
+        "success"
+      );
+      onAccountsChanged();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Update failed.", "error");
     }
   };
 
@@ -169,7 +185,7 @@ export function ConnectionsPage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink">Connections</h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            Link each platform through OAuth. Tokens are encrypted with AES-256-GCM and refreshed automatically.
+            Connect multiple accounts per platform via OAuth. Tokens are encrypted with AES-256-GCM and refreshed automatically.
           </p>
         </div>
         <button
@@ -210,21 +226,19 @@ export function ConnectionsPage({
             ))}
           </div>
           <p className="text-xs text-ink-muted">
-            Tip: Add your own accounts as testers or role holders in each developer console while apps remain private.
-            Full step-by-step console guides are in <code className="font-mono text-ink-secondary">README.md</code>.
+            Full developer console walkthroughs live in <code className="font-mono text-ink-secondary">README.md</code>.
           </p>
         </div>
       )}
 
       <div className="grid gap-4 md:grid-cols-2">
         {CARDS.map((card) => {
-          const account = accounts.find((a) => a.platform === card.platform);
+          const platformAccounts = accounts.filter((a) => a.platform === card.platform);
           const configured = configStatus?.providersConfigured[card.provider] ?? false;
-          const needsReconnect = account?.status === "needs_reconnect";
 
           return (
-            <div key={card.platform} className="studio-card flex flex-col justify-between p-5">
-              <div>
+            <div key={card.platform} className="studio-card flex flex-col justify-between p-5 space-y-4">
+              <div className="space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
                     <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-surface-elevated">
@@ -235,66 +249,101 @@ export function ConnectionsPage({
                       <p className="text-xs text-ink-secondary">{card.subtitle}</p>
                     </div>
                   </div>
-                  {account ? (
-                    needsReconnect ? (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2.5 py-0.5 text-[11px] font-medium text-amber-500">
-                        <AlertTriangle className="h-3 w-3" />
-                        Reconnect
-                      </span>
-                    ) : (
-                      <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2.5 py-0.5 text-[11px] font-medium text-emerald-500">
-                        <CheckCircle2 className="h-3 w-3" />
-                        Connected
-                      </span>
-                    )
-                  ) : (
-                    <span className="inline-flex items-center rounded-full border border-border bg-surface-muted px-2.5 py-0.5 text-[11px] font-medium text-ink-muted">
-                      Not connected
-                    </span>
-                  )}
+                  <span className="rounded-full border border-border bg-surface-muted px-2 py-0.5 font-mono text-[10px] text-ink-secondary shrink-0">
+                    {platformAccounts.length} linked
+                  </span>
                 </div>
 
-                <div className="mt-4 rounded-lg border border-border bg-surface-elevated p-3">
-                  {account ? (
-                    <div className="space-y-1.5">
-                      <div className="flex items-center gap-2.5">
-                        {account.avatarUrl && (
-                          <img
-                            src={account.avatarUrl}
-                            alt=""
-                            className="h-7 w-7 rounded-full object-cover border border-border"
-                          />
-                        )}
-                        <div className="min-w-0">
-                          <p className="truncate text-sm font-medium text-ink">{account.name}</p>
-                          <p className="truncate font-mono text-[11px] text-ink-muted">
-                            {account.username ? `${account.username} · ` : ""}ID {account.platformAccountId}
-                          </p>
+                {platformAccounts.length === 0 ? (
+                  <div className="rounded-lg border border-border bg-surface-elevated p-3 space-y-1">
+                    <p className="text-xs text-ink-secondary">{card.tokenNote}</p>
+                    {!configured && (
+                      <p className="font-mono text-[11px] text-amber-500 pt-1">
+                        Missing env: {card.envHint}
+                      </p>
+                    )}
+                  </div>
+                ) : (
+                  <div className="space-y-2.5">
+                    {platformAccounts.map((account) => {
+                      const needsReconnect = account.status === "needs_reconnect";
+                      return (
+                        <div
+                          key={account.id}
+                          className="rounded-lg border border-border bg-surface-elevated p-3 space-y-2.5"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="flex items-center gap-2.5 min-w-0">
+                              {account.avatarUrl && (
+                                <img
+                                  src={account.avatarUrl}
+                                  alt=""
+                                  className="h-7 w-7 rounded-full object-cover border border-border"
+                                />
+                              )}
+                              <div className="min-w-0">
+                                <p className="truncate text-sm font-medium text-ink">{account.name}</p>
+                                <p className="truncate font-mono text-[10px] text-ink-muted">
+                                  {account.username ? `${account.username} · ` : ""}
+                                  {formatExpiry(account.expiresAt)}
+                                </p>
+                              </div>
+                            </div>
+                            {needsReconnect ? (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-500 shrink-0">
+                                <AlertTriangle className="h-3 w-3" />
+                                Reconnect
+                              </span>
+                            ) : (
+                              <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500 shrink-0">
+                                <CheckCircle2 className="h-3 w-3" />
+                                Connected
+                              </span>
+                            )}
+                          </div>
+
+                          {needsReconnect && account.lastError && (
+                            <p className="rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-400">
+                              {account.lastError}
+                            </p>
+                          )}
+
+                          <label className="flex items-center gap-2 text-[11px] text-ink-secondary cursor-pointer">
+                            <input
+                              type="checkbox"
+                              checked={account.defaultAiGenerated}
+                              onChange={() => void handleToggleDefaultAi(account)}
+                              className="accent-accent"
+                            />
+                            <Sparkles className="h-3 w-3" />
+                            <span>Default: my videos on this account are AI-generated</span>
+                          </label>
+
+                          <div className="flex items-center gap-2 pt-1.5 border-t border-border">
+                            <a
+                              href={`/api/oauth/${card.provider}/start`}
+                              className="studio-btn-secondary py-1 px-2.5 text-[11px]"
+                            >
+                              <RefreshCw className="h-3 w-3" />
+                              Reconnect
+                            </a>
+                            <button
+                              type="button"
+                              disabled={disconnectingId === account.id}
+                              onClick={() => handleDisconnect(account)}
+                              className="studio-btn-ghost py-1 px-2 text-[11px] text-rose-500 hover:bg-rose-500/10 ml-auto"
+                            >
+                              <Unlink className="h-3 w-3" />
+                              Disconnect
+                            </button>
+                          </div>
                         </div>
-                      </div>
-                      <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border text-[11px] text-ink-muted">
-                        <span>{formatExpiry(account.expiresAt)}</span>
-                        <span className="font-mono">AES-256-GCM</span>
-                      </div>
-                      {needsReconnect && account.lastError && (
-                        <p className="mt-1 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-400">
-                          {account.lastError}
-                        </p>
-                      )}
-                    </div>
-                  ) : (
-                    <div className="space-y-1">
-                      <p className="text-xs text-ink-secondary">{card.tokenNote}</p>
-                      {!configured && (
-                        <p className="font-mono text-[11px] text-amber-500/90 pt-1">
-                          Missing env: {card.envHint}
-                        </p>
-                      )}
-                    </div>
-                  )}
-                </div>
+                      );
+                    })}
+                  </div>
+                )}
 
-                <div className="mt-3 flex flex-wrap gap-1.5">
+                <div className="flex flex-wrap gap-1.5">
                   {card.scopes.map((s) => (
                     <span
                       key={s}
@@ -306,41 +355,31 @@ export function ConnectionsPage({
                 </div>
               </div>
 
-              <div className="mt-5 flex items-center gap-2 pt-3 border-t border-border">
-                {account ? (
-                  <>
-                    <a
-                      href={`/api/oauth/${card.provider}/start`}
-                      className="studio-btn-secondary flex-1 text-xs"
-                    >
-                      <RefreshCw className="h-3.5 w-3.5" />
-                      Reconnect
-                    </a>
-                    <button
-                      type="button"
-                      disabled={disconnectingId === account.id}
-                      onClick={() => handleDisconnect(account)}
-                      className="studio-btn-ghost text-xs text-rose-500 hover:bg-rose-500/10 hover:text-rose-400"
-                    >
-                      <Unlink className="h-3.5 w-3.5" />
-                      Disconnect
-                    </button>
-                  </>
-                ) : (
-                  <a
-                    href={configured ? `/api/oauth/${card.provider}/start` : "#"}
-                    onClick={(e) => {
-                      if (!configured) {
-                        e.preventDefault();
-                        notify(`Configure ${card.envHint} in your environment first.`, "error");
-                      }
-                    }}
-                    className={`studio-btn-primary flex-1 text-xs ${!configured ? "opacity-55" : ""}`}
-                  >
-                    <Link2 className="h-3.5 w-3.5" />
-                    Connect {card.title}
-                  </a>
-                )}
+              <div className="pt-3 border-t border-border">
+                <a
+                  href={configured ? `/api/oauth/${card.provider}/start` : "#"}
+                  onClick={(e) => {
+                    if (!configured) {
+                      e.preventDefault();
+                      notify(`Configure ${card.envHint} in your environment first.`, "error");
+                    }
+                  }}
+                  className={`${platformAccounts.length > 0 ? "studio-btn-secondary" : "studio-btn-primary"} w-full text-xs ${
+                    !configured ? "opacity-55" : ""
+                  }`}
+                >
+                  {platformAccounts.length > 0 ? (
+                    <>
+                      <Plus className="h-3.5 w-3.5" />
+                      Add another {card.title} account
+                    </>
+                  ) : (
+                    <>
+                      <Link2 className="h-3.5 w-3.5" />
+                      Connect {card.title}
+                    </>
+                  )}
+                </a>
               </div>
             </div>
           );
@@ -349,7 +388,7 @@ export function ConnectionsPage({
 
       {/* Facebook Page Picker Modal */}
       {fbSelectionId && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
           <div className="studio-card w-full max-w-md p-5 space-y-4">
             <div className="flex items-start justify-between">
               <div>

@@ -1,4 +1,6 @@
 import { query, withTransaction } from "../db.js";
+import { recordLog } from "../logger.js";
+import { createNotification } from "../notifications.js";
 import {
   getObjectBuffer,
   getObjectRangeStream,
@@ -20,11 +22,24 @@ export const MAX_JOB_ATTEMPTS = 5;
 export const STALE_LOCK_MINUTES = 5;
 
 export function computeBackoffMs(attempts: number): number {
-  // Exponential backoff: 15s, 30s, 60s, 120s, 240s (+ small jitter)
   const base = 15_000 * Math.pow(2, Math.max(0, attempts - 1));
   const capped = Math.min(base, 10 * 60_000);
   const jitter = Math.floor(Math.random() * 3_000);
   return capped + jitter;
+}
+
+export function isTransientNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = `${err.name} ${err.message}`.toLowerCase();
+  return (
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("enotfound") ||
+    msg.includes("eai_again") ||
+    msg.includes("fetch failed") ||
+    msg.includes("socket hang up") ||
+    msg.includes("networkerror")
+  );
 }
 
 interface ClaimedJobRow {
@@ -43,22 +58,25 @@ interface ClaimedJobRow {
   cover_key: string | null;
   mime_type: string;
   size_bytes: string | number;
+  video_title: string | null;
 }
 
 async function claimNextJob(): Promise<ClaimedJobRow | null> {
   return withTransaction(async (client) => {
+    // Unified UTC scheduler: claims queued/uploading/processing jobs AND any due 'scheduled' job across ALL platforms
     const res = await client.query<ClaimedJobRow>(
       `WITH candidate AS (
          SELECT pp.id
          FROM platform_posts pp
          JOIN social_accounts sa ON sa.id = pp.social_account_id
+         JOIN videos v ON v.id = pp.video_id
          WHERE sa.status = 'connected'
+           AND v.upload_status = 'uploaded'
            AND (
              (pp.status IN ('queued', 'uploading', 'processing')
                AND (pp.next_attempt_at IS NULL OR pp.next_attempt_at <= NOW()))
              OR
              (pp.status = 'scheduled'
-               AND pp.platform = 'instagram'
                AND pp.scheduled_for IS NOT NULL
                AND pp.scheduled_for <= NOW())
            )
@@ -66,7 +84,7 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
              pp.locked_at IS NULL
              OR pp.locked_at < NOW() - ($1::text || ' minutes')::interval
            )
-         ORDER BY pp.created_at ASC
+         ORDER BY COALESCE(pp.scheduled_for, pp.created_at) ASC
          LIMIT 1
          FOR UPDATE OF pp SKIP LOCKED
        )
@@ -91,7 +109,8 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
          v.storage_key,
          v.cover_key,
          v.mime_type,
-         v.size_bytes`,
+         v.size_bytes,
+         COALESCE(v.title, v.original_filename) AS video_title`,
       [String(STALE_LOCK_MINUTES)]
     );
     return res.rows[0] ?? null;
@@ -226,9 +245,34 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         isTerminalSuccess
       ]
     );
+
+    if (outcome.status === "published") {
+      await recordLog("info", "runner", `Published "${job.video_title}" to ${job.platform}.`, {
+        postId: job.id,
+        remoteId: outcome.remoteId
+      });
+      await createNotification({
+        kind: "success",
+        title: `Published to ${job.platform}`,
+        message: `"${job.video_title}" is now live.`,
+        videoId: job.video_id
+      });
+    } else if (outcome.status === "draft_sent") {
+      await recordLog("info", "runner", `Sent "${job.video_title}" draft to ${job.platform}.`, {
+        postId: job.id
+      });
+      await createNotification({
+        kind: job.platform === "tiktok" ? "tiktok_draft" : "success",
+        title: job.platform === "tiktok" ? "TikTok draft ready in inbox" : `Draft sent to ${job.platform}`,
+        message:
+          job.platform === "tiktok"
+            ? `Open TikTok to finish posting "${job.video_title}". Copy caption from the status page.`
+            : `"${job.video_title}" saved as draft.`,
+        videoId: job.video_id
+      });
+    }
   } catch (err) {
     if (err instanceof NeedsReconnectError) {
-      // Leave status resumable once the user reconnects the account
       await query(
         `UPDATE platform_posts
          SET error_code = 'NEEDS_RECONNECT',
@@ -239,6 +283,12 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
          WHERE id = $1`,
         [job.id, err.message]
       );
+      await createNotification({
+        kind: "reconnect",
+        title: `Reconnect ${job.platform}`,
+        message: err.message,
+        videoId: job.video_id
+      });
       return;
     }
 
@@ -246,9 +296,9 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       err instanceof ProviderError
         ? err
         : new ProviderError({
-            code: "UNEXPECTED_ERROR",
+            code: isTransientNetworkError(err) ? "NETWORK_ERROR" : "UNEXPECTED_ERROR",
             message: err instanceof Error ? err.message : String(err),
-            retryable: false
+            retryable: isTransientNetworkError(err)
           });
 
     if (pErr.needsReconnect) {
@@ -263,6 +313,13 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
          WHERE id = $1`,
         [job.id, pErr.code, pErr.message]
       );
+      await recordLog("warn", "runner", `Auth expired for ${job.platform}: ${pErr.code}`, { postId: job.id });
+      await createNotification({
+        kind: "reconnect",
+        title: `Reconnect ${job.platform}`,
+        message: pErr.message,
+        videoId: job.video_id
+      });
       return;
     }
 
@@ -278,6 +335,15 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
          WHERE id = $1`,
         [job.id, pErr.code, pErr.message]
       );
+      await recordLog("warn", "runner", `${job.platform} needs check (${pErr.code}): ${pErr.message}`, {
+        postId: job.id
+      });
+      await createNotification({
+        kind: "needs_check",
+        title: `Check ${job.platform} before retry`,
+        message: pErr.message,
+        videoId: job.video_id
+      });
       return;
     }
 
@@ -296,6 +362,12 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
          WHERE id = $1`,
         [job.id, nextAttempts, pErr.code, pErr.message, nextAt]
       );
+      await recordLog(
+        "warn",
+        "runner",
+        `Retrying ${job.platform} job (attempt ${nextAttempts}/${MAX_JOB_ATTEMPTS}): ${pErr.code}`,
+        { postId: job.id }
+      );
     } else {
       await query(
         `UPDATE platform_posts
@@ -309,6 +381,15 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
          WHERE id = $1`,
         [job.id, nextAttempts, pErr.code, pErr.message]
       );
+      await recordLog("error", "runner", `Failed ${job.platform} job (${pErr.code}): ${pErr.message}`, {
+        postId: job.id
+      });
+      await createNotification({
+        kind: "failure",
+        title: `${job.platform} upload failed`,
+        message: `${pErr.code}: ${pErr.message}`,
+        videoId: job.video_id
+      });
     }
   }
 }
@@ -322,11 +403,10 @@ export async function runJobTick(): Promise<boolean> {
   try {
     const job = await claimNextJob();
     if (!job) return false;
-    console.log(`[runner] Processing ${job.platform} job ${job.id} (status=${job.status})`);
     await processSingleClaimedJob(job);
     return true;
   } catch (err) {
-    console.error("[runner] Tick error:", err instanceof Error ? err.message : err);
+    await recordLog("error", "runner", `Tick error: ${err instanceof Error ? err.message : err}`);
     return false;
   } finally {
     runningTick = false;
@@ -336,7 +416,6 @@ export async function runJobTick(): Promise<boolean> {
 export function startJobRunner(intervalMs = 4000): void {
   if (timerHandle) return;
   console.log(`[runner] Started in-process single-concurrency runner (poll=${intervalMs}ms)`);
-  // Run immediately once on boot to resume interrupted uploads
   void runJobTick();
   timerHandle = setInterval(() => {
     void runJobTick();

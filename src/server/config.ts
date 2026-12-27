@@ -39,6 +39,12 @@ export interface AppConfig {
     clientSecret: string;
     directPostEnabled: boolean;
   };
+  llm: {
+    apiKey: string;
+    model: string;
+    baseUrl: string;
+  };
+  enableAnalyticsScopes: boolean;
   r2CleanupDays: number;
 }
 
@@ -87,6 +93,12 @@ export function loadConfig(): AppConfig {
       clientSecret: process.env.TIKTOK_CLIENT_SECRET || "",
       directPostEnabled: process.env.ENABLE_TIKTOK_DIRECT_POST === "true"
     },
+    llm: {
+      apiKey: process.env.LLM_API_KEY || "",
+      model: process.env.LLM_MODEL || "gpt-4o-mini",
+      baseUrl: cleanUrl(process.env.LLM_BASE_URL || "")
+    },
+    enableAnalyticsScopes: process.env.ENABLE_ANALYTICS_SCOPES === "true",
     r2CleanupDays: Math.max(1, Number(process.env.R2_CLEANUP_DAYS || 7))
   };
 }
@@ -108,6 +120,10 @@ export function isProviderConfigured(provider: "google" | "facebook" | "instagra
     case "tiktok":
       return Boolean(config.tiktok.clientKey && config.tiktok.clientSecret);
   }
+}
+
+export function isLlmConfigured(): boolean {
+  return Boolean(config.llm.apiKey);
 }
 
 export function validateRequiredConfig(cfg: AppConfig): string[] {

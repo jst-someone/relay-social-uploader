@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   UploadCloud,
   X,
@@ -11,14 +11,18 @@ import {
   Loader2,
   Hash,
   FileVideo,
-  Inbox
+  Inbox,
+  CalendarClock,
+  Pin,
+  CopyCheck
 } from "lucide-react";
 import type {
   ConfigStatusDTO,
   FacebookMetadata,
+  FolderDTO,
   InstagramMetadata,
   Platform,
-  PublishPayload,
+  PublishTargetItem,
   SocialAccountDTO,
   TikTokMetadata,
   ValidationMap,
@@ -41,7 +45,8 @@ import {
   YOUTUBE_CATEGORIES,
   youtubeTagsCharCount
 } from "../../shared/validation";
-import { api, uploadChunkWithProgress } from "../api";
+import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
+import { AiAssistantModal } from "../components/AiAssistantDrawer";
 import { CoverPicker } from "../components/CoverPicker";
 import { PlatformIcon } from "../components/Icons";
 import { PlatformPreviewCard } from "../components/PlatformPreviewCard";
@@ -76,11 +81,15 @@ const INITIAL_UPLOAD: UploadState = {
 export function ComposePage({
   accounts,
   configStatus,
+  initialVideoId,
+  onClearInitialVideo,
   onPublished,
   onGoConnections
 }: {
   accounts: SocialAccountDTO[];
   configStatus: ConfigStatusDTO | null;
+  initialVideoId?: string | null;
+  onClearInitialVideo?: () => void;
   onPublished: (videoId: string) => void;
   onGoConnections: () => void;
 }) {
@@ -94,6 +103,18 @@ export function ComposePage({
   const [probe, setProbe] = useState<VideoProbeInfo | null>(null);
   const [probeError, setProbeError] = useState<string | null>(null);
   const [validation, setValidation] = useState<ValidationMap | null>(null);
+  const [fileHash, setFileHash] = useState<string | null>(null);
+  const [duplicateMatches, setDuplicateMatches] = useState<Array<{ id: string; title: string; postedAccountIds: string[] }>>([]);
+
+  // Library fields
+  const [folders, setFolders] = useState<FolderDTO[]>([]);
+  const [folderId, setFolderId] = useState<string>("");
+  const [keepVideo, setKeepVideo] = useState(false);
+
+  // Unified schedule (local datetime-local converted to UTC ISO before submit!)
+  const [scheduleMode, setScheduleMode] = useState<"now" | "schedule">("now");
+  const [scheduleLocal, setScheduleLocal] = useState("");
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   // Cover state
   const [coverTimestampSec, setCoverTimestampSec] = useState(1.0);
@@ -106,22 +127,70 @@ export function ComposePage({
   const [commonCaption, setCommonCaption] = useState("");
   const [hashtagDraft, setHashtagDraft] = useState("");
   const [hashtags, setHashtags] = useState<string[]>([]);
-  const [aiGenerated, setAiGenerated] = useState(false); // Always default OFF, never guessed
+  const [aiGenerated, setAiGenerated] = useState(false); // Always defaults OFF unless user enables or account default applies
   const [paidPromotion, setPaidPromotion] = useState(false);
+  const [showAiModal, setShowAiModal] = useState(false);
 
   // Tabs & Preview
   const [activeTab, setActiveTab] = useState<TabKey>("common");
   const [previewPlatform, setPreviewPlatform] = useState<Platform>("instagram");
 
-  // Per-platform enabled switches
-  const [enabled, setEnabled] = useState<Record<Platform, boolean>>({
-    youtube: true,
-    instagram: true,
-    facebook: true,
-    tiktok: true
-  });
+  // Multi-account selection (select specific connected account IDs!)
+  const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
 
-  // Per-platform overrides (null = inherit common text)
+  useEffect(() => {
+    api.listFolders().then((r) => setFolders(r.folders)).catch(() => undefined);
+  }, []);
+
+  // Pre-select connected accounts on first load
+  useEffect(() => {
+    if (accounts.length > 0 && selectedAccountIds.length === 0) {
+      setSelectedAccountIds(accounts.filter((a) => a.status === "connected").map((a) => a.id));
+    }
+  }, [accounts]);
+
+  // Reuse an unpublished video from Library
+  useEffect(() => {
+    if (!initialVideoId) return;
+    api
+      .getVideo(initialVideoId)
+      .then((res) => {
+        const v = res.video;
+        setUpload({
+          phase: "ready",
+          videoId: v.id,
+          filename: v.originalFilename,
+          sizeBytes: v.sizeBytes,
+          uploadedBytes: v.sizeBytes,
+          partCurrent: 1,
+          partTotal: 1,
+          speedBps: 0,
+          error: null
+        });
+        setCommonTitle(v.title || v.originalFilename.replace(/\.[^.]+$/, ""));
+        if (v.defaultCaption) setCommonCaption(v.defaultCaption);
+        setFolderId(v.folderId ?? "");
+        setKeepVideo(v.keep);
+        setProbe({
+          durationSec: v.durationSec,
+          width: v.width,
+          height: v.height,
+          fps: v.fps,
+          videoCodec: v.videoCodec,
+          audioCodec: v.audioCodec,
+          sizeBytes: v.sizeBytes,
+          mimeType: v.mimeType
+        });
+        if (v.validation && Object.keys(v.validation).length === 4) {
+          setValidation(v.validation as ValidationMap);
+        }
+        notify(`Loaded "${v.title || v.originalFilename}" from Library.`, "info");
+      })
+      .catch((e) => notify(e.message, "error"))
+      .finally(() => onClearInitialVideo?.());
+  }, [initialVideoId, notify, onClearInitialVideo]);
+
+  // Per-platform overrides
   const [ytOverride, setYtOverride] = useState<Partial<YouTubeMetadata>>({
     categoryId: "22",
     defaultLanguage: "en",
@@ -162,17 +231,8 @@ export function ComposePage({
   const [showReview, setShowReview] = useState(false);
   const [publishing, setPublishing] = useState(false);
 
-  const accountByPlatform = useMemo(() => {
-    const map: Partial<Record<Platform, SocialAccountDTO>> = {};
-    for (const acc of accounts) {
-      if (!map[acc.platform]) map[acc.platform] = acc;
-    }
-    return map;
-  }, [accounts]);
-
   const directPostAllowed = configStatus?.features.tiktokDirectPost ?? false;
 
-  // Derived final platform metadata payloads
   const composedCommonCaption = useMemo(
     () => composeCaptionWithHashtags(commonCaption, hashtags),
     [commonCaption, hashtags]
@@ -192,7 +252,7 @@ export function ComposePage({
       license: ytOverride.license ?? "youtube",
       embeddable: ytOverride.embeddable !== false,
       notifySubscribers: ytOverride.notifySubscribers !== false,
-      publishAt: ytOverride.publishAt ?? null
+      publishAt: ytOverride.publishAt ? new Date(ytOverride.publishAt).toISOString() : null
     }),
     [ytOverride, commonTitle, composedCommonCaption, aiGenerated, paidPromotion]
   );
@@ -218,7 +278,9 @@ export function ComposePage({
       title: fbOverride.title ?? commonTitle,
       description: fbOverride.description ?? composedCommonCaption,
       videoState: fbOverride.videoState ?? "PUBLISHED",
-      scheduledPublishTime: fbOverride.scheduledPublishTime || null,
+      scheduledPublishTime: fbOverride.scheduledPublishTime
+        ? new Date(fbOverride.scheduledPublishTime).toISOString()
+        : null,
       place: fbOverride.place || null,
       isAiGenerated: fbOverride.isAiGenerated ?? aiGenerated,
       paidPromotionNote: fbOverride.paidPromotionNote ?? paidPromotion
@@ -253,18 +315,23 @@ export function ComposePage({
     [ytMeta, igMeta, fbMeta, ttMeta, directPostAllowed]
   );
 
-  const readyPlatforms = useMemo(() => {
-    return (["youtube", "instagram", "facebook", "tiktok"] as Platform[]).filter((p) => {
-      if (!enabled[p]) return false;
-      const acc = accountByPlatform[p];
-      if (!acc || acc.status !== "connected") return false;
-      if (validation && !validation[p].compatible) return false;
-      if (!metaChecks[p].valid) return false;
+  const readyAccounts = useMemo(() => {
+    return accounts.filter((acc) => {
+      if (!selectedAccountIds.includes(acc.id)) return false;
+      if (acc.status !== "connected") return false;
+      if (validation && !validation[acc.platform].compatible) return false;
+      if (!metaChecks[acc.platform].valid) return false;
       return true;
     });
-  }, [enabled, accountByPlatform, validation, metaChecks]);
+  }, [accounts, selectedAccountIds, validation, metaChecks]);
 
   const igHashtagCount = extractHashtags(igMeta.caption).length;
+
+  const toggleAccount = (id: string) => {
+    setSelectedAccountIds((prev) =>
+      prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
+    );
+  };
 
   const inspectLocalVideo = (file: File, objectUrl: string) => {
     const vid = document.createElement("video");
@@ -300,9 +367,9 @@ export function ComposePage({
     setProbe(null);
     setProbeError(null);
     setValidation(null);
-    if (!commonTitle) {
-      setCommonTitle(file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 95));
-    }
+    setDuplicateMatches([]);
+    const inferredTitle = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 95);
+    if (!commonTitle) setCommonTitle(inferredTitle);
     inspectLocalVideo(file, objectUrl);
 
     const controller = new AbortController();
@@ -321,7 +388,19 @@ export function ComposePage({
     });
 
     try {
-      const init = await api.initUpload(file.name, file.size, file.type || "video/mp4");
+      // Compute SHA-256 fingerprint for duplicate detection
+      const hash = await computeFileSha256(file);
+      setFileHash(hash);
+      if (hash) {
+        api.checkDuplicates(hash).then((r) => setDuplicateMatches(r.matches)).catch(() => undefined);
+      }
+
+      const init = await api.initUpload(file.name, file.size, file.type || "video/mp4", {
+        folderId: folderId || null,
+        fileHash: hash,
+        keep: keepVideo,
+        title: commonTitle || inferredTitle
+      });
       const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
       const completedParts: Array<{ partNumber: number; etag: string }> = [];
 
@@ -336,8 +415,6 @@ export function ComposePage({
 
       for (let partNumber = 1; partNumber <= init.partCount; partNumber++) {
         if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-
-        // Fetch next batch of presigned URLs if file exceeds 500 MB
         if (!urlMap.has(partNumber)) {
           const nextNums = Array.from(
             { length: Math.min(50, init.partCount - partNumber + 1) },
@@ -350,10 +427,8 @@ export function ComposePage({
         const start = (partNumber - 1) * init.partSize;
         const end = Math.min(start + init.partSize, file.size);
         const chunk = file.slice(start, end);
-        const partUrl = urlMap.get(partNumber)!;
-
         const etag = await uploadChunkWithProgress(
-          partUrl,
+          urlMap.get(partNumber)!,
           chunk,
           (loaded) => {
             const totalLoaded = committedBytes + loaded;
@@ -406,7 +481,7 @@ export function ComposePage({
   const uploadCoverBlob = async (blob: Blob, previewUrl: string, contentType: string) => {
     setCoverPreviewUrl(previewUrl);
     if (!upload.videoId) {
-      notify("Frame selected — it will upload once your video finishes uploading.", "info");
+      notify("Frame selected — upload your video to save the cover to R2.", "info");
       return;
     }
     setUploadingCover(true);
@@ -429,27 +504,87 @@ export function ComposePage({
 
   const addHashtagsFromInput = () => {
     if (!hashtagDraft.trim()) return;
-    const merged = normalizeHashtags([...hashtags, hashtagDraft]);
-    setHashtags(merged);
+    setHashtags(normalizeHashtags([...hashtags, hashtagDraft]));
     setHashtagDraft("");
+  };
+
+  const handleUseNextSlot = async () => {
+    try {
+      const res = await api.getNextFreeSlot();
+      if (!res.nextSlotUtc) {
+        notify("No recurring slots configured yet. Add slots on the Calendar page.", "info");
+        return;
+      }
+      const d = new Date(res.nextSlotUtc);
+      const pad = (n: number) => String(n).padStart(2, "0");
+      setScheduleLocal(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`);
+      setScheduleMode("schedule");
+      notify(`Picked next open slot: ${d.toLocaleString()}`, "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Could not find slot.", "error");
+    }
   };
 
   const handleConfirmPublish = async () => {
     if (!upload.videoId) return;
+    if (scheduleMode === "schedule" && !scheduleLocal) {
+      notify("Pick a future date/time or switch back to Publish now.", "error");
+      return;
+    }
+    const scheduledForUtc =
+      scheduleMode === "schedule" && scheduleLocal ? new Date(scheduleLocal).toISOString() : null;
+
     setPublishing(true);
     try {
-      const payload: PublishPayload = { platforms: {} };
-      for (const p of readyPlatforms) {
-        const acc = accountByPlatform[p]!;
-        if (p === "youtube") payload.platforms.youtube = { enabled: true, accountId: acc.id, metadata: ytMeta };
-        if (p === "instagram") payload.platforms.instagram = { enabled: true, accountId: acc.id, metadata: igMeta };
-        if (p === "facebook") payload.platforms.facebook = { enabled: true, accountId: acc.id, metadata: fbMeta };
-        if (p === "tiktok") payload.platforms.tiktok = { enabled: true, accountId: acc.id, metadata: ttMeta };
-      }
+      const targets: PublishTargetItem[] = readyAccounts.map((acc) => {
+        const effectiveAi = acc.defaultAiGenerated || aiGenerated;
+        if (acc.platform === "youtube") {
+          return {
+            platform: "youtube",
+            accountId: acc.id,
+            scheduledFor: scheduledForUtc,
+            metadata: { ...ytMeta, containsSyntheticMedia: effectiveAi }
+          };
+        }
+        if (acc.platform === "instagram") {
+          return {
+            platform: "instagram",
+            accountId: acc.id,
+            scheduledFor: scheduledForUtc,
+            metadata: { ...igMeta, isAiGenerated: effectiveAi }
+          };
+        }
+        if (acc.platform === "facebook") {
+          return {
+            platform: "facebook",
+            accountId: acc.id,
+            scheduledFor: scheduledForUtc,
+            metadata: { ...fbMeta, isAiGenerated: effectiveAi }
+          };
+        }
+        return {
+          platform: "tiktok",
+          accountId: acc.id,
+          scheduledFor: scheduledForUtc,
+          metadata: { ...ttMeta, isAigc: effectiveAi }
+        };
+      });
 
-      await api.publishVideo(upload.videoId, commonTitle || upload.filename, payload);
+      await api.publishVideo(upload.videoId, {
+        title: commonTitle || upload.filename,
+        defaultCaption: composedCommonCaption,
+        folderId: folderId || null,
+        keep: keepVideo,
+        scheduledFor: scheduledForUtc,
+        targets
+      });
       setShowReview(false);
-      notify(`Queued publishing to ${readyPlatforms.length} platform(s).`, "success");
+      notify(
+        scheduledForUtc
+          ? `Scheduled ${targets.length} account(s) for ${new Date(scheduledForUtc).toLocaleString()}.`
+          : `Queued publishing to ${targets.length} account(s).`,
+        "success"
+      );
       onPublished(upload.videoId);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Publish failed.", "error");
@@ -465,8 +600,16 @@ export function ComposePage({
 
   const accountNames: Partial<Record<Platform, string>> = {};
   for (const p of ["youtube", "instagram", "facebook", "tiktok"] as Platform[]) {
-    if (accountByPlatform[p]) accountNames[p] = accountByPlatform[p]!.username || accountByPlatform[p]!.name;
+    const first = accounts.find((a) => a.platform === p);
+    if (first) accountNames[p] = first.username || first.name;
   }
+
+  const enabledMap: Record<Platform, boolean> = {
+    youtube: readyAccounts.some((a) => a.platform === "youtube"),
+    instagram: readyAccounts.some((a) => a.platform === "instagram"),
+    facebook: readyAccounts.some((a) => a.platform === "facebook"),
+    tiktok: readyAccounts.some((a) => a.platform === "tiktok")
+  };
 
   return (
     <div className="mx-auto max-w-6xl space-y-6">
@@ -474,12 +617,17 @@ export function ComposePage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink">New Upload</h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            Upload one video to R2, fine-tune each platform, review exact final text, and publish.
+            Upload once to R2, fine-tune each platform, review exact final text, and publish or schedule.
           </p>
         </div>
-        <div className="font-mono text-xs text-ink-muted">
-          Target: MP4 · H.264 · AAC · 1080×1920 · 30 fps · 3–90s · &lt;300 MB
-        </div>
+        <button
+          type="button"
+          onClick={() => setShowAiModal(true)}
+          className="studio-btn-secondary text-xs"
+        >
+          <Sparkles className="h-3.5 w-3.5" />
+          AI Assistant & Templates
+        </button>
       </div>
 
       <div className="grid gap-6 lg:grid-cols-12 items-start">
@@ -524,7 +672,7 @@ export function ComposePage({
                 </div>
                 <p className="text-sm font-medium text-ink">Drop your video here, or click to browse</p>
                 <p className="mt-1 text-xs text-ink-muted">
-                  Direct multipart upload straight to private Cloudflare R2 (supports 200 MB+ files)
+                  Direct multipart upload to private Cloudflare R2 (200 MB+ supported, duplicate hash check included)
                 </p>
               </div>
             ) : (
@@ -554,11 +702,7 @@ export function ComposePage({
                       </button>
                     )}
                     {(upload.phase === "ready" || upload.phase === "error") && (
-                      <button
-                        type="button"
-                        onClick={() => fileInputRef.current?.click()}
-                        className="studio-btn-secondary py-1 px-2.5 text-xs"
-                      >
+                      <button type="button" onClick={() => fileInputRef.current?.click()} className="studio-btn-secondary py-1 px-2.5 text-xs">
                         Replace
                       </button>
                     )}
@@ -568,11 +712,19 @@ export function ComposePage({
                 {(upload.phase === "uploading" || upload.phase === "probing") && (
                   <div className="h-2 w-full overflow-hidden rounded-full bg-surface-muted">
                     <div
-                      className={`h-full rounded-full bg-accent transition-all duration-200 ${
-                        upload.phase === "probing" ? "animate-pulse" : ""
-                      }`}
+                      className={`h-full rounded-full bg-accent transition-all duration-200 ${upload.phase === "probing" ? "animate-pulse" : ""}`}
                       style={{ width: `${upload.phase === "probing" ? 100 : uploadPct}%` }}
                     />
+                  </div>
+                )}
+
+                {duplicateMatches.length > 0 && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                    <CopyCheck className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>
+                      <strong>Duplicate detected:</strong> matches "{duplicateMatches[0].title}" in your library
+                      {fileHash ? ` (hash ${fileHash.slice(0, 8)}…)` : ""}. Verify before reposting to the same account.
+                    </span>
                   </div>
                 )}
 
@@ -582,21 +734,16 @@ export function ComposePage({
                   </div>
                 )}
 
-                {/* Probe readout & per-platform compatibility pills */}
                 {probe && (
                   <div className="rounded-lg border border-border bg-surface-elevated p-3 space-y-2.5">
                     <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-[11px] text-ink-secondary">
                       <span>Duration: <strong className="text-ink">{formatDuration(probe.durationSec)}</strong></span>
-                      <span>
-                        Res: <strong className="text-ink">{probe.width && probe.height ? `${probe.width}×${probe.height}` : "—"}</strong>
-                      </span>
+                      <span>Res: <strong className="text-ink">{probe.width && probe.height ? `${probe.width}×${probe.height}` : "—"}</strong></span>
                       <span>FPS: <strong className="text-ink">{probe.fps ?? "—"}</strong></span>
                       <span>Video: <strong className="text-ink">{probe.videoCodec?.toUpperCase() ?? "—"}</strong></span>
                       <span>Audio: <strong className="text-ink">{probe.audioCodec?.toUpperCase() ?? "—"}</strong></span>
                     </div>
-                    {probeError && (
-                      <p className="text-[11px] text-amber-400">FFprobe note: {probeError}</p>
-                    )}
+                    {probeError && <p className="text-[11px] text-amber-400">FFprobe note: {probeError}</p>}
                     {validation && (
                       <div className="flex flex-wrap gap-2">
                         {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
@@ -615,13 +762,7 @@ export function ComposePage({
                             >
                               <PlatformIcon platform={p} className="h-3 w-3" />
                               {PLATFORM_LABELS[p]}
-                              {!v.compatible ? (
-                                <XCircle className="h-3 w-3" />
-                              ) : v.warnings.length > 0 ? (
-                                <AlertTriangle className="h-3 w-3" />
-                              ) : (
-                                <CheckCircle2 className="h-3 w-3" />
-                              )}
+                              {!v.compatible ? <XCircle className="h-3 w-3" /> : v.warnings.length > 0 ? <AlertTriangle className="h-3 w-3" /> : <CheckCircle2 className="h-3 w-3" />}
                             </span>
                           );
                         })}
@@ -631,6 +772,30 @@ export function ComposePage({
                 )}
               </div>
             )}
+
+            {/* Folder & Keep strip */}
+            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-border text-xs">
+              <div className="flex items-center gap-2">
+                <span className="text-ink-muted">Library folder:</span>
+                <select
+                  value={folderId}
+                  onChange={(e) => setFolderId(e.target.value)}
+                  className="studio-input py-1 px-2 text-xs w-44"
+                >
+                  <option value="">Unfiled</option>
+                  {folders.map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer ml-auto">
+                <input type="checkbox" checked={keepVideo} onChange={(e) => setKeepVideo(e.target.checked)} className="accent-accent" />
+                <Pin className="h-3 w-3" />
+                Keep in R2 (never auto-delete)
+              </label>
+            </div>
           </div>
 
           {/* 2. Metadata Workbench Tabs */}
@@ -640,15 +805,13 @@ export function ComposePage({
                 type="button"
                 onClick={() => setActiveTab("common")}
                 className={`rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                  activeTab === "common"
-                    ? "bg-surface text-ink shadow-sm border border-border"
-                    : "text-ink-secondary hover:text-ink"
+                  activeTab === "common" ? "bg-surface text-ink shadow-sm border border-border" : "text-ink-secondary hover:text-ink"
                 }`}
               >
                 All platforms
               </button>
               {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
-                const isErr = enabled[p] && (!metaChecks[p].valid || (validation ? !validation[p].compatible : false));
+                const isErr = enabledMap[p] && (!metaChecks[p].valid || (validation ? !validation[p].compatible : false));
                 return (
                   <button
                     key={p}
@@ -658,10 +821,8 @@ export function ComposePage({
                       setPreviewPlatform(p);
                     }}
                     className={`inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 text-xs font-medium whitespace-nowrap transition-colors ${
-                      activeTab === p
-                        ? "bg-surface text-ink shadow-sm border border-border"
-                        : "text-ink-secondary hover:text-ink"
-                    } ${!enabled[p] ? "opacity-50" : ""}`}
+                      activeTab === p ? "bg-surface text-ink shadow-sm border border-border" : "text-ink-secondary hover:text-ink"
+                    }`}
                   >
                     <PlatformIcon platform={p} className="h-3.5 w-3.5" />
                     {PLATFORM_LABELS[p]}
@@ -672,7 +833,6 @@ export function ComposePage({
             </div>
 
             <div className="p-5 space-y-5">
-              {/* COMMON TAB */}
               {activeTab === "common" && (
                 <>
                   <div className="space-y-1.5">
@@ -699,9 +859,19 @@ export function ComposePage({
                       <label htmlFor="common-caption" className="studio-label">
                         Caption / description
                       </label>
-                      <span className={`font-mono text-[11px] ${composedCommonCaption.length > 2200 ? "text-amber-400" : "text-ink-muted"}`}>
-                        {composedCommonCaption.length} chars (IG limit 2,200)
-                      </span>
+                      <div className="flex items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => setShowAiModal(true)}
+                          className="inline-flex items-center gap-1 text-[11px] font-medium text-ink-secondary hover:text-ink"
+                        >
+                          <Sparkles className="h-3 w-3" />
+                          Draft with AI
+                        </button>
+                        <span className={`font-mono text-[11px] ${composedCommonCaption.length > 2200 ? "text-amber-400" : "text-ink-muted"}`}>
+                          {composedCommonCaption.length} chars (IG 2,200)
+                        </span>
+                      </div>
                     </div>
                     <textarea
                       id="common-caption"
@@ -713,18 +883,13 @@ export function ComposePage({
                     />
                   </div>
 
-                  {/* Hashtags */}
                   <div className="space-y-2">
                     <div className="flex items-center justify-between">
                       <label htmlFor="hashtag-input" className="studio-label flex items-center gap-1.5">
                         <Hash className="h-3 w-3" />
                         Hashtags
                       </label>
-                      <span
-                        className={`font-mono text-[11px] ${
-                          igHashtagCount > 5 ? "text-amber-400" : "text-ink-muted"
-                        }`}
-                      >
+                      <span className={`font-mono text-[11px] ${igHashtagCount > 5 ? "text-amber-400" : "text-ink-muted"}`}>
                         {igHashtagCount} total {igHashtagCount > 5 ? "· IG warns >5" : ""}
                       </span>
                     </div>
@@ -774,7 +939,6 @@ export function ComposePage({
                     )}
                   </div>
 
-                  {/* Cover Picker */}
                   <CoverPicker
                     videoUrl={localVideoUrl}
                     durationSec={probe?.durationSec ?? null}
@@ -784,9 +948,7 @@ export function ComposePage({
                     onCaptureFrame={(blob, dataUrl) => void uploadCoverBlob(blob, dataUrl, "image/jpeg")}
                     onUploadImage={(file) => {
                       const reader = new FileReader();
-                      reader.onload = () => {
-                        void uploadCoverBlob(file, String(reader.result), file.type || "image/jpeg");
-                      };
+                      reader.onload = () => void uploadCoverBlob(file, String(reader.result), file.type || "image/jpeg");
                       reader.readAsDataURL(file);
                     }}
                     onClearCover={() => {
@@ -796,7 +958,6 @@ export function ComposePage({
                     uploading={uploadingCover}
                   />
 
-                  {/* Required Compliance Toggles */}
                   <div className="grid gap-3 sm:grid-cols-2">
                     <label className="flex items-start gap-3 rounded-xl border border-border bg-surface-elevated p-3.5 cursor-pointer hover:border-border-strong transition-colors">
                       <input
@@ -839,16 +1000,8 @@ export function ComposePage({
                 </>
               )}
 
-              {/* YOUTUBE TAB */}
               {activeTab === "youtube" && (
                 <div className="space-y-4">
-                  <PlatformTabHeader
-                    platform="youtube"
-                    enabled={enabled.youtube}
-                    onToggle={(v) => setEnabled((prev) => ({ ...prev, youtube: v }))}
-                    account={accountByPlatform.youtube}
-                    onGoConnections={onGoConnections}
-                  />
                   <div className="space-y-1.5">
                     <div className="flex justify-between">
                       <label className="studio-label">YouTube title (required, no &lt; or &gt;)</label>
@@ -866,9 +1019,7 @@ export function ComposePage({
                   <div className="space-y-1.5">
                     <div className="flex justify-between">
                       <label className="studio-label">Description</label>
-                      <span className="font-mono text-[11px] text-ink-muted">
-                        {utf8ByteLength(ytMeta.description)}/5000 bytes
-                      </span>
+                      <span className="font-mono text-[11px] text-ink-muted">{utf8ByteLength(ytMeta.description)}/5000 bytes</span>
                     </div>
                     <textarea
                       rows={4}
@@ -882,9 +1033,7 @@ export function ComposePage({
                       <label className="studio-label">Privacy</label>
                       <select
                         value={ytMeta.privacyStatus}
-                        onChange={(e) =>
-                          setYtOverride((p) => ({ ...p, privacyStatus: e.target.value as YouTubeMetadata["privacyStatus"] }))
-                        }
+                        onChange={(e) => setYtOverride((p) => ({ ...p, privacyStatus: e.target.value as YouTubeMetadata["privacyStatus"] }))}
                         className="studio-input"
                       >
                         <option value="private">Private</option>
@@ -900,54 +1049,22 @@ export function ComposePage({
                         className="studio-input"
                       >
                         {YOUTUBE_CATEGORIES.map((c) => (
-                          <option key={c.id} value={c.id}>
-                            {c.label}
-                          </option>
+                          <option key={c.id} value={c.id}>{c.label}</option>
                         ))}
                       </select>
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="studio-label">License</label>
-                      <select
-                        value={ytMeta.license}
-                        onChange={(e) =>
-                          setYtOverride((p) => ({ ...p, license: e.target.value as YouTubeMetadata["license"] }))
-                        }
-                        className="studio-input"
-                      >
-                        <option value="youtube">Standard YouTube License</option>
-                        <option value="creativeCommon">Creative Commons - Attribution</option>
-                      </select>
-                    </div>
-                    <div className="space-y-1.5">
-                      <label className="studio-label">Schedule publishAt (optional, requires Private)</label>
-                      <input
-                        type="datetime-local"
-                        value={ytOverride.publishAt ?? ""}
-                        onChange={(e) => setYtOverride((p) => ({ ...p, publishAt: e.target.value || null }))}
-                        className="studio-input"
-                      />
                     </div>
                   </div>
                   <div className="space-y-1.5">
                     <div className="flex justify-between">
                       <label className="studio-label">Tags (comma-separated)</label>
-                      <span className="font-mono text-[11px] text-ink-muted">
-                        {youtubeTagsCharCount(ytMeta.tags)}/500 chars
-                      </span>
+                      <span className="font-mono text-[11px] text-ink-muted">{youtubeTagsCharCount(ytMeta.tags)}/500 chars</span>
                     </div>
                     <input
                       type="text"
                       value={ytTagsInput}
                       onChange={(e) => {
                         setYtTagsInput(e.target.value);
-                        setYtOverride((p) => ({
-                          ...p,
-                          tags: e.target.value
-                            .split(",")
-                            .map((t) => t.trim())
-                            .filter(Boolean)
-                        }));
+                        setYtOverride((p) => ({ ...p, tags: e.target.value.split(",").map((t) => t.trim()).filter(Boolean) }));
                       }}
                       placeholder="shorts, camera, tutorial"
                       className="studio-input"
@@ -955,30 +1072,15 @@ export function ComposePage({
                   </div>
                   <div className="flex flex-wrap gap-4 pt-1 text-xs text-ink-secondary">
                     <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={ytMeta.selfDeclaredMadeForKids}
-                        onChange={(e) => setYtOverride((p) => ({ ...p, selfDeclaredMadeForKids: e.target.checked }))}
-                        className="accent-accent"
-                      />
+                      <input type="checkbox" checked={ytMeta.selfDeclaredMadeForKids} onChange={(e) => setYtOverride((p) => ({ ...p, selfDeclaredMadeForKids: e.target.checked }))} className="accent-accent" />
                       Made for kids
                     </label>
                     <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={ytMeta.embeddable}
-                        onChange={(e) => setYtOverride((p) => ({ ...p, embeddable: e.target.checked }))}
-                        className="accent-accent"
-                      />
+                      <input type="checkbox" checked={ytMeta.embeddable} onChange={(e) => setYtOverride((p) => ({ ...p, embeddable: e.target.checked }))} className="accent-accent" />
                       Allow embedding
                     </label>
                     <label className="inline-flex items-center gap-2 cursor-pointer">
-                      <input
-                        type="checkbox"
-                        checked={ytMeta.notifySubscribers}
-                        onChange={(e) => setYtOverride((p) => ({ ...p, notifySubscribers: e.target.checked }))}
-                        className="accent-accent"
-                      />
+                      <input type="checkbox" checked={ytMeta.notifySubscribers} onChange={(e) => setYtOverride((p) => ({ ...p, notifySubscribers: e.target.checked }))} className="accent-accent" />
                       Notify subscribers
                     </label>
                   </div>
@@ -986,16 +1088,8 @@ export function ComposePage({
                 </div>
               )}
 
-              {/* INSTAGRAM TAB */}
               {activeTab === "instagram" && (
                 <div className="space-y-4">
-                  <PlatformTabHeader
-                    platform="instagram"
-                    enabled={enabled.instagram}
-                    onToggle={(v) => setEnabled((prev) => ({ ...prev, instagram: v }))}
-                    account={accountByPlatform.instagram}
-                    onGoConnections={onGoConnections}
-                  />
                   <div className="space-y-1.5">
                     <div className="flex justify-between">
                       <label className="studio-label">Reels caption</label>
@@ -1018,13 +1112,7 @@ export function ComposePage({
                         value={igCollabInput}
                         onChange={(e) => {
                           setIgCollabInput(e.target.value);
-                          setIgOverride((p) => ({
-                            ...p,
-                            collaborators: e.target.value
-                              .split(",")
-                              .map((s) => s.trim().replace(/^@/, ""))
-                              .filter(Boolean)
-                          }));
+                          setIgOverride((p) => ({ ...p, collaborators: e.target.value.split(",").map((s) => s.trim().replace(/^@/, "")).filter(Boolean) }));
                         }}
                         placeholder="user1, user2"
                         className="studio-input"
@@ -1042,28 +1130,15 @@ export function ComposePage({
                     </div>
                   </div>
                   <label className="inline-flex items-center gap-2 text-xs text-ink-secondary cursor-pointer">
-                    <input
-                      type="checkbox"
-                      checked={igMeta.shareToFeed}
-                      onChange={(e) => setIgOverride((p) => ({ ...p, shareToFeed: e.target.checked }))}
-                      className="accent-accent"
-                    />
+                    <input type="checkbox" checked={igMeta.shareToFeed} onChange={(e) => setIgOverride((p) => ({ ...p, shareToFeed: e.target.checked }))} className="accent-accent" />
                     Also share Reel to profile grid feed
                   </label>
                   <ValidationMessages result={metaChecks.instagram} blockers={validation?.instagram.blockers} />
                 </div>
               )}
 
-              {/* FACEBOOK TAB */}
               {activeTab === "facebook" && (
                 <div className="space-y-4">
-                  <PlatformTabHeader
-                    platform="facebook"
-                    enabled={enabled.facebook}
-                    onToggle={(v) => setEnabled((prev) => ({ ...prev, facebook: v }))}
-                    account={accountByPlatform.facebook}
-                    onGoConnections={onGoConnections}
-                  />
                   <div className="space-y-1.5">
                     <label className="studio-label">Reel title</label>
                     <input
@@ -1087,29 +1162,13 @@ export function ComposePage({
                       <label className="studio-label">Video state</label>
                       <select
                         value={fbMeta.videoState}
-                        onChange={(e) =>
-                          setFbOverride((p) => ({ ...p, videoState: e.target.value as FacebookMetadata["videoState"] }))
-                        }
+                        onChange={(e) => setFbOverride((p) => ({ ...p, videoState: e.target.value as FacebookMetadata["videoState"] }))}
                         className="studio-input"
                       >
                         <option value="PUBLISHED">Publish immediately</option>
                         <option value="DRAFT">Save as Page draft</option>
-                        <option value="SCHEDULED">Schedule natively</option>
                       </select>
                     </div>
-                    {fbMeta.videoState === "SCHEDULED" && (
-                      <div className="space-y-1.5">
-                        <label className="studio-label">Scheduled time (10m–29d ahead)</label>
-                        <input
-                          type="datetime-local"
-                          value={fbOverride.scheduledPublishTime ?? ""}
-                          onChange={(e) =>
-                            setFbOverride((p) => ({ ...p, scheduledPublishTime: e.target.value || null }))
-                          }
-                          className="studio-input"
-                        />
-                      </div>
-                    )}
                     <div className="space-y-1.5">
                       <label className="studio-label">Place ID (optional)</label>
                       <input
@@ -1125,27 +1184,15 @@ export function ComposePage({
                 </div>
               )}
 
-              {/* TIKTOK TAB */}
               {activeTab === "tiktok" && (
                 <div className="space-y-4">
-                  <PlatformTabHeader
-                    platform="tiktok"
-                    enabled={enabled.tiktok}
-                    onToggle={(v) => setEnabled((prev) => ({ ...prev, tiktok: v }))}
-                    account={accountByPlatform.tiktok}
-                    onGoConnections={onGoConnections}
-                  />
-
                   <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3.5">
                     <Inbox className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
                     <div className="text-xs text-ink-secondary leading-relaxed">
-                      <strong className="text-ink">Draft Mode (default).</strong> Sends the video straight to your
-                      TikTok mobile inbox using <code className="font-mono">video.upload</code>. You'll get a{" "}
-                      <strong>Copy caption</strong> button and checklist on the status screen to finish AI label,
-                      disclosure, and privacy in TikTok. Max 5 pending drafts per 24h.
+                      <strong className="text-ink">Draft Mode (default).</strong> Sends the video straight to your TikTok inbox using{" "}
+                      <code className="font-mono">video.upload</code>. When scheduled, the draft arrives at the set time and notifies you.
                     </div>
                   </div>
-
                   <div className="space-y-1.5">
                     <label className="studio-label">Saved caption (for Copy Caption button)</label>
                     <textarea
@@ -1155,80 +1202,6 @@ export function ComposePage({
                       className="studio-input"
                     />
                   </div>
-
-                  {directPostAllowed && (
-                    <div className="rounded-xl border border-border bg-surface-elevated p-3.5 space-y-3">
-                      <label className="inline-flex items-center gap-2 text-xs font-medium text-ink">
-                        <input
-                          type="checkbox"
-                          checked={ttOverride.mode === "direct"}
-                          onChange={(e) =>
-                            setTtOverride((p) => ({ ...p, mode: e.target.checked ? "direct" : "draft" }))
-                          }
-                          className="accent-accent"
-                        />
-                        Use Direct Post (feature flag enabled)
-                      </label>
-                      {ttOverride.mode === "direct" && (
-                        <div className="space-y-3 pt-1">
-                          <div className="space-y-1">
-                            <label className="studio-label">Privacy level (no default allowed)</label>
-                            <select
-                              value={ttMeta.privacyLevel}
-                              onChange={(e) =>
-                                setTtOverride((p) => ({
-                                  ...p,
-                                  privacyLevel: e.target.value as TikTokMetadata["privacyLevel"]
-                                }))
-                              }
-                              className="studio-input"
-                            >
-                              <option value="">Choose privacy...</option>
-                              <option value="SELF_ONLY">Only me (private)</option>
-                              <option value="MUTUAL_FOLLOW_FRIENDS">Friends</option>
-                              <option value="FOLLOWER_OF_CREATOR">Followers</option>
-                              <option value="PUBLIC_TO_EVERYONE">Everyone</option>
-                            </select>
-                          </div>
-                          <div className="flex flex-wrap gap-4 text-xs text-ink-secondary">
-                            <label className="inline-flex items-center gap-1.5">
-                              <input
-                                type="checkbox"
-                                checked={ttMeta.allowComment}
-                                onChange={(e) => setTtOverride((p) => ({ ...p, allowComment: e.target.checked }))}
-                              />
-                              Allow comments
-                            </label>
-                            <label className="inline-flex items-center gap-1.5">
-                              <input
-                                type="checkbox"
-                                checked={ttMeta.allowDuet}
-                                onChange={(e) => setTtOverride((p) => ({ ...p, allowDuet: e.target.checked }))}
-                              />
-                              Allow duet
-                            </label>
-                            <label className="inline-flex items-center gap-1.5">
-                              <input
-                                type="checkbox"
-                                checked={ttMeta.allowStitch}
-                                onChange={(e) => setTtOverride((p) => ({ ...p, allowStitch: e.target.checked }))}
-                              />
-                              Allow stitch
-                            </label>
-                          </div>
-                          <label className="inline-flex items-center gap-2 text-xs text-ink-secondary">
-                            <input
-                              type="checkbox"
-                              checked={ttMeta.musicUsageConsent}
-                              onChange={(e) => setTtOverride((p) => ({ ...p, musicUsageConsent: e.target.checked }))}
-                            />
-                            I confirm compliance with TikTok's Music Usage Confirmation.
-                          </label>
-                        </div>
-                      )}
-                    </div>
-                  )}
-
                   <ValidationMessages result={metaChecks.tiktok} blockers={validation?.tiktok.blockers} />
                 </div>
               )}
@@ -1255,78 +1228,115 @@ export function ComposePage({
             }
             aiGenerated={aiGenerated}
             paidPromotion={paidPromotion}
-            enabledMap={enabled}
+            enabledMap={enabledMap}
             accountNames={accountNames}
           />
 
-          {/* Pre-publish target summary */}
+          {/* Multi-account Target Picker + Unified Schedule */}
           <div className="studio-card p-4 space-y-3">
-            <p className="text-xs font-semibold text-ink">Publish targets</p>
-            <div className="space-y-2">
-              {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
-                const acc = accountByPlatform[p];
-                const isReady = readyPlatforms.includes(p);
-                let reason = "";
-                if (!enabled[p]) reason = "Disabled";
-                else if (!acc) reason = "Not connected";
-                else if (acc.status !== "connected") reason = "Needs reconnect";
-                else if (validation && !validation[p].compatible) reason = "Video incompatible";
-                else if (!metaChecks[p].valid) reason = metaChecks[p].errors[0];
+            <div className="flex items-center justify-between">
+              <p className="text-xs font-semibold text-ink">Publish targets ({readyAccounts.length})</p>
+              <button type="button" onClick={onGoConnections} className="text-[11px] text-ink-muted hover:text-ink">
+                Manage accounts
+              </button>
+            </div>
 
-                return (
-                  <div
-                    key={p}
-                    className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-elevated px-3 py-2 text-xs"
-                  >
-                    <label className="flex items-center gap-2 cursor-pointer min-w-0">
-                      <input
-                        type="checkbox"
-                        checked={enabled[p]}
-                        onChange={(e) => setEnabled((prev) => ({ ...prev, [p]: e.target.checked }))}
-                        className="accent-accent"
-                      />
-                      <PlatformIcon platform={p} className="h-3.5 w-3.5 shrink-0" />
-                      <span className="font-medium text-ink truncate">{PLATFORM_LABELS[p]}</span>
-                    </label>
-                    {isReady ? (
-                      <span className="text-emerald-500 font-medium shrink-0">Ready</span>
-                    ) : (
-                      <span className="text-ink-muted truncate max-w-[140px]" title={reason}>
-                        {reason}
+            {accounts.length === 0 ? (
+              <p className="text-xs text-ink-muted">No connected accounts yet. Link channels on Connections.</p>
+            ) : (
+              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
+                {accounts.map((acc) => {
+                  const checked = selectedAccountIds.includes(acc.id);
+                  const isOk =
+                    acc.status === "connected" &&
+                    (!validation || validation[acc.platform].compatible) &&
+                    metaChecks[acc.platform].valid;
+                  return (
+                    <label
+                      key={acc.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-elevated px-2.5 py-2 text-xs cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2 min-w-0">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() => toggleAccount(acc.id)}
+                          className="accent-accent"
+                        />
+                        <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5 shrink-0" />
+                        <span className="truncate font-medium text-ink">{acc.name}</span>
                       </span>
-                    )}
+                      <span className={`text-[10px] shrink-0 ${acc.status !== "connected" ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
+                        {acc.status !== "connected" ? "Reconnect" : isOk ? (acc.defaultAiGenerated ? "AI ON" : "Ready") : "Check"}
+                      </span>
+                    </label>
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Unified Scheduler */}
+            <div className="space-y-2 pt-2 border-t border-border">
+              <div className="flex gap-1 rounded-lg bg-surface-muted p-0.5 text-xs">
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode("now")}
+                  className={`flex-1 rounded-md py-1 font-medium ${scheduleMode === "now" ? "bg-surface text-ink shadow-sm" : "text-ink-muted"}`}
+                >
+                  Publish now
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setScheduleMode("schedule")}
+                  className={`flex-1 rounded-md py-1 font-medium inline-flex items-center justify-center gap-1 ${scheduleMode === "schedule" ? "bg-surface text-ink shadow-sm" : "text-ink-muted"}`}
+                >
+                  <CalendarClock className="h-3 w-3" />
+                  Schedule
+                </button>
+              </div>
+
+              {scheduleMode === "schedule" && (
+                <div className="space-y-1.5">
+                  <input
+                    type="datetime-local"
+                    value={scheduleLocal}
+                    onChange={(e) => setScheduleLocal(e.target.value)}
+                    className="studio-input py-1.5 font-mono text-xs"
+                  />
+                  <div className="flex items-center justify-between text-[10px] text-ink-muted">
+                    <span>{localTz} → stored UTC</span>
+                    <button type="button" onClick={handleUseNextSlot} className="text-ink hover:underline font-medium">
+                      Use next free slot
+                    </button>
                   </div>
-                );
-              })}
+                </div>
+              )}
             </div>
 
             <button
               type="button"
-              disabled={upload.phase !== "ready" || readyPlatforms.length === 0}
+              disabled={upload.phase !== "ready" || readyAccounts.length === 0}
               onClick={() => setShowReview(true)}
               className="studio-btn-primary w-full py-2.5"
             >
-              <Send className="h-4 w-4" />
-              Review & publish ({readyPlatforms.length})
+              {scheduleMode === "schedule" ? <CalendarClock className="h-4 w-4" /> : <Send className="h-4 w-4" />}
+              Review & {scheduleMode === "schedule" ? "schedule" : "publish"} ({readyAccounts.length})
             </button>
-            {upload.phase !== "ready" && (
-              <p className="text-center text-[11px] text-ink-muted">
-                Upload a video to enable publishing.
-              </p>
-            )}
           </div>
         </div>
       </div>
 
-      {/* FINAL REVIEW MODAL (shows exact final text & flags per platform) */}
+      {/* FINAL REVIEW MODAL */}
       {showReview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4 backdrop-blur-xs">
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
           <div className="studio-card flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden">
             <div className="flex items-center justify-between border-b border-border px-5 py-4">
               <div>
-                <h2 className="text-base font-semibold text-ink">Review exact text before publishing</h2>
+                <h2 className="text-base font-semibold text-ink">Review exact text before {scheduleMode === "schedule" ? "scheduling" : "publishing"}</h2>
                 <p className="text-xs text-ink-secondary">
-                  Confirm titles, captions, AI labels, and privacy settings — API labels often can't be edited later.
+                  {scheduleMode === "schedule" && scheduleLocal
+                    ? `Scheduled for ${new Date(scheduleLocal).toLocaleString()} (${localTz}).`
+                    : "Confirm titles, captions, AI labels, and privacy settings — API labels often can't be edited later."}
                 </p>
               </div>
               <button type="button" onClick={() => setShowReview(false)} className="studio-btn-ghost p-1">
@@ -1335,57 +1345,28 @@ export function ComposePage({
             </div>
 
             <div className="flex-1 overflow-y-auto p-5 space-y-4">
-              {readyPlatforms.map((p) => {
-                const title =
-                  p === "youtube" ? ytMeta.title : p === "facebook" ? fbMeta.title : null;
-                const body =
-                  p === "youtube"
-                    ? ytMeta.description
-                    : p === "instagram"
-                    ? igMeta.caption
-                    : p === "facebook"
-                    ? fbMeta.description
-                    : ttMeta.caption;
-                const aiFlag =
-                  p === "youtube"
-                    ? ytMeta.containsSyntheticMedia
-                    : p === "instagram"
-                    ? igMeta.isAiGenerated
-                    : p === "facebook"
-                    ? fbMeta.isAiGenerated
-                    : ttMeta.isAigc;
+              {readyAccounts.map((acc) => {
+                const p = acc.platform;
+                const title = p === "youtube" ? ytMeta.title : p === "facebook" ? fbMeta.title : null;
+                const body = p === "youtube" ? ytMeta.description : p === "instagram" ? igMeta.caption : p === "facebook" ? fbMeta.description : ttMeta.caption;
+                const effectiveAi = acc.defaultAiGenerated || aiGenerated;
 
                 return (
-                  <div key={p} className="rounded-xl border border-border bg-surface-elevated p-4 space-y-2">
+                  <div key={acc.id} className="rounded-xl border border-border bg-surface-elevated p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink">
                         <PlatformIcon platform={p} className="h-4 w-4" />
-                        {PLATFORM_LABELS[p]}
+                        {PLATFORM_LABELS[p]} · <span className="font-normal text-ink-secondary">{acc.name}</span>
                       </span>
                       <div className="flex items-center gap-1.5 text-[11px] font-mono">
-                        <span
-                          className={`rounded px-1.5 py-0.5 border ${
-                            aiFlag
-                              ? "border-amber-500/30 bg-amber-500/10 text-amber-400"
-                              : "border-border bg-canvas text-ink-muted"
-                          }`}
-                        >
-                          AI: {aiFlag ? "ON" : "OFF"}
+                        <span className={`rounded px-1.5 py-0.5 border ${effectiveAi ? "border-amber-500/30 bg-amber-500/10 text-amber-400" : "border-border bg-canvas text-ink-muted"}`}>
+                          AI: {effectiveAi ? (acc.defaultAiGenerated ? "ON (account default)" : "ON") : "OFF"}
                         </span>
                         {p === "youtube" && (
-                          <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">
-                            {ytMeta.privacyStatus}
-                          </span>
-                        )}
-                        {p === "facebook" && (
-                          <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">
-                            {fbMeta.videoState}
-                          </span>
+                          <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">{ytMeta.privacyStatus}</span>
                         )}
                         {p === "tiktok" && (
-                          <span className="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-sky-400">
-                            {ttMeta.mode === "draft" ? "DRAFT INBOX" : ttMeta.privacyLevel}
-                          </span>
+                          <span className="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-sky-400">DRAFT INBOX</span>
                         )}
                       </div>
                     </div>
@@ -1402,100 +1383,43 @@ export function ComposePage({
               <button type="button" onClick={() => setShowReview(false)} className="studio-btn-secondary text-xs">
                 Back to edit
               </button>
-              <button
-                type="button"
-                disabled={publishing}
-                onClick={handleConfirmPublish}
-                className="studio-btn-primary text-xs"
-              >
-                {publishing ? (
-                  <>
-                    <Loader2 className="h-3.5 w-3.5 animate-spin" />
-                    Queueing jobs...
-                  </>
-                ) : (
-                  <>
-                    <Send className="h-3.5 w-3.5" />
-                    Confirm & publish to {readyPlatforms.length}
-                  </>
-                )}
+              <button type="button" disabled={publishing} onClick={handleConfirmPublish} className="studio-btn-primary text-xs">
+                {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                Confirm & {scheduleMode === "schedule" ? "schedule" : "publish"} ({readyAccounts.length})
               </button>
             </div>
           </div>
         </div>
       )}
+
+      <AiAssistantModal
+        open={showAiModal}
+        onClose={() => setShowAiModal(false)}
+        llmConfigured={configStatus?.features.llmConfigured ?? false}
+        llmModel={configStatus?.features.llmModel ?? "gpt-4o-mini"}
+        defaultTopic={commonTitle}
+        existingCaption={commonCaption}
+        onApplyText={(text) => setCommonCaption(text)}
+        onApplyTitle={(title) => setCommonTitle(title)}
+        onApplyHashtags={(tags) => setHashtags((prev) => normalizeHashtags([...prev, ...tags]))}
+      />
     </div>
   );
 }
 
-function PlatformTabHeader({
-  platform,
-  enabled,
-  onToggle,
-  account,
-  onGoConnections
-}: {
-  platform: Platform;
-  enabled: boolean;
-  onToggle: (v: boolean) => void;
-  account?: SocialAccountDTO;
-  onGoConnections: () => void;
-}) {
-  return (
-    <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-border">
-      <div className="flex items-center gap-2.5">
-        <PlatformIcon platform={platform} className="h-4 w-4" />
-        <span className="text-sm font-semibold text-ink">{PLATFORM_LABELS[platform]}</span>
-        {account ? (
-          <span className="text-xs text-ink-muted">({account.username || account.name})</span>
-        ) : (
-          <button
-            type="button"
-            onClick={onGoConnections}
-            className="text-xs text-amber-500 hover:underline"
-          >
-            Not connected — link account
-          </button>
-        )}
-      </div>
-      <label className="inline-flex items-center gap-2 text-xs font-medium text-ink-secondary cursor-pointer">
-        <input
-          type="checkbox"
-          checked={enabled}
-          onChange={(e) => onToggle(e.target.checked)}
-          className="accent-accent"
-        />
-        Publish here
-      </label>
-    </div>
-  );
-}
-
-function ValidationMessages({
-  result,
-  blockers
-}: {
-  result: { errors: string[]; warnings: string[] };
-  blockers?: string[];
-}) {
+function ValidationMessages({ result, blockers }: { result: { errors: string[]; warnings: string[] }; blockers?: string[] }) {
   const allErrors = [...(blockers ?? []), ...result.errors];
   if (allErrors.length === 0 && result.warnings.length === 0) return null;
   return (
     <div className="space-y-1.5">
       {allErrors.map((err, i) => (
-        <div
-          key={`e-${i}`}
-          className="flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-400"
-        >
+        <div key={`e-${i}`} className="flex items-start gap-2 rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
           <XCircle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{err}</span>
         </div>
       ))}
       {result.warnings.map((w, i) => (
-        <div
-          key={`w-${i}`}
-          className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-300"
-        >
+        <div key={`w-${i}`} className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{w}</span>
         </div>

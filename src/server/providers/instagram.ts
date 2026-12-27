@@ -192,12 +192,20 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   }
 
   // If container is already PUBLISHED (e.g. after timeout retry), avoid double publish
-  if (statusCode === "PUBLISHED" && ctx.remoteId) {
-    return {
-      status: "published",
-      remoteId: ctx.remoteId,
-      actualProcessingStatus: statusCode
-    };
+  if (statusCode === "PUBLISHED") {
+    if (ctx.remoteId) {
+      return {
+        status: "published",
+        remoteId: ctx.remoteId,
+        actualProcessingStatus: statusCode
+      };
+    }
+    throw new ProviderError({
+      code: "IG_ALREADY_PUBLISHED_UNKNOWN_ID",
+      message:
+        "Instagram reports this container is already PUBLISHED, but no media ID was saved locally. Confirm on Instagram and click 'It's live — mark published' to avoid duplicate posting.",
+      needsCheck: true
+    });
   }
 
   if (statusCode !== "FINISHED" && statusCode !== "PUBLISHED") {

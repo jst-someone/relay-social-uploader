@@ -1,0 +1,192 @@
+import { Router } from "express";
+import { z } from "zod";
+import { requireAuth } from "../auth.js";
+import { query } from "../db.js";
+import type { FolderDTO } from "../../shared/types.js";
+
+export const libraryRouter = Router();
+libraryRouter.use(requireAuth);
+
+// Folders list with video counts
+libraryRouter.get("/folders", async (_req, res) => {
+  const result = await query<{
+    id: string;
+    name: string;
+    description: string | null;
+    color: string;
+    video_count: string;
+    created_at: Date;
+    updated_at: Date;
+  }>(
+    `SELECT f.*, COUNT(v.id)::text AS video_count
+     FROM folders f
+     LEFT JOIN videos v ON v.folder_id = f.id
+     GROUP BY f.id
+     ORDER BY f.name ASC`
+  );
+  const folders: FolderDTO[] = result.rows.map((r) => ({
+    id: r.id,
+    name: r.name,
+    description: r.description,
+    color: r.color,
+    videoCount: Number(r.video_count),
+    createdAt: r.created_at.toISOString(),
+    updatedAt: r.updated_at.toISOString()
+  }));
+  res.json({ folders });
+});
+
+const folderSchema = z.object({
+  name: z.string().min(1).max(80),
+  description: z.string().max(240).nullable().optional(),
+  color: z.string().regex(/^#[0-9a-fA-F]{6}$/).default("#6B7280")
+});
+
+libraryRouter.post("/folders", async (req, res) => {
+  const parsed = folderSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide a valid folder name." });
+    return;
+  }
+  try {
+    const ins = await query<{
+      id: string;
+      name: string;
+      description: string | null;
+      color: string;
+      created_at: Date;
+      updated_at: Date;
+    }>(
+      `INSERT INTO folders (name, description, color) VALUES ($1, $2, $3) RETURNING *`,
+      [parsed.data.name.trim(), parsed.data.description ?? null, parsed.data.color]
+    );
+    const r = ins.rows[0];
+    res.status(201).json({
+      folder: {
+        id: r.id,
+        name: r.name,
+        description: r.description,
+        color: r.color,
+        videoCount: 0,
+        createdAt: r.created_at.toISOString(),
+        updatedAt: r.updated_at.toISOString()
+      }
+    });
+  } catch {
+    res.status(409).json({ error: "A folder with that name already exists." });
+  }
+});
+
+libraryRouter.delete("/folders/:id", async (req, res) => {
+  await query(`DELETE FROM folders WHERE id = $1`, [String(req.params.id)]);
+  res.json({ ok: true });
+});
+
+// Storage monitor & R2 budget
+libraryRouter.get("/storage", async (_req, res) => {
+  const stats = await query<{
+    total_bytes: string;
+    video_count: string;
+    kept_bytes: string;
+  }>(
+    `SELECT
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status = 'uploaded' THEN size_bytes ELSE 0 END), 0)::text AS total_bytes,
+       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status = 'uploaded' THEN 1 END)::text AS video_count,
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND keep = TRUE THEN size_bytes ELSE 0 END), 0)::text AS kept_bytes
+     FROM videos`
+  );
+  const settingsRes = await query<{ value_json: { r2BudgetGb?: number; autoCleanupEnabled?: boolean; autoCleanupDays?: number } }>(
+    `SELECT value_json FROM app_settings WHERE key = 'general'`
+  );
+  const row = stats.rows[0];
+  const s = settingsRes.rows[0]?.value_json ?? {};
+  res.json({
+    usedBytes: Number(row.total_bytes),
+    keptBytes: Number(row.kept_bytes),
+    activeVideos: Number(row.video_count),
+    budgetGb: Number(s.r2BudgetGb ?? 10),
+    autoCleanupEnabled: Boolean(s.autoCleanupEnabled),
+    autoCleanupDays: Number(s.autoCleanupDays ?? 7)
+  });
+});
+
+// Check duplicate video by SHA-256 hash
+libraryRouter.get("/duplicates", async (req, res) => {
+  const hash = typeof req.query.hash === "string" ? req.query.hash.trim() : "";
+  if (!hash) {
+    res.json({ matches: [] });
+    return;
+  }
+  const matches = await query<{
+    id: string;
+    title: string | null;
+    original_filename: string;
+    created_at: Date;
+    account_ids: string[] | null;
+  }>(
+    `SELECT v.id, v.title, v.original_filename, v.created_at,
+            ARRAY_REMOVE(ARRAY_AGG(pp.social_account_id), NULL) AS account_ids
+     FROM videos v
+     LEFT JOIN platform_posts pp ON pp.video_id = v.id
+     WHERE v.file_hash = $1
+     GROUP BY v.id
+     ORDER BY v.created_at DESC`,
+    [hash]
+  );
+  res.json({
+    matches: matches.rows.map((m) => ({
+      id: m.id,
+      title: m.title || m.original_filename,
+      createdAt: m.created_at.toISOString(),
+      postedAccountIds: m.account_ids ?? []
+    }))
+  });
+});
+
+// Update library metadata on a video (folder, tags, keep, title, defaultCaption)
+const patchVideoSchema = z.object({
+  folderId: z.string().uuid().nullable().optional(),
+  tags: z.array(z.string()).optional(),
+  keep: z.boolean().optional(),
+  title: z.string().max(255).nullable().optional(),
+  defaultCaption: z.string().max(5000).nullable().optional()
+});
+
+libraryRouter.patch("/videos/:id", async (req, res) => {
+  const parsed = patchVideoSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid video library metadata." });
+    return;
+  }
+  const id = String(req.params.id);
+  const sets: string[] = ["updated_at = NOW()"];
+  const params: unknown[] = [id];
+
+  if (parsed.data.folderId !== undefined) {
+    params.push(parsed.data.folderId);
+    sets.push(`folder_id = $${params.length}`);
+  }
+  if (parsed.data.tags !== undefined) {
+    params.push(parsed.data.tags.map((t) => t.trim()).filter(Boolean));
+    sets.push(`tags = $${params.length}::text[]`);
+  }
+  if (parsed.data.keep !== undefined) {
+    params.push(parsed.data.keep);
+    sets.push(`keep = $${params.length}`);
+  }
+  if (parsed.data.title !== undefined) {
+    params.push(parsed.data.title);
+    sets.push(`title = $${params.length}`);
+  }
+  if (parsed.data.defaultCaption !== undefined) {
+    params.push(parsed.data.defaultCaption);
+    sets.push(`default_caption = $${params.length}`);
+  }
+
+  const updated = await query(`UPDATE videos SET ${sets.join(", ")} WHERE id = $1 RETURNING id`, params);
+  if (updated.rowCount === 0) {
+    res.status(404).json({ error: "Video not found." });
+    return;
+  }
+  res.json({ ok: true });
+});

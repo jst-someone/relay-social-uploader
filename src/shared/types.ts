@@ -8,6 +8,7 @@ export type PostStatus =
   | "published"
   | "draft_sent"
   | "scheduled"
+  | "paused"
   | "failed"
   | "needs_check";
 
@@ -23,6 +24,7 @@ export interface SocialAccountDTO {
   username: string | null;
   avatarUrl: string | null;
   status: AccountStatus;
+  defaultAiGenerated: boolean;
   expiresAt: string | null;
   refreshExpiresAt: string | null;
   scopes: string | null;
@@ -48,15 +50,6 @@ export interface PlatformCompatibility {
 }
 
 export type ValidationMap = Record<Platform, PlatformCompatibility>;
-
-export interface CommonMetadata {
-  caption: string;
-  hashtags: string[];
-  coverTimestampSec: number | null;
-  coverKey: string | null;
-  aiGenerated: boolean;
-  paidPromotion: boolean;
-}
 
 export interface YouTubeMetadata {
   title: string;
@@ -99,7 +92,7 @@ export interface FacebookMetadata {
 
 export interface TikTokMetadata {
   mode: "draft" | "direct";
-  caption: string; // Stored locally for Copy Caption button in draft mode
+  caption: string;
   privacyLevel:
     | ""
     | "PUBLIC_TO_EVERYONE"
@@ -116,8 +109,18 @@ export interface TikTokMetadata {
   videoCoverTimestampMs: number | null;
 }
 
+export interface PublishTargetItem {
+  platform: Platform;
+  accountId: string;
+  metadata: YouTubeMetadata | InstagramMetadata | FacebookMetadata | TikTokMetadata;
+  scheduledFor?: string | null;
+}
+
 export interface PublishPayload {
-  platforms: {
+  scheduledFor?: string | null;
+  targets?: PublishTargetItem[];
+  // Backwards-compatible legacy shape
+  platforms?: {
     youtube?: { enabled: boolean; accountId: string; metadata: YouTubeMetadata };
     instagram?: { enabled: boolean; accountId: string; metadata: InstagramMetadata };
     facebook?: { enabled: boolean; accountId: string; metadata: FacebookMetadata };
@@ -129,6 +132,7 @@ export interface PlatformPostDTO {
   id: string;
   videoId: string;
   socialAccountId: string;
+  accountName?: string | null;
   platform: Platform;
   metadata: Record<string, unknown>;
   status: PostStatus;
@@ -153,6 +157,7 @@ export interface PlatformPostDTO {
 export interface VideoDTO {
   id: string;
   title: string | null;
+  defaultCaption: string | null;
   originalFilename: string;
   storageKey: string;
   coverKey: string | null;
@@ -161,6 +166,10 @@ export interface VideoDTO {
   mimeType: string;
   sizeBytes: number;
   uploadStatus: UploadStatus;
+  folderId: string | null;
+  tags: string[];
+  fileHash: string | null;
+  keep: boolean;
   durationSec: number | null;
   width: number | null;
   height: number | null;
@@ -176,10 +185,141 @@ export interface VideoDTO {
   posts: PlatformPostDTO[];
 }
 
+export interface FolderDTO {
+  id: string;
+  name: string;
+  description: string | null;
+  color: string;
+  videoCount: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface TemplateDTO {
+  id: string;
+  name: string;
+  kind: "caption" | "ai_prompt";
+  platform: Platform | null;
+  body: string;
+  hashtags: string[];
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface ScheduleSlotDTO {
+  id: string;
+  label: string | null;
+  dayOfWeek: number | null; // null = every day, 0 = Sunday ... 6 = Saturday
+  timeOfDay: string; // HH:MM
+  timezone: string;
+  platforms: Platform[];
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface AutomationRuleDTO {
+  id: string;
+  name: string;
+  folderId: string;
+  folderName?: string | null;
+  accountIds: string[];
+  templateId: string | null;
+  useAi: boolean;
+  allowUnreviewedAi: boolean;
+  defaultAiGenerated: boolean;
+  slotIds: string[];
+  paused: boolean;
+  lastRunAt: string | null;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export interface AnalyticsSnapshotDTO {
+  id: string;
+  socialAccountId: string;
+  platformPostId: string | null;
+  platform: Platform;
+  snapshotDate: string;
+  views: number | null;
+  likes: number | null;
+  comments: number | null;
+  shares: number | null;
+  followerCount: number | null;
+}
+
+export interface AnalyticsSummaryDTO {
+  period: "weekly" | "monthly";
+  totals: {
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    shares: number | null;
+    followers: number | null;
+  };
+  byPlatform: Array<{
+    platform: Platform;
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    shares: number | null;
+    followerCount: number | null;
+    postCount: number;
+  }>;
+  topVideos: Array<{
+    postId: string;
+    videoId: string;
+    title: string;
+    platform: Platform;
+    publishedUrl: string | null;
+    views: number | null;
+    likes: number | null;
+    comments: number | null;
+    shares: number | null;
+    snapshotDate: string;
+  }>;
+  series: Array<{
+    date: string;
+    views: number | null;
+    likes: number | null;
+  }>;
+  lastCollectedAt: string | null;
+}
+
+export interface NotificationDTO {
+  id: string;
+  kind: "success" | "failure" | "tiktok_draft" | "reconnect" | "needs_check" | "automation" | "info";
+  title: string;
+  message: string;
+  videoId: string | null;
+  readAt: string | null;
+  createdAt: string;
+}
+
+export interface AppSettingsDTO {
+  timezone: string;
+  r2BudgetGb: number;
+  autoCleanupEnabled: boolean;
+  autoCleanupDays: number;
+  automationGlobalPaused: boolean;
+  browserNotificationsEnabled: boolean;
+}
+
+export interface AppLogDTO {
+  id: number;
+  level: "info" | "warn" | "error";
+  scope: string;
+  message: string;
+  meta: Record<string, unknown>;
+  createdAt: string;
+}
+
 export interface ConfigStatusDTO {
   email: string;
   features: {
     tiktokDirectPost: boolean;
+    llmConfigured: boolean;
+    llmModel: string;
+    analyticsScopesEnabled: boolean;
   };
   providersConfigured: Record<OAuthProvider, boolean>;
   redirectUris: Record<OAuthProvider, string>;
@@ -191,4 +331,9 @@ export interface PendingFacebookPage {
   name: string;
   category?: string;
   pictureUrl?: string | null;
+}
+
+export interface CalendarPostDTO extends PlatformPostDTO {
+  videoTitle: string;
+  coverUrl: string | null;
 }

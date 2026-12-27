@@ -1,24 +1,55 @@
 import { useCallback, useEffect, useState } from "react";
-import { Upload, History, Link2, LogOut, Sun, Moon, Menu, X } from "lucide-react";
-import type { ConfigStatusDTO, Platform, SocialAccountDTO } from "../shared/types";
+import {
+  Upload,
+  CalendarDays,
+  FolderOpen,
+  Zap,
+  BarChart3,
+  History,
+  Link2,
+  Settings,
+  LogOut,
+  Sun,
+  Moon,
+  Menu,
+  X,
+  Bell,
+  CheckCheck
+} from "lucide-react";
+import type { ConfigStatusDTO, NotificationDTO, Platform, SocialAccountDTO } from "../shared/types";
 import { api, ApiError } from "./api";
 import { BrandMark, PlatformIcon } from "./components/Icons";
 import { ToastProvider, useToast } from "./components/Toast";
+import { AnalyticsPage } from "./pages/AnalyticsPage";
+import { AutomationPage } from "./pages/AutomationPage";
+import { CalendarPage } from "./pages/CalendarPage";
 import { ComposePage } from "./pages/ComposePage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { HistoryPage } from "./pages/HistoryPage";
+import { LibraryPage } from "./pages/LibraryPage";
 import { LoginPage } from "./pages/LoginPage";
+import { SettingsPage } from "./pages/SettingsPage";
 import { VideoStatusPage } from "./pages/VideoStatusPage";
 
 type Route =
-  | { page: "compose" }
+  | { page: "compose"; reuseVideoId?: string | null }
+  | { page: "calendar" }
+  | { page: "library" }
+  | { page: "automation" }
+  | { page: "analytics" }
   | { page: "history" }
   | { page: "connections" }
+  | { page: "settings" }
   | { page: "video"; videoId: string };
 
 function parseRoute(pathname: string): Route {
+  if (pathname.startsWith("/calendar")) return { page: "calendar" };
+  if (pathname.startsWith("/library")) return { page: "library" };
+  if (pathname.startsWith("/automation")) return { page: "automation" };
+  if (pathname.startsWith("/analytics")) return { page: "analytics" };
   if (pathname.startsWith("/history")) return { page: "history" };
   if (pathname.startsWith("/connections")) return { page: "connections" };
+  if (pathname.startsWith("/settings")) return { page: "settings" };
   const match = pathname.match(/^\/videos\/([0-9a-fA-F-]+)$/);
   if (match) return { page: "video", videoId: match[1] };
   return { page: "compose" };
@@ -28,10 +59,20 @@ function routePath(route: Route): string {
   switch (route.page) {
     case "compose":
       return "/";
+    case "calendar":
+      return "/calendar";
+    case "library":
+      return "/library";
+    case "automation":
+      return "/automation";
+    case "analytics":
+      return "/analytics";
     case "history":
       return "/history";
     case "connections":
       return "/connections";
+    case "settings":
+      return "/settings";
     case "video":
       return `/videos/${route.videoId}`;
   }
@@ -42,6 +83,9 @@ function AppShell() {
   const [authChecked, setAuthChecked] = useState(false);
   const [configStatus, setConfigStatus] = useState<ConfigStatusDTO | null>(null);
   const [accounts, setAccounts] = useState<SocialAccountDTO[]>([]);
+  const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
+  const [unreadCount, setUnreadCount] = useState(0);
+  const [notifOpen, setNotifOpen] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
   const [dark, setDark] = useState(true);
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
@@ -49,6 +93,7 @@ function AppShell() {
   const navigate = useCallback((next: Route) => {
     setRoute(next);
     setMobileNavOpen(false);
+    setNotifOpen(false);
     const target = routePath(next);
     if (window.location.pathname !== target) {
       window.history.pushState({}, "", target);
@@ -70,9 +115,17 @@ function AppShell() {
       const res = await api.getAccounts();
       setAccounts(res.accounts);
     } catch (err) {
-      if (err instanceof ApiError && err.status === 401) {
-        setConfigStatus(null);
-      }
+      if (err instanceof ApiError && err.status === 401) setConfigStatus(null);
+    }
+  }, []);
+
+  const loadNotifications = useCallback(async () => {
+    try {
+      const res = await api.listNotifications();
+      setNotifications(res.notifications);
+      setUnreadCount(res.unreadCount);
+    } catch {
+      // ignore
     }
   }, []);
 
@@ -80,17 +133,24 @@ function AppShell() {
     try {
       const session = await api.getSession();
       setConfigStatus(session);
-      await loadAccounts();
+      await Promise.all([loadAccounts(), loadNotifications()]);
     } catch {
       setConfigStatus(null);
     } finally {
       setAuthChecked(true);
     }
-  }, [loadAccounts]);
+  }, [loadAccounts, loadNotifications]);
 
   useEffect(() => {
     void checkSession();
   }, [checkSession]);
+
+  // Light periodic refresh for notifications while app is open
+  useEffect(() => {
+    if (!configStatus) return;
+    const t = setInterval(() => void loadNotifications(), 30_000);
+    return () => clearInterval(t);
+  }, [configStatus, loadNotifications]);
 
   const handleLogout = async () => {
     await api.logout().catch(() => undefined);
@@ -102,7 +162,7 @@ function AppShell() {
   if (!authChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-canvas text-ink-muted text-sm">
-        Loading studio...
+        Loading Relay Studio...
       </div>
     );
   }
@@ -111,46 +171,67 @@ function AppShell() {
     return <LoginPage onSuccess={() => void checkSession()} />;
   }
 
-  const navItems: Array<{ id: "compose" | "history" | "connections"; label: string; icon: typeof Upload }> = [
+  const navItems: Array<{ id: Exclude<Route["page"], "video">; label: string; icon: typeof Upload }> = [
     { id: "compose", label: "New upload", icon: Upload },
+    { id: "calendar", label: "Calendar", icon: CalendarDays },
+    { id: "library", label: "Library", icon: FolderOpen },
+    { id: "automation", label: "Automation", icon: Zap },
+    { id: "analytics", label: "Analytics", icon: BarChart3 },
     { id: "history", label: "History", icon: History },
-    { id: "connections", label: "Connections", icon: Link2 }
+    { id: "connections", label: "Connections", icon: Link2 },
+    { id: "settings", label: "Settings", icon: Settings }
   ];
 
   const sidebarContent = (
     <div className="flex h-full flex-col justify-between p-4">
-      <div className="space-y-6">
-        <button
-          type="button"
-          onClick={() => navigate({ page: "compose" })}
-          className="flex items-center gap-2.5 text-left"
-        >
-          <div className="text-ink">
-            <BrandMark className="h-8 w-8" />
-          </div>
-          <div>
-            <p className="text-sm font-semibold tracking-tight text-ink leading-none">Relay Studio</p>
-            <p className="mt-0.5 text-[11px] text-ink-muted leading-none">Video Publisher</p>
-          </div>
-        </button>
+      <div className="space-y-5 overflow-y-auto pr-0.5">
+        <div className="flex items-center justify-between gap-2">
+          <button
+            type="button"
+            onClick={() => navigate({ page: "compose" })}
+            className="flex items-center gap-2.5 text-left"
+          >
+            <div className="text-ink">
+              <BrandMark className="h-8 w-8" />
+            </div>
+            <div>
+              <p className="text-sm font-semibold tracking-tight text-ink leading-none">Relay Studio</p>
+              <p className="mt-0.5 text-[11px] text-ink-muted leading-none">Video Publisher</p>
+            </div>
+          </button>
 
-        <nav className="space-y-1">
+          <button
+            type="button"
+            onClick={() => {
+              setNotifOpen((o) => !o);
+              void loadNotifications();
+            }}
+            className="relative studio-btn-ghost p-1.5"
+            aria-label="Notifications"
+          >
+            <Bell className="h-4 w-4" />
+            {unreadCount > 0 && (
+              <span className="absolute -right-0.5 -top-0.5 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                {unreadCount > 9 ? "9+" : unreadCount}
+              </span>
+            )}
+          </button>
+        </div>
+
+        <nav className="space-y-0.5">
           {navItems.map((item) => {
             const Icon = item.icon;
-            const active =
-              route.page === item.id || (route.page === "video" && item.id === "history");
+            const active = route.page === item.id || (route.page === "video" && item.id === "history");
             return (
               <button
                 key={item.id}
                 type="button"
                 onClick={() => navigate({ page: item.id })}
-                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-2 text-sm font-medium transition-colors ${
-                  active
-                    ? "bg-surface-muted text-ink"
-                    : "text-ink-secondary hover:bg-surface-muted hover:text-ink"
+                className={`flex w-full items-center gap-2.5 rounded-lg px-3 py-1.5 text-sm font-medium transition-colors ${
+                  active ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted hover:text-ink"
                 }`}
               >
-                <Icon className="h-4 w-4" />
+                <Icon className="h-4 w-4 shrink-0" />
                 {item.label}
               </button>
             );
@@ -162,29 +243,28 @@ function AppShell() {
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-medium text-ink-muted">Channels</span>
             <span className="font-mono text-[10px] text-ink-muted">
-              {accounts.filter((a) => a.status === "connected").length}/4
+              {accounts.filter((a) => a.status === "connected").length} linked
             </span>
           </div>
           <div className="grid grid-cols-4 gap-1.5">
             {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
-              const acc = accounts.find((a) => a.platform === p);
-              const ok = acc?.status === "connected";
+              const pAccs = accounts.filter((a) => a.platform === p);
+              const anyOk = pAccs.some((a) => a.status === "connected");
+              const anyWarn = pAccs.some((a) => a.status === "needs_reconnect");
               return (
                 <button
                   key={p}
                   type="button"
                   onClick={() => navigate({ page: "connections" })}
-                  title={`${p}: ${ok ? "Connected" : acc ? "Needs reconnect" : "Not connected"}`}
+                  title={`${p}: ${pAccs.length} account(s)`}
                   className={`relative flex h-8 items-center justify-center rounded-lg border transition-opacity ${
-                    ok
-                      ? "border-border bg-surface opacity-100"
-                      : "border-border bg-canvas opacity-40 hover:opacity-80"
+                    anyOk ? "border-border bg-surface opacity-100" : "border-border bg-canvas opacity-45 hover:opacity-80"
                   }`}
                 >
                   <PlatformIcon platform={p} className="h-4 w-4" />
                   <span
                     className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border border-surface ${
-                      ok ? "bg-emerald-500" : acc ? "bg-amber-500" : "bg-neutral-500"
+                      anyWarn ? "bg-amber-500" : anyOk ? "bg-emerald-500" : "bg-neutral-500"
                     }`}
                   />
                 </button>
@@ -194,7 +274,7 @@ function AppShell() {
         </div>
       </div>
 
-      <div className="space-y-2 border-t border-border pt-3">
+      <div className="space-y-2 border-t border-border pt-3 mt-3">
         <div className="flex items-center justify-between px-1">
           <span className="truncate text-xs text-ink-muted" title={configStatus.email}>
             {configStatus.email}
@@ -223,37 +303,85 @@ function AppShell() {
 
   return (
     <div className="min-h-screen flex bg-canvas text-ink">
-      {/* Desktop sidebar */}
       <aside className="hidden md:block w-[236px] shrink-0 border-r border-border bg-surface sticky top-0 h-screen">
         {sidebarContent}
       </aside>
 
-      {/* Mobile header */}
       <div className="flex flex-1 flex-col min-w-0">
         <header className="flex md:hidden items-center justify-between border-b border-border bg-surface px-4 py-3 sticky top-0 z-30">
           <div className="flex items-center gap-2 text-ink">
             <BrandMark className="h-7 w-7" />
             <span className="text-sm font-semibold">Relay Studio</span>
           </div>
-          <button
-            type="button"
-            onClick={() => setMobileNavOpen((o) => !o)}
-            className="studio-btn-ghost p-1.5"
-            aria-label="Toggle navigation"
-          >
-            {mobileNavOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
-          </button>
+          <div className="flex items-center gap-1">
+            <button type="button" onClick={() => setNotifOpen((o) => !o)} className="relative studio-btn-ghost p-1.5" aria-label="Notifications">
+              <Bell className="h-4 w-4" />
+              {unreadCount > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-rose-500" />}
+            </button>
+            <button type="button" onClick={() => setMobileNavOpen((o) => !o)} className="studio-btn-ghost p-1.5" aria-label="Toggle navigation">
+              {mobileNavOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
+            </button>
+          </div>
         </header>
 
         {mobileNavOpen && (
           <div className="fixed inset-0 z-40 md:hidden flex">
-            <div className="w-64 bg-surface border-r border-border shadow-soft">
-              {sidebarContent}
+            <div className="w-64 bg-surface border-r border-border shadow-soft">{sidebarContent}</div>
+            <div className="flex-1 bg-black/50" onClick={() => setMobileNavOpen(false)} />
+          </div>
+        )}
+
+        {/* Notifications Slideover */}
+        {notifOpen && (
+          <div className="fixed inset-0 z-50 flex justify-end bg-black/40" onClick={() => setNotifOpen(false)}>
+            <div className="w-full max-w-sm bg-surface border-l border-border h-full flex flex-col shadow-soft" onClick={(e) => e.stopPropagation()}>
+              <div className="flex items-center justify-between border-b border-border px-4 py-3.5">
+                <span className="text-sm font-semibold text-ink">Notifications</span>
+                <div className="flex items-center gap-2">
+                  {unreadCount > 0 && (
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        await api.markAllNotificationsRead();
+                        await loadNotifications();
+                      }}
+                      className="studio-btn-ghost py-1 px-2 text-[11px]"
+                    >
+                      <CheckCheck className="h-3.5 w-3.5" />
+                      Mark all read
+                    </button>
+                  )}
+                  <button type="button" onClick={() => setNotifOpen(false)} className="studio-btn-ghost p-1">
+                    <X className="h-4 w-4" />
+                  </button>
+                </div>
+              </div>
+              <div className="flex-1 overflow-y-auto divide-y divide-border">
+                {notifications.length === 0 ? (
+                  <p className="p-8 text-center text-xs text-ink-muted">You're all caught up.</p>
+                ) : (
+                  notifications.map((n) => (
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={async () => {
+                        if (!n.readAt) await api.markNotificationRead(n.id);
+                        await loadNotifications();
+                        if (n.videoId) navigate({ page: "video", videoId: n.videoId });
+                      }}
+                      className={`w-full text-left px-4 py-3 space-y-1 hover:bg-surface-elevated transition-colors ${!n.readAt ? "bg-surface-elevated/60" : ""}`}
+                    >
+                      <div className="flex items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-ink">{n.title}</span>
+                        {!n.readAt && <span className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0" />}
+                      </div>
+                      <p className="text-[11px] text-ink-secondary">{n.message}</p>
+                      <p className="font-mono text-[10px] text-ink-muted">{new Date(n.createdAt).toLocaleString()}</p>
+                    </button>
+                  ))
+                )}
+              </div>
             </div>
-            <div
-              className="flex-1 bg-black/50"
-              onClick={() => setMobileNavOpen(false)}
-            />
           </div>
         )}
 
@@ -262,10 +390,21 @@ function AppShell() {
             <ComposePage
               accounts={accounts}
               configStatus={configStatus}
+              initialVideoId={route.reuseVideoId}
+              onClearInitialVideo={() => setRoute({ page: "compose", reuseVideoId: null })}
               onPublished={(videoId) => navigate({ page: "video", videoId })}
               onGoConnections={() => navigate({ page: "connections" })}
             />
           )}
+          {route.page === "calendar" && <CalendarPage onOpenVideo={(videoId) => navigate({ page: "video", videoId })} />}
+          {route.page === "library" && (
+            <LibraryPage
+              onOpenVideo={(videoId) => navigate({ page: "video", videoId })}
+              onReuseVideo={(videoId) => navigate({ page: "compose", reuseVideoId: videoId })}
+            />
+          )}
+          {route.page === "automation" && <AutomationPage accounts={accounts} />}
+          {route.page === "analytics" && <AnalyticsPage onOpenVideo={(videoId) => navigate({ page: "video", videoId })} />}
           {route.page === "history" && (
             <HistoryPage
               onOpenVideo={(videoId) => navigate({ page: "video", videoId })}
@@ -273,18 +412,10 @@ function AppShell() {
             />
           )}
           {route.page === "connections" && (
-            <ConnectionsPage
-              accounts={accounts}
-              configStatus={configStatus}
-              onAccountsChanged={() => void loadAccounts()}
-            />
+            <ConnectionsPage accounts={accounts} configStatus={configStatus} onAccountsChanged={() => void loadAccounts()} />
           )}
-          {route.page === "video" && (
-            <VideoStatusPage
-              videoId={route.videoId}
-              onBack={() => navigate({ page: "history" })}
-            />
-          )}
+          {route.page === "settings" && <SettingsPage />}
+          {route.page === "video" && <VideoStatusPage videoId={route.videoId} onBack={() => navigate({ page: "history" })} />}
         </main>
       </div>
     </div>

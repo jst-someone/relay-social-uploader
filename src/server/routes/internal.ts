@@ -1,4 +1,6 @@
 import { Router } from "express";
+import { collectDailyAnalytics } from "../analytics.js";
+import { runAutomationTick } from "../automation.js";
 import { config } from "../config.js";
 import { timingSafeEqualStr } from "../crypto.js";
 import { runR2Cleanup } from "../jobs/cleanup.js";
@@ -13,7 +15,11 @@ internalRouter.post("/tick", async (req, res) => {
     return;
   }
 
+  const automated = await runAutomationTick();
   const processed = await runJobTick();
   const cleaned = await runR2Cleanup();
-  res.json({ ok: true, processed, cleaned });
+  const collectAnalytics = req.query.analytics === "1";
+  const analyticsSaved = collectAnalytics ? await collectDailyAnalytics() : 0;
+
+  res.json({ ok: true, automated, processed, cleaned, analyticsSaved });
 });

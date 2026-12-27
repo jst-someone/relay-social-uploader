@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { z } from "zod";
 import { config } from "../config.js";
 import { decryptToken } from "../crypto.js";
 import { query } from "../db.js";
@@ -9,7 +10,6 @@ import { getValidToken } from "../tokens.js";
 import type { SocialAccountDTO } from "../../shared/types.js";
 
 export const accountsRouter = Router();
-
 accountsRouter.use(requireAuth);
 
 interface AccountDbRow {
@@ -20,6 +20,7 @@ interface AccountDbRow {
   username: string | null;
   avatar_url: string | null;
   status: SocialAccountDTO["status"];
+  default_ai_generated: boolean;
   expires_at: Date | null;
   refresh_expires_at: Date | null;
   scopes: string | null;
@@ -36,6 +37,7 @@ function toDto(row: AccountDbRow): SocialAccountDTO {
     username: row.username,
     avatarUrl: row.avatar_url,
     status: row.status,
+    defaultAiGenerated: Boolean(row.default_ai_generated),
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     refreshExpiresAt: row.refresh_expires_at ? row.refresh_expires_at.toISOString() : null,
     scopes: row.scopes,
@@ -47,11 +49,32 @@ function toDto(row: AccountDbRow): SocialAccountDTO {
 accountsRouter.get("/", async (_req, res) => {
   const result = await query<AccountDbRow>(
     `SELECT id, platform, platform_account_id, name, username, avatar_url,
-            status, expires_at, refresh_expires_at, scopes, last_error, updated_at
+            status, default_ai_generated, expires_at, refresh_expires_at, scopes, last_error, updated_at
      FROM social_accounts
      ORDER BY platform ASC, updated_at DESC`
   );
   res.json({ accounts: result.rows.map(toDto) });
+});
+
+const patchAccountSchema = z.object({
+  defaultAiGenerated: z.boolean()
+});
+
+accountsRouter.patch("/:id", async (req, res) => {
+  const parsed = patchAccountSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide defaultAiGenerated boolean." });
+    return;
+  }
+  const updated = await query(
+    `UPDATE social_accounts SET default_ai_generated = $2, updated_at = NOW() WHERE id = $1 RETURNING id`,
+    [String(req.params.id), parsed.data.defaultAiGenerated]
+  );
+  if (updated.rowCount === 0) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+  res.json({ ok: true });
 });
 
 accountsRouter.get("/:id/tiktok-creator-info", async (req, res) => {

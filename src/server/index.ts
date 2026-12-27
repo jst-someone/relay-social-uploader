@@ -5,6 +5,8 @@ import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import { config, validateRequiredConfig } from "./config.js";
 import { closePool, runMigrations } from "./db.js";
+import { collectDailyAnalytics } from "./analytics.js";
+import { runAutomationTick } from "./automation.js";
 import { startJobRunner, stopJobRunner } from "./jobs/runner.js";
 import { runR2Cleanup } from "./jobs/cleanup.js";
 import { healthRouter } from "./routes/health.js";
@@ -15,6 +17,13 @@ import { uploadsRouter } from "./routes/uploads.js";
 import { videosRouter } from "./routes/videos.js";
 import { postsRouter } from "./routes/posts.js";
 import { internalRouter } from "./routes/internal.js";
+import { calendarRouter } from "./routes/calendar.js";
+import { aiRouter } from "./routes/ai.js";
+import { libraryRouter } from "./routes/library.js";
+import { automationRouter } from "./routes/automation.js";
+import { analyticsRouter } from "./routes/analytics.js";
+import { notificationsRouter } from "./routes/notifications.js";
+import { settingsRouter } from "./routes/settings.js";
 
 async function main() {
   const missing = validateRequiredConfig(config);
@@ -25,7 +34,6 @@ async function main() {
     process.exit(1);
   }
 
-  // Apply pending SQL migrations on boot
   const applied = await runMigrations();
   if (applied.length > 0) {
     console.log(`[db] Applied migrations: ${applied.join(", ")}`);
@@ -36,16 +44,16 @@ async function main() {
 
   app.use(
     helmet({
-      contentSecurityPolicy: false // Vite builds inline/external assets cleanly; allow R2 media previews
+      contentSecurityPolicy: false
     })
   );
   app.use(cookieParser());
-  app.use(express.json({ limit: "2mb" }));
+  app.use(express.json({ limit: "4mb" }));
 
   // Public health check
   app.use(healthRouter);
 
-  // Secret-protected internal cron endpoint
+  // Secret-protected internal cron endpoint (call every 10 min on Render free)
   app.use("/internal", internalRouter);
 
   // API routes
@@ -55,13 +63,18 @@ async function main() {
   app.use("/api/uploads", uploadsRouter);
   app.use("/api/videos", videosRouter);
   app.use("/api/posts", postsRouter);
+  app.use("/api/calendar", calendarRouter);
+  app.use("/api/ai", aiRouter);
+  app.use("/api/library", libraryRouter);
+  app.use("/api/automation", automationRouter);
+  app.use("/api/analytics", analyticsRouter);
+  app.use("/api/notifications", notificationsRouter);
+  app.use("/api/settings", settingsRouter);
 
-  // Unknown API routes return JSON 404
   app.use("/api/*", (_req, res) => {
     res.status(404).json({ error: "API route not found." });
   });
 
-  // Serve built React frontend in the same service
   const publicDir = path.resolve(process.cwd(), "dist/public");
   if (fs.existsSync(publicDir)) {
     app.use(express.static(publicDir));
@@ -74,7 +87,6 @@ async function main() {
     });
   }
 
-  // Global error handler
   app.use(
     (
       err: unknown,
@@ -91,19 +103,27 @@ async function main() {
     console.log(`[server] Relay Studio listening on port ${config.port} (${config.appUrl})`);
   });
 
-  // Start in-process single-concurrency job runner (resumes interrupted jobs immediately)
   startJobRunner(4000);
 
-  // Run R2 cleanup once at boot and every 6 hours
-  void runR2Cleanup().catch(() => undefined);
+  // Periodic background timers (optional cleanup, automation, daily analytics)
   const cleanupTimer = setInterval(() => {
     void runR2Cleanup().catch(() => undefined);
   }, 6 * 60 * 60 * 1000);
+
+  const automationTimer = setInterval(() => {
+    void runAutomationTick().catch(() => undefined);
+  }, 10 * 60 * 1000);
+
+  const analyticsTimer = setInterval(() => {
+    void collectDailyAnalytics().catch(() => undefined);
+  }, 24 * 60 * 60 * 1000);
 
   const shutdown = async () => {
     console.log("[server] Shutting down gracefully...");
     stopJobRunner();
     clearInterval(cleanupTimer);
+    clearInterval(automationTimer);
+    clearInterval(analyticsTimer);
     server.close();
     await closePool();
     process.exit(0);

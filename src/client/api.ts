@@ -1,8 +1,18 @@
 import type {
+  AnalyticsSummaryDTO,
+  AppLogDTO,
+  AppSettingsDTO,
+  AutomationRuleDTO,
+  CalendarPostDTO,
   ConfigStatusDTO,
+  FolderDTO,
+  NotificationDTO,
   PendingFacebookPage,
+  Platform,
   PublishPayload,
+  ScheduleSlotDTO,
   SocialAccountDTO,
+  TemplateDTO,
   ValidationMap,
   VideoDTO,
   VideoProbeInfo
@@ -45,43 +55,36 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 }
 
 export const api = {
-  getSession: () =>
-    request<{ authenticated: true } & ConfigStatusDTO>("/api/auth/me"),
-
+  getSession: () => request<{ authenticated: true } & ConfigStatusDTO>("/api/auth/me"),
   login: (email: string, password: string) =>
     request<{ ok: boolean; email: string; expiresAt: string }>("/api/auth/login", {
       method: "POST",
       body: JSON.stringify({ email, password })
     }),
+  logout: () => request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
 
-  logout: () =>
-    request<{ ok: boolean }>("/api/auth/logout", { method: "POST" }),
-
-  getAccounts: () =>
-    request<{ accounts: SocialAccountDTO[] }>("/api/accounts"),
-
+  getAccounts: () => request<{ accounts: SocialAccountDTO[] }>("/api/accounts"),
+  updateAccountDefaultAi: (id: string, defaultAiGenerated: boolean) =>
+    request<{ ok: boolean }>(`/api/accounts/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ defaultAiGenerated })
+    }),
   disconnectAccount: (id: string) =>
     request<{ ok: boolean }>(`/api/accounts/${id}/disconnect`, { method: "POST" }),
-
-  getTikTokCreatorInfo: (accountId: string) =>
-    request<{
-      privacyLevelOptions: string[];
-      maxVideoPostDurationSec: number;
-      commentDisabled: boolean;
-      duetDisabled: boolean;
-      stitchDisabled: boolean;
-    }>(`/api/accounts/${accountId}/tiktok-creator-info`),
-
   getPendingFacebookPages: (selectionId: string) =>
     request<{ pages: PendingFacebookPage[] }>(`/api/oauth/facebook/pending/${selectionId}`),
-
   selectFacebookPage: (selectionId: string, pageId: string) =>
     request<{ ok: boolean }>("/api/oauth/facebook/select-page", {
       method: "POST",
       body: JSON.stringify({ selectionId, pageId })
     }),
 
-  initUpload: (filename: string, sizeBytes: number, mimeType: string) =>
+  initUpload: (
+    filename: string,
+    sizeBytes: number,
+    mimeType: string,
+    extra?: { folderId?: string | null; tags?: string[]; fileHash?: string | null; keep?: boolean; title?: string | null; defaultCaption?: string | null }
+  ) =>
     request<{
       videoId: string;
       storageKey: string;
@@ -91,18 +94,13 @@ export const api = {
       parts: Array<{ partNumber: number; url: string }>;
     }>("/api/uploads", {
       method: "POST",
-      body: JSON.stringify({ filename, sizeBytes, mimeType })
+      body: JSON.stringify({ filename, sizeBytes, mimeType, ...(extra ?? {}) })
     }),
-
   signMoreParts: (videoId: string, partNumbers: number[]) =>
-    request<{ parts: Array<{ partNumber: number; url: string }> }>(
-      `/api/uploads/${videoId}/parts`,
-      {
-        method: "POST",
-        body: JSON.stringify({ partNumbers })
-      }
-    ),
-
+    request<{ parts: Array<{ partNumber: number; url: string }> }>(`/api/uploads/${videoId}/parts`, {
+      method: "POST",
+      body: JSON.stringify({ partNumbers })
+    }),
   completeUpload: (videoId: string, parts: Array<{ partNumber: number; etag: string }>) =>
     request<{
       ok: boolean;
@@ -114,38 +112,196 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ parts })
     }),
-
   abortUpload: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/abort`, { method: "POST" }),
-
   requestCoverUpload: (videoId: string, contentType: string) =>
     request<{ coverKey: string; uploadUrl: string }>(`/api/uploads/${videoId}/cover`, {
       method: "POST",
       body: JSON.stringify({ contentType })
     }),
 
-  listVideos: (limit = 50) =>
-    request<{ videos: VideoDTO[] }>(`/api/videos?limit=${limit}`),
-
-  getVideo: (videoId: string) =>
-    request<{ video: VideoDTO }>(`/api/videos/${videoId}`),
-
-  publishVideo: (videoId: string, title: string | undefined, payload: PublishPayload) =>
+  listVideos: (limit = 100, folderId?: string) =>
+    request<{ videos: VideoDTO[] }>(
+      `/api/videos?limit=${limit}${folderId ? `&folderId=${encodeURIComponent(folderId)}` : ""}`
+    ),
+  getVideo: (videoId: string) => request<{ video: VideoDTO }>(`/api/videos/${videoId}`),
+  publishVideo: (
+    videoId: string,
+    payload: PublishPayload & {
+      title?: string;
+      defaultCaption?: string;
+      folderId?: string | null;
+      tags?: string[];
+      keep?: boolean;
+    }
+  ) =>
     request<{ ok: boolean; createdCount: number }>(`/api/videos/${videoId}/publish`, {
       method: "POST",
-      body: JSON.stringify({ title, ...payload })
+      body: JSON.stringify(payload)
     }),
-
   deleteVideo: (videoId: string) =>
     request<{ ok: boolean }>(`/api/videos/${videoId}`, { method: "DELETE" }),
 
   retryPost: (postId: string) =>
     request<{ ok: boolean }>(`/api/posts/${postId}/retry`, { method: "POST" }),
-
   resolvePost: (postId: string, status: "published" | "failed", publishedUrl?: string) =>
     request<{ ok: boolean }>(`/api/posts/${postId}/mark-resolved`, {
       method: "POST",
       body: JSON.stringify({ status, publishedUrl })
+    }),
+
+  // Calendar & Slots
+  listCalendarPosts: (from?: string, to?: string) => {
+    const qs = new URLSearchParams();
+    if (from) qs.set("from", from);
+    if (to) qs.set("to", to);
+    return request<{ posts: CalendarPostDTO[] }>(`/api/calendar?${qs.toString()}`);
+  },
+  reschedulePost: (postId: string, scheduledFor: string | null) =>
+    request<{ ok: boolean }>(`/api/calendar/posts/${postId}`, {
+      method: "PATCH",
+      body: JSON.stringify({ scheduledFor })
+    }),
+  publishNow: (postId: string) =>
+    request<{ ok: boolean }>(`/api/calendar/posts/${postId}/publish-now`, { method: "POST" }),
+  pausePost: (postId: string) =>
+    request<{ ok: boolean }>(`/api/calendar/posts/${postId}/pause`, { method: "POST" }),
+  resumePost: (postId: string) =>
+    request<{ ok: boolean }>(`/api/calendar/posts/${postId}/resume`, { method: "POST" }),
+  listSlots: () => request<{ slots: ScheduleSlotDTO[] }>("/api/calendar/slots"),
+  createSlot: (slot: {
+    label?: string | null;
+    dayOfWeek: number | null;
+    timeOfDay: string;
+    timezone: string;
+    platforms: Platform[];
+  }) =>
+    request<{ slot: ScheduleSlotDTO }>("/api/calendar/slots", {
+      method: "POST",
+      body: JSON.stringify(slot)
+    }),
+  deleteSlot: (id: string) =>
+    request<{ ok: boolean }>(`/api/calendar/slots/${id}`, { method: "DELETE" }),
+  getNextFreeSlot: () => request<{ nextSlotUtc: string | null }>("/api/calendar/next-slot"),
+
+  // AI & Templates
+  aiGenerate: (input: {
+    task: "caption" | "title" | "description" | "hashtags" | "hooks" | "ideas" | "rewrite";
+    platform: Platform | "all";
+    topic: string;
+    notes?: string;
+    tone?: string;
+    customPrompt?: string;
+    existingText?: string;
+  }) =>
+    request<{ text: string; hashtags: string[]; model: string }>("/api/ai/generate", {
+      method: "POST",
+      body: JSON.stringify(input)
+    }),
+  listTemplates: () => request<{ templates: TemplateDTO[] }>("/api/ai/templates"),
+  createTemplate: (tpl: {
+    name: string;
+    kind: "caption" | "ai_prompt";
+    platform: Platform | null;
+    body: string;
+    hashtags: string[];
+  }) =>
+    request<{ template: TemplateDTO }>("/api/ai/templates", {
+      method: "POST",
+      body: JSON.stringify(tpl)
+    }),
+  deleteTemplate: (id: string) =>
+    request<{ ok: boolean }>(`/api/ai/templates/${id}`, { method: "DELETE" }),
+
+  // Library & Storage
+  listFolders: () => request<{ folders: FolderDTO[] }>("/api/library/folders"),
+  createFolder: (folder: { name: string; description?: string; color?: string }) =>
+    request<{ folder: FolderDTO }>("/api/library/folders", {
+      method: "POST",
+      body: JSON.stringify(folder)
+    }),
+  deleteFolder: (id: string) =>
+    request<{ ok: boolean }>(`/api/library/folders/${id}`, { method: "DELETE" }),
+  getStorageStats: () =>
+    request<{
+      usedBytes: number;
+      keptBytes: number;
+      activeVideos: number;
+      budgetGb: number;
+      autoCleanupEnabled: boolean;
+      autoCleanupDays: number;
+    }>("/api/library/storage"),
+  checkDuplicates: (hash: string) =>
+    request<{
+      matches: Array<{ id: string; title: string; createdAt: string; postedAccountIds: string[] }>;
+    }>(`/api/library/duplicates?hash=${encodeURIComponent(hash)}`),
+  updateLibraryVideo: (
+    videoId: string,
+    patch: { folderId?: string | null; tags?: string[]; keep?: boolean; title?: string; defaultCaption?: string }
+  ) =>
+    request<{ ok: boolean }>(`/api/library/videos/${videoId}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+
+  // Automation
+  listAutomation: () =>
+    request<{ globalPaused: boolean; rules: AutomationRuleDTO[] }>("/api/automation"),
+  createAutomationRule: (rule: {
+    name: string;
+    folderId: string;
+    accountIds: string[];
+    templateId: string | null;
+    useAi: boolean;
+    allowUnreviewedAi: boolean;
+    defaultAiGenerated: boolean;
+    slotIds: string[];
+  }) =>
+    request<{ rule: AutomationRuleDTO }>("/api/automation", {
+      method: "POST",
+      body: JSON.stringify(rule)
+    }),
+  toggleAutomationRule: (id: string, paused: boolean) =>
+    request<{ ok: boolean }>(`/api/automation/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify({ paused })
+    }),
+  deleteAutomationRule: (id: string) =>
+    request<{ ok: boolean }>(`/api/automation/${id}`, { method: "DELETE" }),
+  setAutomationGlobalPause: (paused: boolean) =>
+    request<{ ok: boolean; globalPaused: boolean }>("/api/automation/global-pause", {
+      method: "POST",
+      body: JSON.stringify({ paused })
+    }),
+  runAutomationNow: () =>
+    request<{ ok: boolean; queued: number }>("/api/automation/run-now", { method: "POST" }),
+
+  // Analytics
+  getAnalyticsSummary: (period: "weekly" | "monthly") =>
+    request<AnalyticsSummaryDTO>(`/api/analytics/summary?period=${period}`),
+  collectAnalyticsNow: () =>
+    request<{ ok: boolean; saved: number }>("/api/analytics/collect", { method: "POST" }),
+
+  // Notifications
+  listNotifications: () =>
+    request<{ notifications: NotificationDTO[]; unreadCount: number }>("/api/notifications"),
+  markNotificationRead: (id: string) =>
+    request<{ ok: boolean }>(`/api/notifications/${id}/read`, { method: "POST" }),
+  markAllNotificationsRead: () =>
+    request<{ ok: boolean }>("/api/notifications/read-all", { method: "POST" }),
+
+  // Settings, Logs, Backup
+  getSettings: () => request<{ settings: AppSettingsDTO }>("/api/settings"),
+  updateSettings: (patch: Partial<AppSettingsDTO>) =>
+    request<{ settings: AppSettingsDTO }>("/api/settings", {
+      method: "PATCH",
+      body: JSON.stringify(patch)
+    }),
+  getLogs: (limit = 100) => request<{ logs: AppLogDTO[] }>(`/api/settings/logs?limit=${limit}`),
+  restoreBackup: (payload: Record<string, unknown>) =>
+    request<{ ok: boolean }>("/api/settings/restore", {
+      method: "POST",
+      body: JSON.stringify(payload)
     })
 };
 
@@ -158,7 +314,6 @@ export function uploadChunkWithProgress(
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
     xhr.open("PUT", url);
-
     if (signal) {
       if (signal.aborted) {
         reject(new DOMException("Upload aborted", "AbortError"));
@@ -166,7 +321,6 @@ export function uploadChunkWithProgress(
       }
       signal.addEventListener("abort", () => xhr.abort(), { once: true });
     }
-
     xhr.upload.onprogress = (evt) => {
       if (evt.lengthComputable) onProgress(evt.loaded);
     };
@@ -174,11 +328,7 @@ export function uploadChunkWithProgress(
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
         if (!etag) {
-          reject(
-            new Error(
-              "R2 did not expose the ETag header. Enable ExposeHeaders: [\"ETag\"] in your R2 CORS policy."
-            )
-          );
+          reject(new Error('R2 did not expose the ETag header. Enable ExposeHeaders: ["ETag"] in your R2 CORS policy.'));
           return;
         }
         resolve(etag);
@@ -190,4 +340,30 @@ export function uploadChunkWithProgress(
     xhr.onabort = () => reject(new DOMException("Upload aborted", "AbortError"));
     xhr.send(chunk);
   });
+}
+
+export async function computeFileSha256(file: File): Promise<string | null> {
+  try {
+    // Fast fingerprint for very large files (>80 MB): hash first 4 MB + last 4 MB + size
+    const sampleSize = 4 * 1024 * 1024;
+    let buf: ArrayBuffer;
+    if (file.size > 80 * 1024 * 1024) {
+      const head = await file.slice(0, sampleSize).arrayBuffer();
+      const tail = await file.slice(file.size - sampleSize, file.size).arrayBuffer();
+      const sizeBytes = new TextEncoder().encode(`:${file.size}`);
+      const combined = new Uint8Array(head.byteLength + tail.byteLength + sizeBytes.byteLength);
+      combined.set(new Uint8Array(head), 0);
+      combined.set(new Uint8Array(tail), head.byteLength);
+      combined.set(sizeBytes, head.byteLength + tail.byteLength);
+      buf = combined.buffer;
+    } else {
+      buf = await file.arrayBuffer();
+    }
+    const digest = await crypto.subtle.digest("SHA-256", buf);
+    return Array.from(new Uint8Array(digest))
+      .map((b) => b.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
 }

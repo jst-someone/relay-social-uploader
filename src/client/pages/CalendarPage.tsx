@@ -1,0 +1,443 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import {
+  ChevronLeft,
+  ChevronRight,
+  Clock,
+  Pause,
+  Play,
+  Plus,
+  Send,
+  Trash2,
+  X
+} from "lucide-react";
+import type { CalendarPostDTO, Platform, ScheduleSlotDTO } from "../../shared/types";
+import { PLATFORM_LABELS } from "../../shared/validation";
+import { api } from "../api";
+import { PlatformIcon } from "../components/Icons";
+import { StatusBadge } from "../components/StatusBadge";
+import { useToast } from "../components/Toast";
+
+type ViewMode = "day" | "week" | "month";
+
+const WEEKDAYS = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+
+function startOfDay(d: Date): Date {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate());
+}
+
+function sameDay(a: Date, b: Date): boolean {
+  return (
+    a.getFullYear() === b.getFullYear() &&
+    a.getMonth() === b.getMonth() &&
+    a.getDate() === b.getDate()
+  );
+}
+
+function toLocalDatetimeInput(iso: string): string {
+  const d = new Date(iso);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
+}
+
+export function CalendarPage({
+  onOpenVideo
+}: {
+  onOpenVideo: (videoId: string) => void;
+}) {
+  const { notify } = useToast();
+  const [view, setView] = useState<ViewMode>("week");
+  const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()));
+  const [posts, setPosts] = useState<CalendarPostDTO[]>([]);
+  const [slots, setSlots] = useState<ScheduleSlotDTO[]>([]);
+  const [loading, setLoading] = useState(true);
+  const [showSlots, setShowSlots] = useState(false);
+
+  // Selected post drawer for edit/reschedule
+  const [selected, setSelected] = useState<CalendarPostDTO | null>(null);
+  const [rescheduleVal, setRescheduleVal] = useState("");
+
+  // New slot form
+  const [slotLabel, setSlotLabel] = useState("");
+  const [slotDay, setSlotDay] = useState<string>("daily");
+  const [slotTime, setSlotTime] = useState("18:00");
+  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const [calRes, slotRes] = await Promise.all([api.listCalendarPosts(), api.listSlots()]);
+      setPosts(calRes.posts);
+      setSlots(slotRes.slots);
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to load calendar.", "error");
+    } finally {
+      setLoading(false);
+    }
+  }, [notify]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const shiftAnchor = (dir: number) => {
+    const next = new Date(anchor);
+    if (view === "day") next.setDate(next.getDate() + dir);
+    else if (view === "week") next.setDate(next.getDate() + dir * 7);
+    else next.setMonth(next.getMonth() + dir);
+    setAnchor(next);
+  };
+
+  const visibleDays = useMemo(() => {
+    if (view === "day") return [anchor];
+    if (view === "week") {
+      const start = new Date(anchor);
+      start.setDate(start.getDate() - start.getDay());
+      return Array.from({ length: 7 }, (_, i) => {
+        const d = new Date(start);
+        d.setDate(start.getDate() + i);
+        return d;
+      });
+    }
+    const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+    const start = new Date(first);
+    start.setDate(first.getDate() - first.getDay());
+    return Array.from({ length: 35 }, (_, i) => {
+      const d = new Date(start);
+      d.setDate(start.getDate() + i);
+      return d;
+    });
+  }, [view, anchor]);
+
+  const postTime = (p: CalendarPostDTO) => new Date(p.scheduledFor || p.publishedAt || p.createdAt);
+
+  const openPost = (p: CalendarPostDTO) => {
+    setSelected(p);
+    setRescheduleVal(toLocalDatetimeInput(p.scheduledFor || new Date(Date.now() + 3600_000).toISOString()));
+  };
+
+  const handleReschedule = async () => {
+    if (!selected || !rescheduleVal) return;
+    const utcIso = new Date(rescheduleVal).toISOString();
+    try {
+      await api.reschedulePost(selected.id, utcIso);
+      notify("Post rescheduled.", "success");
+      setSelected(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to reschedule.", "error");
+    }
+  };
+
+  const handleAction = async (fn: () => Promise<unknown>, okMsg: string) => {
+    try {
+      await fn();
+      notify(okMsg, "success");
+      setSelected(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Action failed.", "error");
+    }
+  };
+
+  const handleAddSlot = async () => {
+    try {
+      await api.createSlot({
+        label: slotLabel.trim() || null,
+        dayOfWeek: slotDay === "daily" ? null : Number(slotDay),
+        timeOfDay: slotTime,
+        timezone: localTz,
+        platforms: ["youtube", "instagram", "facebook", "tiktok"] as Platform[]
+      });
+      setSlotLabel("");
+      notify("Added recurring time slot.", "success");
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to add slot.", "error");
+    }
+  };
+
+  const headerTitle =
+    view === "month"
+      ? anchor.toLocaleDateString(undefined, { month: "long", year: "numeric" })
+      : view === "day"
+      ? anchor.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric", year: "numeric" })
+      : `${visibleDays[0].toLocaleDateString(undefined, { month: "short", day: "numeric" })} – ${visibleDays[6].toLocaleDateString(undefined, { month: "short", day: "numeric", year: "numeric" })}`;
+
+  return (
+    <div className="mx-auto max-w-6xl space-y-6">
+      <div className="flex flex-wrap items-end justify-between gap-4">
+        <div>
+          <h1 className="text-2xl font-semibold tracking-tight text-ink">Calendar</h1>
+          <p className="mt-1 text-sm text-ink-secondary">
+            Unified UTC scheduler shown in your timezone (<span className="font-mono">{localTz}</span>).
+          </p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setShowSlots((s) => !s)}
+          className="studio-btn-secondary text-xs"
+        >
+          <Clock className="h-3.5 w-3.5" />
+          Recurring slots ({slots.length})
+        </button>
+      </div>
+
+      {/* Recurring Time Slots Drawer */}
+      {showSlots && (
+        <div className="studio-card p-5 space-y-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">Recurring queue slots</h2>
+              <p className="text-xs text-ink-muted">
+                Auto-queue and automation rules pick the next open slot automatically.
+              </p>
+            </div>
+          </div>
+
+          <div className="flex flex-wrap gap-2">
+            <input
+              type="text"
+              value={slotLabel}
+              onChange={(e) => setSlotLabel(e.target.value)}
+              placeholder="Label (e.g. Evening Reel)"
+              className="studio-input w-48"
+            />
+            <select
+              value={slotDay}
+              onChange={(e) => setSlotDay(e.target.value)}
+              className="studio-input w-36"
+            >
+              <option value="daily">Every day</option>
+              {WEEKDAYS.map((w, idx) => (
+                <option key={w} value={idx}>
+                  {w}
+                </option>
+              ))}
+            </select>
+            <input
+              type="time"
+              value={slotTime}
+              onChange={(e) => setSlotTime(e.target.value)}
+              className="studio-input w-32 font-mono"
+            />
+            <button type="button" onClick={handleAddSlot} className="studio-btn-primary text-xs">
+              <Plus className="h-3.5 w-3.5" />
+              Add slot
+            </button>
+          </div>
+
+          {slots.length === 0 ? (
+            <p className="text-xs text-ink-muted">No recurring slots yet. Add one above to enable auto-queueing.</p>
+          ) : (
+            <div className="flex flex-wrap gap-2">
+              {slots.map((s) => (
+                <div
+                  key={s.id}
+                  className="inline-flex items-center gap-2 rounded-lg border border-border bg-surface-elevated px-3 py-1.5 text-xs"
+                >
+                  <Clock className="h-3.5 w-3.5 text-ink-muted" />
+                  <span className="font-medium text-ink">
+                    {s.dayOfWeek === null ? "Daily" : WEEKDAYS[s.dayOfWeek]} ·{" "}
+                    <span className="font-mono">{s.timeOfDay}</span>
+                  </span>
+                  {s.label && <span className="text-ink-muted">({s.label})</span>}
+                  <button
+                    type="button"
+                    onClick={() => handleAction(() => api.deleteSlot(s.id), "Removed slot.")}
+                    className="text-ink-muted hover:text-rose-400"
+                    aria-label="Delete slot"
+                  >
+                    <Trash2 className="h-3 w-3" />
+                  </button>
+                </div>
+              ))}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* Calendar Controls */}
+      <div className="flex flex-wrap items-center justify-between gap-3">
+        <div className="flex items-center gap-2">
+          <button type="button" onClick={() => shiftAnchor(-1)} className="studio-btn-secondary p-2">
+            <ChevronLeft className="h-4 w-4" />
+          </button>
+          <button
+            type="button"
+            onClick={() => setAnchor(startOfDay(new Date()))}
+            className="studio-btn-secondary py-1.5 px-3 text-xs"
+          >
+            Today
+          </button>
+          <button type="button" onClick={() => shiftAnchor(1)} className="studio-btn-secondary p-2">
+            <ChevronRight className="h-4 w-4" />
+          </button>
+          <span className="ml-2 text-sm font-semibold text-ink">{headerTitle}</span>
+        </div>
+
+        <div className="flex gap-1 rounded-lg border border-border bg-surface p-1">
+          {(["day", "week", "month"] as ViewMode[]).map((m) => (
+            <button
+              key={m}
+              type="button"
+              onClick={() => setView(m)}
+              className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
+                view === m
+                  ? "bg-accent text-accent-ink"
+                  : "text-ink-secondary hover:bg-surface-muted hover:text-ink"
+              }`}
+            >
+              {m}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      {/* Calendar Grid */}
+      {loading ? (
+        <div className="studio-card p-12 text-center text-sm text-ink-muted">Loading schedule...</div>
+      ) : (
+        <div
+          className={`grid gap-2 ${
+            view === "day"
+              ? "grid-cols-1"
+              : view === "week"
+              ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-7"
+              : "grid-cols-2 sm:grid-cols-4 lg:grid-cols-7"
+          }`}
+        >
+          {visibleDays.map((day) => {
+            const isToday = sameDay(day, new Date());
+            const isOtherMonth = view === "month" && day.getMonth() !== anchor.getMonth();
+            const dayPosts = posts.filter((p) => sameDay(postTime(p), day));
+
+            return (
+              <div
+                key={day.toISOString()}
+                className={`studio-card p-2.5 flex flex-col gap-2 ${
+                  view === "month" ? "min-h-[118px]" : view === "week" ? "min-h-[200px]" : "min-h-[280px]"
+                } ${isOtherMonth ? "opacity-45" : ""}`}
+              >
+                <div className="flex items-center justify-between text-xs pb-1 border-b border-border">
+                  <span className="text-ink-muted font-medium">{WEEKDAYS[day.getDay()]}</span>
+                  <span
+                    className={`font-mono px-1.5 py-0.5 rounded-md ${
+                      isToday ? "bg-accent text-accent-ink font-semibold" : "text-ink"
+                    }`}
+                  >
+                    {day.getDate()}
+                  </span>
+                </div>
+
+                <div className="space-y-1.5 flex-1">
+                  {dayPosts.length === 0 && view === "day" && (
+                    <p className="text-xs text-ink-muted py-6 text-center">No posts scheduled for this day.</p>
+                  )}
+                  {dayPosts.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      onClick={() => openPost(p)}
+                      className="w-full rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1"
+                    >
+                      <div className="flex items-center justify-between gap-1">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted">
+                          <PlatformIcon platform={p.platform} className="h-3 w-3" />
+                          {postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
+                        </span>
+                        <StatusBadge status={p.status} compact />
+                      </div>
+                      <p className="truncate text-[11px] font-medium text-ink">{p.videoTitle}</p>
+                    </button>
+                  ))}
+                </div>
+              </div>
+            );
+          })}
+        </div>
+      )}
+
+      {/* Selected Post Action Modal */}
+      {selected && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
+          <div className="studio-card w-full max-w-md p-5 space-y-4">
+            <div className="flex items-start justify-between gap-3">
+              <div className="min-w-0">
+                <div className="flex items-center gap-2">
+                  <PlatformIcon platform={selected.platform} className="h-4 w-4" />
+                  <span className="text-xs font-medium text-ink-secondary">
+                    {PLATFORM_LABELS[selected.platform]}
+                  </span>
+                  <StatusBadge status={selected.status} compact />
+                </div>
+                <h3 className="mt-1 text-base font-semibold text-ink truncate">{selected.videoTitle}</h3>
+              </div>
+              <button type="button" onClick={() => setSelected(null)} className="studio-btn-ghost p-1">
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            {(selected.status === "scheduled" || selected.status === "paused" || selected.status === "queued") && (
+              <div className="space-y-2 rounded-lg border border-border bg-surface-elevated p-3">
+                <label className="studio-label">Reschedule ({localTz})</label>
+                <input
+                  type="datetime-local"
+                  value={rescheduleVal}
+                  onChange={(e) => setRescheduleVal(e.target.value)}
+                  className="studio-input font-mono text-xs"
+                />
+                <button type="button" onClick={handleReschedule} className="studio-btn-secondary w-full text-xs">
+                  Save new time
+                </button>
+              </div>
+            )}
+
+            <div className="flex flex-wrap gap-2">
+              {(selected.status === "scheduled" || selected.status === "paused") && (
+                <button
+                  type="button"
+                  onClick={() => handleAction(() => api.publishNow(selected.id), "Moved to immediate publish queue.")}
+                  className="studio-btn-primary text-xs"
+                >
+                  <Send className="h-3.5 w-3.5" />
+                  Publish now
+                </button>
+              )}
+              {(selected.status === "scheduled" || selected.status === "queued") && (
+                <button
+                  type="button"
+                  onClick={() => handleAction(() => api.pausePost(selected.id), "Post paused.")}
+                  className="studio-btn-secondary text-xs"
+                >
+                  <Pause className="h-3.5 w-3.5" />
+                  Pause
+                </button>
+              )}
+              {selected.status === "paused" && (
+                <button
+                  type="button"
+                  onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
+                  className="studio-btn-secondary text-xs"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Resume
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => {
+                  const vid = selected.videoId;
+                  setSelected(null);
+                  onOpenVideo(vid);
+                }}
+                className="studio-btn-ghost text-xs ml-auto"
+              >
+                Open details
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}

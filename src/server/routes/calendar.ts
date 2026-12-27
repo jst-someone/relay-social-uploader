@@ -1,0 +1,303 @@
+import { Router } from "express";
+import { z } from "zod";
+import { requireAuth } from "../auth.js";
+import { query } from "../db.js";
+import { runJobTick } from "../jobs/runner.js";
+import { findNextFreeSlotUtc, type SlotDefinition } from "../scheduler.js";
+import type { CalendarPostDTO, Platform, ScheduleSlotDTO } from "../../shared/types.js";
+
+export const calendarRouter = Router();
+calendarRouter.use(requireAuth);
+
+// GET /api/calendar?from=ISO&to=ISO
+calendarRouter.get("/", async (req, res) => {
+  const from = typeof req.query.from === "string" ? req.query.from : null;
+  const to = typeof req.query.to === "string" ? req.query.to : null;
+
+  const params: unknown[] = [];
+  const clauses: string[] = [];
+  if (from) {
+    params.push(from);
+    clauses.push(`COALESCE(pp.scheduled_for, pp.published_at, pp.created_at) >= $${params.length}`);
+  }
+  if (to) {
+    params.push(to);
+    clauses.push(`COALESCE(pp.scheduled_for, pp.published_at, pp.created_at) <= $${params.length}`);
+  }
+
+  const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const result = await query<{
+    id: string;
+    video_id: string;
+    social_account_id: string;
+    account_name: string;
+    platform: Platform;
+    metadata_json: Record<string, unknown>;
+    status: CalendarPostDTO["status"];
+    upload_session_url: string | null;
+    upload_offset: string | number;
+    container_id: string | null;
+    remote_id: string | null;
+    published_url: string | null;
+    actual_privacy: string | null;
+    actual_processing_status: string | null;
+    ai_label_verified: boolean | null;
+    error_code: string | null;
+    error_message: string | null;
+    attempts: number;
+    next_attempt_at: Date | null;
+    scheduled_for: Date | null;
+    published_at: Date | null;
+    created_at: Date;
+    updated_at: Date;
+    video_title: string;
+  }>(
+    `SELECT pp.*, sa.name AS account_name, COALESCE(v.title, v.original_filename) AS video_title
+     FROM platform_posts pp
+     JOIN videos v ON v.id = pp.video_id
+     JOIN social_accounts sa ON sa.id = pp.social_account_id
+     ${where}
+     ORDER BY COALESCE(pp.scheduled_for, pp.published_at, pp.created_at) ASC
+     LIMIT 300`,
+    params
+  );
+
+  const posts: CalendarPostDTO[] = result.rows.map((r) => ({
+    id: r.id,
+    videoId: r.video_id,
+    socialAccountId: r.social_account_id,
+    accountName: r.account_name,
+    platform: r.platform,
+    metadata: r.metadata_json,
+    status: r.status,
+    uploadOffset: Number(r.upload_offset ?? 0),
+    hasUploadSession: Boolean(r.upload_session_url),
+    containerId: r.container_id,
+    remoteId: r.remote_id,
+    publishedUrl: r.published_url,
+    actualPrivacy: r.actual_privacy,
+    actualProcessingStatus: r.actual_processing_status,
+    aiLabelVerified: r.ai_label_verified,
+    errorCode: r.error_code,
+    errorMessage: r.error_message,
+    attempts: r.attempts,
+    nextAttemptAt: r.next_attempt_at ? r.next_attempt_at.toISOString() : null,
+    scheduledFor: r.scheduled_for ? r.scheduled_for.toISOString() : null,
+    publishedAt: r.published_at ? r.published_at.toISOString() : null,
+    createdAt: r.created_at.toISOString(),
+    updatedAt: r.updated_at.toISOString(),
+    videoTitle: r.video_title,
+    coverUrl: null
+  }));
+
+  res.json({ posts });
+});
+
+// PATCH /api/calendar/posts/:id  (reschedule, edit metadata)
+const patchPostSchema = z.object({
+  scheduledFor: z.string().datetime().nullable().optional(),
+  metadata: z.record(z.unknown()).optional()
+});
+
+calendarRouter.patch("/posts/:id", async (req, res) => {
+  const parsed = patchPostSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid update payload." });
+    return;
+  }
+
+  const id = String(req.params.id);
+  const sets: string[] = ["updated_at = NOW()"];
+  const params: unknown[] = [id];
+
+  if (parsed.data.scheduledFor !== undefined) {
+    params.push(parsed.data.scheduledFor);
+    sets.push(`scheduled_for = $${params.length}`);
+    if (parsed.data.scheduledFor) {
+      sets.push(`status = CASE WHEN status IN ('queued','scheduled','paused') THEN 'scheduled' ELSE status END`);
+    }
+  }
+  if (parsed.data.metadata !== undefined) {
+    params.push(JSON.stringify(parsed.data.metadata));
+    sets.push(`metadata_json = $${params.length}::jsonb`);
+  }
+
+  const updated = await query(
+    `UPDATE platform_posts SET ${sets.join(", ")} WHERE id = $1 RETURNING id, status, scheduled_for`,
+    params
+  );
+  if (updated.rowCount === 0) {
+    res.status(404).json({ error: "Scheduled post not found." });
+    return;
+  }
+  res.json({ ok: true, post: updated.rows[0] });
+});
+
+// POST /api/calendar/posts/:id/publish-now
+calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
+  const id = String(req.params.id);
+  const updated = await query(
+    `UPDATE platform_posts
+     SET status = 'queued', scheduled_for = NULL, next_attempt_at = NULL, locked_at = NULL, updated_at = NOW()
+     WHERE id = $1 AND status IN ('scheduled', 'paused', 'queued')
+     RETURNING id`,
+    [id]
+  );
+  if (updated.rowCount === 0) {
+    res.status(404).json({ error: "Post cannot be published immediately from its current state." });
+    return;
+  }
+  setImmediate(() => {
+    void runJobTick();
+  });
+  res.json({ ok: true });
+});
+
+// POST /api/calendar/posts/:id/pause
+calendarRouter.post("/posts/:id/pause", async (req, res) => {
+  const id = String(req.params.id);
+  const updated = await query(
+    `UPDATE platform_posts
+     SET status = 'paused', locked_at = NULL, updated_at = NOW()
+     WHERE id = $1 AND status IN ('scheduled', 'queued')
+     RETURNING id`,
+    [id]
+  );
+  if (updated.rowCount === 0) {
+    res.status(404).json({ error: "Post is not in a pausable state." });
+    return;
+  }
+  res.json({ ok: true });
+});
+
+// POST /api/calendar/posts/:id/resume
+calendarRouter.post("/posts/:id/resume", async (req, res) => {
+  const id = String(req.params.id);
+  const updated = await query(
+    `UPDATE platform_posts
+     SET status = CASE WHEN scheduled_for IS NOT NULL THEN 'scheduled' ELSE 'queued' END,
+         updated_at = NOW()
+     WHERE id = $1 AND status = 'paused'
+     RETURNING id, status`,
+    [id]
+  );
+  if (updated.rowCount === 0) {
+    res.status(404).json({ error: "Post is not paused." });
+    return;
+  }
+  setImmediate(() => {
+    void runJobTick();
+  });
+  res.json({ ok: true, post: updated.rows[0] });
+});
+
+// Schedule slots CRUD
+calendarRouter.get("/slots", async (_req, res) => {
+  const result = await query<{
+    id: string;
+    label: string | null;
+    day_of_week: number | null;
+    time_of_day: string;
+    timezone: string;
+    platforms: Platform[];
+    enabled: boolean;
+    created_at: Date;
+  }>(`SELECT * FROM schedule_slots ORDER BY day_of_week NULLS FIRST, time_of_day ASC`);
+
+  const slots: ScheduleSlotDTO[] = result.rows.map((r) => ({
+    id: r.id,
+    label: r.label,
+    dayOfWeek: r.day_of_week,
+    timeOfDay: r.time_of_day,
+    timezone: r.timezone,
+    platforms: r.platforms,
+    enabled: r.enabled,
+    createdAt: r.created_at.toISOString()
+  }));
+  res.json({ slots });
+});
+
+const createSlotSchema = z.object({
+  label: z.string().max(80).nullable().optional(),
+  dayOfWeek: z.number().int().min(0).max(6).nullable().optional(),
+  timeOfDay: z.string().regex(/^\d{2}:\d{2}$/),
+  timezone: z.string().min(1).max(64).default("UTC"),
+  platforms: z
+    .array(z.enum(["youtube", "instagram", "facebook", "tiktok"]))
+    .min(1)
+    .default(["youtube", "instagram", "facebook", "tiktok"]),
+  enabled: z.boolean().default(true)
+});
+
+calendarRouter.post("/slots", async (req, res) => {
+  const parsed = createSlotSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Provide valid HH:MM time and timezone." });
+    return;
+  }
+  const ins = await query<{
+    id: string;
+    label: string | null;
+    day_of_week: number | null;
+    time_of_day: string;
+    timezone: string;
+    platforms: Platform[];
+    enabled: boolean;
+    created_at: Date;
+  }>(
+    `INSERT INTO schedule_slots (label, day_of_week, time_of_day, timezone, platforms, enabled)
+     VALUES ($1, $2, $3, $4, $5::text[], $6)
+     RETURNING *`,
+    [
+      parsed.data.label ?? null,
+      parsed.data.dayOfWeek ?? null,
+      parsed.data.timeOfDay,
+      parsed.data.timezone,
+      parsed.data.platforms,
+      parsed.data.enabled
+    ]
+  );
+  const r = ins.rows[0];
+  res.status(201).json({
+    slot: {
+      id: r.id,
+      label: r.label,
+      dayOfWeek: r.day_of_week,
+      timeOfDay: r.time_of_day,
+      timezone: r.timezone,
+      platforms: r.platforms,
+      enabled: r.enabled,
+      createdAt: r.created_at.toISOString()
+    }
+  });
+});
+
+calendarRouter.delete("/slots/:id", async (req, res) => {
+  await query(`DELETE FROM schedule_slots WHERE id = $1`, [String(req.params.id)]);
+  res.json({ ok: true });
+});
+
+calendarRouter.get("/next-slot", async (_req, res) => {
+  const slotsRes = await query<{
+    id: string;
+    day_of_week: number | null;
+    time_of_day: string;
+    timezone: string;
+    enabled: boolean;
+  }>(`SELECT id, day_of_week, time_of_day, timezone, enabled FROM schedule_slots WHERE enabled = TRUE`);
+  const occRes = await query<{ scheduled_for: Date }>(
+    `SELECT scheduled_for FROM platform_posts WHERE status IN ('scheduled','queued') AND scheduled_for IS NOT NULL`
+  );
+  const slots: SlotDefinition[] = slotsRes.rows.map((s) => ({
+    id: s.id,
+    dayOfWeek: s.day_of_week,
+    timeOfDay: s.time_of_day,
+    timezone: s.timezone,
+    enabled: s.enabled
+  }));
+  const next = findNextFreeSlotUtc(
+    slots,
+    occRes.rows.map((r) => r.scheduled_for.toISOString())
+  );
+  res.json({ nextSlotUtc: next ? next.toISOString() : null });
+});
