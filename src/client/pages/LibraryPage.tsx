@@ -251,14 +251,14 @@ export function LibraryPage({
       )}
 
       <div className="grid gap-6 lg:grid-cols-12 items-start">
-        {/* Folders sidebar */}
-        <div className="lg:col-span-3 studio-card p-3.5 space-y-3">
+        {/* Folders sidebar (horizontal pill scroller on phones/tablets) */}
+        <div className="lg:col-span-3 studio-card p-3.5 space-y-3 min-w-0">
           <p className="text-xs font-semibold text-ink px-1">Folders</p>
-          <div className="space-y-0.5">
+          <div className="flex lg:flex-col gap-1.5 lg:gap-0.5 overflow-x-auto no-scrollbar pb-0.5 lg:pb-0">
             <button
               type="button"
               onClick={() => setSelectedFolder("all")}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+              className={`flex shrink-0 lg:w-full items-center justify-between gap-2 rounded-lg px-3 lg:px-2.5 py-2 lg:py-1.5 text-xs font-medium whitespace-nowrap ${
                 selectedFolder === "all" ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted"
               }`}
             >
@@ -268,7 +268,7 @@ export function LibraryPage({
             <button
               type="button"
               onClick={() => setSelectedFolder("unfiled")}
-              className={`flex w-full items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+              className={`flex shrink-0 lg:w-full items-center justify-between gap-2 rounded-lg px-3 lg:px-2.5 py-2 lg:py-1.5 text-xs font-medium whitespace-nowrap ${
                 selectedFolder === "unfiled" ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted"
               }`}
             >
@@ -278,11 +278,11 @@ export function LibraryPage({
               </span>
             </button>
             {folders.map((f) => (
-              <div key={f.id} className="group flex items-center gap-1">
+              <div key={f.id} className="group flex shrink-0 items-center gap-1">
                 <button
                   type="button"
                   onClick={() => setSelectedFolder(f.id)}
-                  className={`flex flex-1 min-w-0 items-center justify-between rounded-lg px-2.5 py-1.5 text-xs font-medium ${
+                  className={`flex flex-1 min-w-0 items-center justify-between gap-2 rounded-lg px-3 lg:px-2.5 py-2 lg:py-1.5 text-xs font-medium whitespace-nowrap ${
                     selectedFolder === f.id ? "bg-surface-muted text-ink" : "text-ink-secondary hover:bg-surface-muted"
                   }`}
                 >
@@ -300,7 +300,7 @@ export function LibraryPage({
                     if (selectedFolder === f.id) setSelectedFolder("all");
                     await load();
                   }}
-                  className="opacity-0 group-hover:opacity-100 p-1 text-ink-muted hover:text-rose-400"
+                  className="hidden lg:inline-flex opacity-0 group-hover:opacity-100 p-1 text-ink-muted hover:text-rose-400"
                   title="Delete folder"
                 >
                   <Trash2 className="h-3 w-3" />
@@ -327,7 +327,7 @@ export function LibraryPage({
         </div>
 
         {/* Video Grid */}
-        <div className="lg:col-span-9 space-y-4">
+        <div className="min-w-0 lg:col-span-9 space-y-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div className="relative flex-1 min-w-[200px] max-w-sm">
               <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />

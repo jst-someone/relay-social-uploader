@@ -115,7 +115,7 @@ export function HistoryPage({
 
       {/* Filters */}
       <div className="flex flex-col sm:flex-row gap-3 items-stretch sm:items-center justify-between">
-        <div className="relative flex-1 max-w-sm">
+        <div className="relative flex-1 sm:max-w-sm">
           <Search className="pointer-events-none absolute left-3 top-1/2 h-4 w-4 -translate-y-1/2 text-ink-muted" />
           <input
             type="text"
@@ -125,7 +125,7 @@ export function HistoryPage({
             className="studio-input pl-9"
           />
         </div>
-        <div className="flex flex-wrap gap-1 rounded-lg border border-border bg-surface p-1">
+        <div className="flex overflow-x-auto no-scrollbar sm:flex-wrap gap-1 rounded-lg border border-border bg-surface p-1">
           {(
             [
               ["all", "All"],
@@ -140,7 +140,7 @@ export function HistoryPage({
               key={key}
               type="button"
               onClick={() => setFilter(key)}
-              className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+              className={`shrink-0 rounded-md px-2.5 py-1.5 sm:py-1 text-xs font-medium whitespace-nowrap transition-colors ${
                 filter === key
                   ? "bg-accent text-accent-ink"
                   : "text-ink-secondary hover:bg-surface-muted hover:text-ink"

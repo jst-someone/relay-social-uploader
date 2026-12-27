@@ -94,24 +94,24 @@ export function AiAssistantModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-      <div className="studio-card flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden">
-        <div className="flex items-center justify-between border-b border-border px-5 py-4">
-          <div className="flex items-center gap-2">
-            <Sparkles className="h-4 w-4 text-ink" />
-            <div>
-              <h2 className="text-sm font-semibold text-ink">AI content assistant & templates</h2>
-              <p className="text-[11px] text-ink-muted">
+    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4">
+      <div className="studio-card flex max-h-[92dvh] sm:max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl rounded-b-none sm:rounded-xl">
+        <div className="flex items-center justify-between border-b border-border px-4 sm:px-5 py-3.5 sm:py-4">
+          <div className="flex items-center gap-2 min-w-0">
+            <Sparkles className="h-4 w-4 text-ink shrink-0" />
+            <div className="min-w-0">
+              <h2 className="text-sm font-semibold text-ink truncate">AI content assistant & templates</h2>
+              <p className="text-[11px] text-ink-muted truncate">
                 {llmConfigured ? `Model: ${llmModel} (drafts only — review before posting)` : "Set LLM_API_KEY & LLM_MODEL to enable generation"}
               </p>
             </div>
           </div>
-          <button type="button" onClick={onClose} className="studio-btn-ghost p-1">
+          <button type="button" onClick={onClose} className="studio-btn-ghost p-2 shrink-0" aria-label="Close AI assistant">
             <X className="h-4 w-4" />
           </button>
         </div>
 
-        <div className="flex-1 overflow-y-auto p-5 space-y-5">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-5 safe-pb">
           {/* Generation form */}
           <div className="space-y-3">
             <div className="grid gap-3 sm:grid-cols-2">

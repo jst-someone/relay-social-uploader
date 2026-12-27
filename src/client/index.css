@@ -37,11 +37,17 @@ html.dark {
     border-color: var(--border-subtle);
   }
 
+  html,
+  body {
+    overflow-x: hidden;
+  }
+
   body {
     font-family: "Inter", system-ui, -apple-system, sans-serif;
     background-color: var(--bg-canvas);
     color: var(--text-primary);
     -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
   }
 
   button,
@@ -49,6 +55,31 @@ html.dark {
   textarea,
   select {
     font-family: inherit;
+  }
+
+  /* Prevent iOS Safari auto-zoom when focusing inputs on phones */
+  @media (max-width: 639px) {
+    input,
+    textarea,
+    select {
+      font-size: 16px !important;
+    }
+  }
+}
+
+@layer utilities {
+  .no-scrollbar {
+    -ms-overflow-style: none;
+    scrollbar-width: none;
+  }
+  .no-scrollbar::-webkit-scrollbar {
+    display: none;
+  }
+  .safe-pb {
+    padding-bottom: max(0.5rem, env(safe-area-inset-bottom));
+  }
+  .safe-pt {
+    padding-top: max(0.75rem, env(safe-area-inset-top));
   }
 }
 
@@ -58,7 +89,7 @@ html.dark {
   }
 
   .studio-input {
-    @apply w-full rounded-lg border border-border bg-surface-elevated px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-border-strong focus:outline-none focus:ring-2 focus:ring-neutral-500/20;
+    @apply w-full rounded-lg border border-border bg-surface-elevated px-3 py-2 text-sm text-ink placeholder:text-ink-muted transition-colors focus:border-border-strong focus:outline-none focus:ring-2 focus:ring-neutral-500/20 min-h-[40px] sm:min-h-0;
   }
 
   .studio-label {
@@ -66,15 +97,15 @@ html.dark {
   }
 
   .studio-btn-primary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-accent-ink transition-all hover:opacity-90 active:scale-[0.99] disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg bg-accent px-4 py-2 text-sm font-medium text-accent-ink transition-all hover:opacity-90 active:scale-[0.98] disabled:cursor-not-allowed disabled:opacity-45 min-h-[40px] sm:min-h-0 touch-manipulation;
   }
 
   .studio-btn-secondary {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-surface-elevated px-3.5 py-2 text-sm font-medium text-ink transition-colors hover:border-border-strong hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg border border-border bg-surface-elevated px-3.5 py-2 text-sm font-medium text-ink transition-colors hover:border-border-strong hover:bg-surface-muted disabled:cursor-not-allowed disabled:opacity-45 min-h-[40px] sm:min-h-0 touch-manipulation;
   }
 
   .studio-btn-ghost {
-    @apply inline-flex items-center justify-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:opacity-45;
+    @apply inline-flex items-center justify-center gap-2 rounded-lg px-2.5 py-1.5 text-sm font-medium text-ink-secondary transition-colors hover:bg-surface-muted hover:text-ink disabled:opacity-45 touch-manipulation;
   }
 }
 

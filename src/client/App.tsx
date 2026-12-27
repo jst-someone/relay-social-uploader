@@ -303,22 +303,51 @@ function AppShell() {
 
   return (
     <div className="min-h-screen flex bg-canvas text-ink">
-      <aside className="hidden md:block w-[236px] shrink-0 border-r border-border bg-surface sticky top-0 h-screen">
+      <aside className="hidden md:block md:w-[204px] lg:w-[236px] shrink-0 border-r border-border bg-surface sticky top-0 h-screen">
         {sidebarContent}
       </aside>
 
       <div className="flex flex-1 flex-col min-w-0">
-        <header className="flex md:hidden items-center justify-between border-b border-border bg-surface px-4 py-3 sticky top-0 z-30">
-          <div className="flex items-center gap-2 text-ink">
+        <header className="flex md:hidden items-center justify-between border-b border-border bg-surface/95 backdrop-blur-md px-4 pb-3 safe-pt sticky top-0 z-30">
+          <button
+            type="button"
+            onClick={() => navigate({ page: "compose" })}
+            className="flex items-center gap-2 text-ink"
+          >
             <BrandMark className="h-7 w-7" />
-            <span className="text-sm font-semibold">Relay Studio</span>
-          </div>
+            <span className="text-sm font-semibold tracking-tight">Relay Studio</span>
+          </button>
           <div className="flex items-center gap-1">
-            <button type="button" onClick={() => setNotifOpen((o) => !o)} className="relative studio-btn-ghost p-1.5" aria-label="Notifications">
-              <Bell className="h-4 w-4" />
-              {unreadCount > 0 && <span className="absolute right-1 top-1 h-2 w-2 rounded-full bg-rose-500" />}
+            <button
+              type="button"
+              onClick={() => setDark((d) => !d)}
+              className="studio-btn-ghost p-2"
+              aria-label="Toggle color theme"
+            >
+              {dark ? <Sun className="h-4 w-4" /> : <Moon className="h-4 w-4" />}
             </button>
-            <button type="button" onClick={() => setMobileNavOpen((o) => !o)} className="studio-btn-ghost p-1.5" aria-label="Toggle navigation">
+            <button
+              type="button"
+              onClick={() => {
+                setNotifOpen((o) => !o);
+                void loadNotifications();
+              }}
+              className="relative studio-btn-ghost p-2"
+              aria-label="Notifications"
+            >
+              <Bell className="h-4 w-4" />
+              {unreadCount > 0 && (
+                <span className="absolute right-1 top-1 flex h-4 min-w-[16px] items-center justify-center rounded-full bg-rose-500 px-1 text-[9px] font-bold text-white">
+                  {unreadCount > 9 ? "9+" : unreadCount}
+                </span>
+              )}
+            </button>
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen((o) => !o)}
+              className="studio-btn-ghost p-2"
+              aria-label="Toggle navigation"
+            >
               {mobileNavOpen ? <X className="h-5 w-5" /> : <Menu className="h-5 w-5" />}
             </button>
           </div>
@@ -326,15 +355,17 @@ function AppShell() {
 
         {mobileNavOpen && (
           <div className="fixed inset-0 z-40 md:hidden flex">
-            <div className="w-64 bg-surface border-r border-border shadow-soft">{sidebarContent}</div>
-            <div className="flex-1 bg-black/50" onClick={() => setMobileNavOpen(false)} />
+            <div className="w-[min(280px,82vw)] bg-surface border-r border-border shadow-soft h-full safe-pt safe-pb">
+              {sidebarContent}
+            </div>
+            <div className="flex-1 bg-black/50 backdrop-blur-[1px]" onClick={() => setMobileNavOpen(false)} />
           </div>
         )}
 
         {/* Notifications Slideover */}
         {notifOpen && (
-          <div className="fixed inset-0 z-50 flex justify-end bg-black/40" onClick={() => setNotifOpen(false)}>
-            <div className="w-full max-w-sm bg-surface border-l border-border h-full flex flex-col shadow-soft" onClick={(e) => e.stopPropagation()}>
+          <div className="fixed inset-0 z-50 flex justify-end bg-black/45" onClick={() => setNotifOpen(false)}>
+            <div className="w-full sm:max-w-sm bg-surface border-l border-border h-full flex flex-col shadow-soft safe-pt safe-pb" onClick={(e) => e.stopPropagation()}>
               <div className="flex items-center justify-between border-b border-border px-4 py-3.5">
                 <span className="text-sm font-semibold text-ink">Notifications</span>
                 <div className="flex items-center gap-2">
@@ -351,7 +382,7 @@ function AppShell() {
                       Mark all read
                     </button>
                   )}
-                  <button type="button" onClick={() => setNotifOpen(false)} className="studio-btn-ghost p-1">
+                  <button type="button" onClick={() => setNotifOpen(false)} className="studio-btn-ghost p-2" aria-label="Close notifications">
                     <X className="h-4 w-4" />
                   </button>
                 </div>
@@ -369,7 +400,7 @@ function AppShell() {
                         await loadNotifications();
                         if (n.videoId) navigate({ page: "video", videoId: n.videoId });
                       }}
-                      className={`w-full text-left px-4 py-3 space-y-1 hover:bg-surface-elevated transition-colors ${!n.readAt ? "bg-surface-elevated/60" : ""}`}
+                      className={`w-full text-left px-4 py-3.5 space-y-1 hover:bg-surface-elevated transition-colors ${!n.readAt ? "bg-surface-elevated/60" : ""}`}
                     >
                       <div className="flex items-center justify-between gap-2">
                         <span className="text-xs font-semibold text-ink">{n.title}</span>
@@ -385,7 +416,7 @@ function AppShell() {
           </div>
         )}
 
-        <main className="flex-1 px-4 py-6 sm:px-6 lg:px-8">
+        <main className="flex-1 px-3.5 py-5 pb-24 sm:px-6 md:py-6 md:pb-8 lg:px-8 min-w-0">
           {route.page === "compose" && (
             <ComposePage
               accounts={accounts}
@@ -417,6 +448,55 @@ function AppShell() {
           {route.page === "settings" && <SettingsPage />}
           {route.page === "video" && <VideoStatusPage videoId={route.videoId} onBack={() => navigate({ page: "history" })} />}
         </main>
+
+        {/* Fixed Bottom Navigation Bar for phones */}
+        <nav
+          aria-label="Mobile navigation"
+          className="md:hidden fixed inset-x-0 bottom-0 z-30 border-t border-border bg-surface/95 backdrop-blur-md safe-pb"
+        >
+          <div className="grid grid-cols-5 px-1 pt-1.5">
+            {(
+              [
+                { id: "compose", label: "Upload", icon: Upload },
+                { id: "calendar", label: "Calendar", icon: CalendarDays },
+                { id: "library", label: "Library", icon: FolderOpen },
+                { id: "history", label: "History", icon: History }
+              ] as const
+            ).map((item) => {
+              const Icon = item.icon;
+              const active =
+                route.page === item.id || (route.page === "video" && item.id === "history");
+              return (
+                <button
+                  key={item.id}
+                  type="button"
+                  onClick={() => navigate({ page: item.id })}
+                  className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium touch-manipulation ${
+                    active ? "text-ink" : "text-ink-muted"
+                  }`}
+                >
+                  <Icon className={`h-5 w-5 ${active ? "stroke-[2.2]" : ""}`} />
+                  <span>{item.label}</span>
+                </button>
+              );
+            })}
+            <button
+              type="button"
+              onClick={() => setMobileNavOpen(true)}
+              className={`flex flex-col items-center justify-center gap-0.5 rounded-lg py-1.5 text-[10px] font-medium touch-manipulation ${
+                route.page === "automation" ||
+                route.page === "analytics" ||
+                route.page === "connections" ||
+                route.page === "settings"
+                  ? "text-ink"
+                  : "text-ink-muted"
+              }`}
+            >
+              <Menu className="h-5 w-5" />
+              <span>More</span>
+            </button>
+          </div>
+        </nav>
       </div>
     </div>
   );

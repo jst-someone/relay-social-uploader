@@ -194,33 +194,35 @@ export function CalendarPage({
             </div>
           </div>
 
-          <div className="flex flex-wrap gap-2">
+          <div className="grid grid-cols-1 sm:flex sm:flex-wrap gap-2">
             <input
               type="text"
               value={slotLabel}
               onChange={(e) => setSlotLabel(e.target.value)}
               placeholder="Label (e.g. Evening Reel)"
-              className="studio-input w-48"
+              className="studio-input sm:w-48"
             />
-            <select
-              value={slotDay}
-              onChange={(e) => setSlotDay(e.target.value)}
-              className="studio-input w-36"
-            >
-              <option value="daily">Every day</option>
-              {WEEKDAYS.map((w, idx) => (
-                <option key={w} value={idx}>
-                  {w}
-                </option>
-              ))}
-            </select>
-            <input
-              type="time"
-              value={slotTime}
-              onChange={(e) => setSlotTime(e.target.value)}
-              className="studio-input w-32 font-mono"
-            />
-            <button type="button" onClick={handleAddSlot} className="studio-btn-primary text-xs">
+            <div className="grid grid-cols-2 sm:flex gap-2">
+              <select
+                value={slotDay}
+                onChange={(e) => setSlotDay(e.target.value)}
+                className="studio-input sm:w-36"
+              >
+                <option value="daily">Every day</option>
+                {WEEKDAYS.map((w, idx) => (
+                  <option key={w} value={idx}>
+                    {w}
+                  </option>
+                ))}
+              </select>
+              <input
+                type="time"
+                value={slotTime}
+                onChange={(e) => setSlotTime(e.target.value)}
+                className="studio-input sm:w-32 font-mono"
+              />
+            </div>
+            <button type="button" onClick={handleAddSlot} className="studio-btn-primary text-xs w-full sm:w-auto">
               <Plus className="h-3.5 w-3.5" />
               Add slot
             </button>
@@ -257,31 +259,31 @@ export function CalendarPage({
       )}
 
       {/* Calendar Controls */}
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex items-center gap-2">
-          <button type="button" onClick={() => shiftAnchor(-1)} className="studio-btn-secondary p-2">
+      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+        <div className="flex items-center gap-2 min-w-0">
+          <button type="button" onClick={() => shiftAnchor(-1)} className="studio-btn-secondary p-2 shrink-0" aria-label="Previous period">
             <ChevronLeft className="h-4 w-4" />
           </button>
           <button
             type="button"
             onClick={() => setAnchor(startOfDay(new Date()))}
-            className="studio-btn-secondary py-1.5 px-3 text-xs"
+            className="studio-btn-secondary py-1.5 px-3 text-xs shrink-0"
           >
             Today
           </button>
-          <button type="button" onClick={() => shiftAnchor(1)} className="studio-btn-secondary p-2">
+          <button type="button" onClick={() => shiftAnchor(1)} className="studio-btn-secondary p-2 shrink-0" aria-label="Next period">
             <ChevronRight className="h-4 w-4" />
           </button>
-          <span className="ml-2 text-sm font-semibold text-ink">{headerTitle}</span>
+          <span className="ml-1 text-sm font-semibold text-ink truncate">{headerTitle}</span>
         </div>
 
-        <div className="flex gap-1 rounded-lg border border-border bg-surface p-1">
+        <div className="grid grid-cols-3 sm:flex gap-1 rounded-lg border border-border bg-surface p-1">
           {(["day", "week", "month"] as ViewMode[]).map((m) => (
             <button
               key={m}
               type="button"
               onClick={() => setView(m)}
-              className={`rounded-md px-3 py-1 text-xs font-medium capitalize transition-colors ${
+              className={`rounded-md px-3 py-1.5 sm:py-1 text-xs font-medium capitalize transition-colors ${
                 view === m
                   ? "bg-accent text-accent-ink"
                   : "text-ink-secondary hover:bg-surface-muted hover:text-ink"
@@ -297,87 +299,167 @@ export function CalendarPage({
       {loading ? (
         <div className="studio-card p-12 text-center text-sm text-ink-muted">Loading schedule...</div>
       ) : (
-        <div
-          className={`grid gap-2 ${
-            view === "day"
-              ? "grid-cols-1"
-              : view === "week"
-              ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-7"
-              : "grid-cols-2 sm:grid-cols-4 lg:grid-cols-7"
-          }`}
-        >
-          {visibleDays.map((day) => {
-            const isToday = sameDay(day, new Date());
-            const isOtherMonth = view === "month" && day.getMonth() !== anchor.getMonth();
-            const dayPosts = posts.filter((p) => sameDay(postTime(p), day));
-
-            return (
-              <div
-                key={day.toISOString()}
-                className={`studio-card p-2.5 flex flex-col gap-2 min-w-0 overflow-hidden ${
-                  view === "month" ? "min-h-[118px]" : view === "week" ? "min-h-[200px]" : "min-h-[280px]"
-                } ${isOtherMonth ? "opacity-45" : ""}`}
-              >
-                <div className="flex items-center justify-between text-xs pb-1 border-b border-border">
-                  <span className="text-ink-muted font-medium">{WEEKDAYS[day.getDay()]}</span>
-                  <span
-                    className={`font-mono px-1.5 py-0.5 rounded-md ${
-                      isToday ? "bg-accent text-accent-ink font-semibold" : "text-ink"
-                    }`}
-                  >
-                    {day.getDate()}
-                  </span>
-                </div>
-
-                <div className="space-y-1.5 flex-1 min-w-0">
-                  {dayPosts.length === 0 && view === "day" && (
-                    <p className="text-xs text-ink-muted py-6 text-center">No posts scheduled for this day.</p>
-                  )}
-                  {dayPosts.map((p) => (
-                    <button
-                      key={p.id}
-                      type="button"
-                      onClick={() => openPost(p)}
-                      className="w-full min-w-0 overflow-hidden rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1.5"
-                    >
-                      <div className="flex items-center justify-between gap-1 flex-wrap">
-                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted shrink-0">
-                          <PlatformIcon platform={p.platform} className="h-3 w-3" />
-                          {postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
-                        </span>
-                        {view === "day" && <StatusBadge status={p.status} compact />}
-                      </div>
-                      <p className="truncate text-[11px] font-medium text-ink">{p.videoTitle}</p>
-                      {view !== "day" && (
-                        <div className="max-w-full overflow-hidden">
-                          <StatusBadge status={p.status} compact />
-                        </div>
-                      )}
-                    </button>
+        <>
+          {/* Compact 7-column mini month grid on phones (< sm) */}
+          {view === "month" && (
+            <div className="sm:hidden space-y-3">
+              <div className="studio-card p-2.5">
+                <div className="grid grid-cols-7 mb-1.5 text-center text-[10px] font-medium text-ink-muted">
+                  {WEEKDAYS.map((w) => (
+                    <span key={w}>{w.slice(0, 2)}</span>
                   ))}
                 </div>
+                <div className="grid grid-cols-7 gap-1">
+                  {visibleDays.map((day) => {
+                    const isToday = sameDay(day, new Date());
+                    const isSelected = sameDay(day, anchor);
+                    const isOtherMonth = day.getMonth() !== anchor.getMonth();
+                    const dayPosts = posts.filter((p) => sameDay(postTime(p), day));
+                    return (
+                      <button
+                        key={day.toISOString()}
+                        type="button"
+                        onClick={() => setAnchor(day)}
+                        className={`flex flex-col items-center justify-center rounded-lg py-2 text-xs transition-colors touch-manipulation ${
+                          isSelected
+                            ? "bg-accent text-accent-ink font-semibold"
+                            : isToday
+                            ? "bg-surface-muted text-ink font-semibold"
+                            : "text-ink hover:bg-surface-muted"
+                        } ${isOtherMonth ? "opacity-35" : ""}`}
+                      >
+                        <span className="font-mono leading-none">{day.getDate()}</span>
+                        <span className="mt-1 flex gap-0.5 h-1.5">
+                          {dayPosts.slice(0, 3).map((dp) => (
+                            <span
+                              key={dp.id}
+                              className={`h-1.5 w-1.5 rounded-full ${
+                                isSelected ? "bg-accent-ink/80" : "bg-emerald-500"
+                              }`}
+                            />
+                          ))}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
               </div>
-            );
-          })}
-        </div>
+
+              {/* Agenda list for selected day on mobile month view */}
+              <div className="studio-card p-3.5 space-y-2.5">
+                <p className="text-xs font-semibold text-ink">
+                  {anchor.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}
+                </p>
+                {posts.filter((p) => sameDay(postTime(p), anchor)).length === 0 ? (
+                  <p className="text-xs text-ink-muted py-3">No posts scheduled on this day.</p>
+                ) : (
+                  posts
+                    .filter((p) => sameDay(postTime(p), anchor))
+                    .map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => openPost(p)}
+                        className="flex w-full items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-elevated p-3 text-left"
+                      >
+                        <div className="min-w-0 flex-1 space-y-1">
+                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-ink-muted">
+                            <PlatformIcon platform={p.platform} className="h-3.5 w-3.5 shrink-0" />
+                            <span>{postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</span>
+                          </div>
+                          <p className="truncate text-xs font-medium text-ink">{p.videoTitle}</p>
+                        </div>
+                        <StatusBadge status={p.status} compact />
+                      </button>
+                    ))
+                )}
+              </div>
+            </div>
+          )}
+
+          {/* Full grid for desktop/tablet and Day/Week on phones */}
+          <div
+            className={`${view === "month" ? "hidden sm:grid" : "grid"} gap-2 ${
+              view === "day"
+                ? "grid-cols-1"
+                : view === "week"
+                ? "grid-cols-1 sm:grid-cols-2 lg:grid-cols-7"
+                : "sm:grid-cols-4 lg:grid-cols-7"
+            }`}
+          >
+            {visibleDays.map((day) => {
+              const isToday = sameDay(day, new Date());
+              const isOtherMonth = view === "month" && day.getMonth() !== anchor.getMonth();
+              const dayPosts = posts.filter((p) => sameDay(postTime(p), day));
+
+              return (
+                <div
+                  key={day.toISOString()}
+                  className={`studio-card p-2.5 flex flex-col gap-2 min-w-0 overflow-hidden ${
+                    view === "month" ? "min-h-[118px]" : view === "week" ? "min-h-[100px] lg:min-h-[200px]" : "min-h-[260px]"
+                  } ${isOtherMonth ? "opacity-45" : ""}`}
+                >
+                  <div className="flex items-center justify-between text-xs pb-1 border-b border-border">
+                    <span className="text-ink-muted font-medium">{WEEKDAYS[day.getDay()]}</span>
+                    <span
+                      className={`font-mono px-1.5 py-0.5 rounded-md ${
+                        isToday ? "bg-accent text-accent-ink font-semibold" : "text-ink"
+                      }`}
+                    >
+                      {day.getDate()}
+                    </span>
+                  </div>
+
+                  <div className="space-y-1.5 flex-1 min-w-0">
+                    {dayPosts.length === 0 && view === "day" && (
+                      <p className="text-xs text-ink-muted py-6 text-center">No posts scheduled for this day.</p>
+                    )}
+                    {dayPosts.map((p) => (
+                      <button
+                        key={p.id}
+                        type="button"
+                        onClick={() => openPost(p)}
+                        className="w-full min-w-0 overflow-hidden rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1.5"
+                      >
+                        <div className="flex items-center justify-between gap-1 flex-wrap">
+                          <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted shrink-0">
+                            <PlatformIcon platform={p.platform} className="h-3 w-3" />
+                            {postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
+                          </span>
+                          {view === "day" && <StatusBadge status={p.status} compact />}
+                        </div>
+                        <p className="truncate text-[11px] font-medium text-ink">{p.videoTitle}</p>
+                        {view !== "day" && (
+                          <div className="max-w-full overflow-hidden">
+                            <StatusBadge status={p.status} compact />
+                          </div>
+                        )}
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+        </>
       )}
 
-      {/* Selected Post Action Modal */}
+      {/* Selected Post Action Modal (bottom sheet on phones) */}
       {selected && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
-          <div className="studio-card w-full max-w-md p-5 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4">
+          <div className="studio-card w-full max-w-md p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
-                <div className="flex items-center gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
                   <PlatformIcon platform={selected.platform} className="h-4 w-4" />
                   <span className="text-xs font-medium text-ink-secondary">
                     {PLATFORM_LABELS[selected.platform]}
                   </span>
                   <StatusBadge status={selected.status} compact />
                 </div>
-                <h3 className="mt-1 text-base font-semibold text-ink truncate">{selected.videoTitle}</h3>
+                <h3 className="mt-1 text-base font-semibold text-ink break-words">{selected.videoTitle}</h3>
               </div>
-              <button type="button" onClick={() => setSelected(null)} className="studio-btn-ghost p-1">
+              <button type="button" onClick={() => setSelected(null)} className="studio-btn-ghost p-2 shrink-0" aria-label="Close">
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -402,7 +484,7 @@ export function CalendarPage({
                 <button
                   type="button"
                   onClick={() => handleAction(() => api.publishNow(selected.id), "Moved to immediate publish queue.")}
-                  className="studio-btn-primary text-xs"
+                  className="studio-btn-primary text-xs flex-1 sm:flex-initial"
                 >
                   <Send className="h-3.5 w-3.5" />
                   Publish now
@@ -412,7 +494,7 @@ export function CalendarPage({
                 <button
                   type="button"
                   onClick={() => handleAction(() => api.pausePost(selected.id), "Post paused.")}
-                  className="studio-btn-secondary text-xs"
+                  className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
                 >
                   <Pause className="h-3.5 w-3.5" />
                   Pause
@@ -422,7 +504,7 @@ export function CalendarPage({
                 <button
                   type="button"
                   onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
-                  className="studio-btn-secondary text-xs"
+                  className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
                 >
                   <Play className="h-3.5 w-3.5" />
                   Resume

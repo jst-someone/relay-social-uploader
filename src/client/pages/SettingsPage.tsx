@@ -206,12 +206,12 @@ export function SettingsPage() {
             </a>
           </div>
         </div>
-        <div className="max-h-72 overflow-y-auto divide-y divide-border font-mono text-[11px]">
+        <div className="max-h-72 overflow-y-auto overflow-x-auto divide-y divide-border font-mono text-[11px]">
           {logs.length === 0 ? (
             <p className="p-6 text-center text-ink-muted font-sans text-xs">No log entries recorded yet.</p>
           ) : (
             logs.map((l) => (
-              <div key={l.id} className="px-4 py-2 flex gap-3 items-start">
+              <div key={l.id} className="px-4 py-2.5 flex flex-wrap sm:flex-nowrap gap-x-3 gap-y-1 items-start">
                 <span className="text-ink-muted shrink-0">
                   {new Date(l.createdAt).toLocaleTimeString()}
                 </span>
@@ -223,7 +223,7 @@ export function SettingsPage() {
                   {l.level}
                 </span>
                 <span className="text-ink-muted shrink-0">[{l.scope}]</span>
-                <span className="text-ink break-words flex-1">{l.message}</span>
+                <span className="text-ink break-words min-w-0 w-full sm:w-auto sm:flex-1">{l.message}</span>
               </div>
             ))
           )}

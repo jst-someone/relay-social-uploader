@@ -231,13 +231,13 @@ export function ConnectionsPage({
         </div>
       )}
 
-      <div className="grid gap-4 md:grid-cols-2">
+      <div className="grid gap-4 lg:grid-cols-2">
         {CARDS.map((card) => {
           const platformAccounts = accounts.filter((a) => a.platform === card.platform);
           const configured = configStatus?.providersConfigured[card.provider] ?? false;
 
           return (
-            <div key={card.platform} className="studio-card flex flex-col justify-between p-5 space-y-4">
+            <div key={card.platform} className="studio-card min-w-0 flex flex-col justify-between p-4 sm:p-5 space-y-4">
               <div className="space-y-4">
                 <div className="flex items-start justify-between gap-3">
                   <div className="flex items-center gap-3">
@@ -319,7 +319,7 @@ export function ConnectionsPage({
                             <span>Default: my videos on this account are AI-generated</span>
                           </label>
 
-                          <div className="flex items-center gap-2 pt-1.5 border-t border-border">
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border">
                             <a
                               href={`/api/oauth/${card.provider}/start`}
                               className="studio-btn-secondary py-1 px-2.5 text-[11px]"
@@ -331,7 +331,7 @@ export function ConnectionsPage({
                               type="button"
                               disabled={disconnectingId === account.id}
                               onClick={() => handleDisconnect(account)}
-                              className="studio-btn-ghost py-1 px-2 text-[11px] text-rose-500 hover:bg-rose-500/10 ml-auto"
+                              className="studio-btn-ghost py-1 px-2 text-[11px] text-rose-500 hover:bg-rose-500/10"
                             >
                               <Unlink className="h-3 w-3" />
                               Disconnect
@@ -388,8 +388,8 @@ export function ConnectionsPage({
 
       {/* Facebook Page Picker Modal */}
       {fbSelectionId && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/65 p-4">
-          <div className="studio-card w-full max-w-md p-5 space-y-4">
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4">
+          <div className="studio-card w-full max-w-md p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
             <div className="flex items-start justify-between">
               <div>
                 <h3 className="text-base font-semibold text-ink">Select Facebook Page</h3>
@@ -400,7 +400,8 @@ export function ConnectionsPage({
               <button
                 type="button"
                 onClick={() => setFbSelectionId(null)}
-                className="studio-btn-ghost p-1"
+                className="studio-btn-ghost p-2"
+                aria-label="Close"
               >
                 <X className="h-4 w-4" />
               </button>

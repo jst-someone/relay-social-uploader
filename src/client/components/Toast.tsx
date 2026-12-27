@@ -29,7 +29,7 @@ export function ToastProvider({ children }: { children: ReactNode }) {
   return (
     <ToastContext.Provider value={{ notify }}>
       {children}
-      <div className="pointer-events-none fixed bottom-5 right-5 z-50 flex flex-col gap-2.5 max-w-sm">
+      <div className="pointer-events-none fixed bottom-20 left-4 right-4 z-50 flex flex-col gap-2.5 md:bottom-5 md:left-auto md:right-5 md:w-full md:max-w-sm">
         {items.map((item) => {
           const Icon =
             item.kind === "success"

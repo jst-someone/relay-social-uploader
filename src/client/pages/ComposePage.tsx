@@ -635,7 +635,7 @@ export function ComposePage({
 
       <div className="grid gap-6 lg:grid-cols-12 items-start">
         {/* LEFT WORKBENCH */}
-        <div className="lg:col-span-7 xl:col-span-8 space-y-5">
+        <div className="min-w-0 lg:col-span-7 xl:col-span-8 space-y-5">
           {/* 1. R2 Multipart Dropzone */}
           <div className="studio-card p-5 space-y-4">
             <input
@@ -777,13 +777,13 @@ export function ComposePage({
             )}
 
             {/* Folder & Keep strip */}
-            <div className="flex flex-wrap items-center gap-3 pt-2 border-t border-border text-xs">
-              <div className="flex items-center gap-2">
-                <span className="text-ink-muted">Library folder:</span>
+            <div className="flex flex-col sm:flex-row sm:items-center gap-3 pt-2 border-t border-border text-xs">
+              <div className="flex items-center gap-2 min-w-0">
+                <span className="text-ink-muted shrink-0">Library folder:</span>
                 <select
                   value={folderId}
                   onChange={(e) => setFolderId(e.target.value)}
-                  className="studio-input py-1 px-2 text-xs w-44"
+                  className="studio-input py-1 px-2 text-xs flex-1 sm:w-44"
                 >
                   <option value="">Unfiled</option>
                   {folders.map((f) => (
@@ -793,17 +793,17 @@ export function ComposePage({
                   ))}
                 </select>
               </div>
-              <label className="inline-flex items-center gap-1.5 text-ink-secondary cursor-pointer ml-auto">
+              <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer sm:ml-auto">
                 <input type="checkbox" checked={keepVideo} onChange={(e) => setKeepVideo(e.target.checked)} className="accent-accent" />
-                <Pin className="h-3 w-3" />
-                Keep in R2 (never auto-delete)
+                <Pin className="h-3 w-3 shrink-0" />
+                <span>Keep in R2 (never auto-delete)</span>
               </label>
             </div>
           </div>
 
           {/* 2. Metadata Workbench Tabs */}
           <div className="studio-card overflow-hidden">
-            <div className="flex items-center gap-1 overflow-x-auto border-b border-border bg-surface-elevated px-3 py-2">
+            <div className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-border bg-surface-elevated px-2.5 sm:px-3 py-2">
               <button
                 type="button"
                 onClick={() => setActiveTab("common")}
@@ -858,11 +858,11 @@ export function ComposePage({
                   </div>
 
                   <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <label htmlFor="common-caption" className="studio-label">
                         Caption / description
                       </label>
-                      <div className="flex items-center gap-3">
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <button
                           type="button"
                           onClick={() => setShowAiModal(true)}
@@ -887,7 +887,7 @@ export function ComposePage({
                   </div>
 
                   <div className="space-y-2">
-                    <div className="flex items-center justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <label htmlFor="hashtag-input" className="studio-label flex items-center gap-1.5">
                         <Hash className="h-3 w-3" />
                         Hashtags
@@ -909,7 +909,7 @@ export function ComposePage({
                           }
                         }}
                         placeholder="Type tags like filmmaking shorts and press Enter"
-                        className="studio-input"
+                        className="studio-input min-w-0 flex-1"
                       />
                       <button type="button" onClick={addHashtagsFromInput} className="studio-btn-secondary shrink-0 text-xs">
                         Add
@@ -1213,7 +1213,7 @@ export function ComposePage({
         </div>
 
         {/* RIGHT STICKY COLUMN */}
-        <div className="lg:col-span-5 xl:col-span-4 space-y-4 lg:sticky lg:top-6 lg:max-h-[calc(100vh-3rem)] lg:overflow-y-auto lg:pr-0.5">
+        <div className="min-w-0 lg:col-span-5 xl:col-span-4 space-y-4 lg:sticky lg:top-6 lg:max-h-[calc(100vh-3rem)] lg:overflow-y-auto lg:pr-0.5">
           <PlatformPreviewCard
             activePlatform={previewPlatform}
             onSelectPlatform={setPreviewPlatform}
@@ -1335,25 +1335,25 @@ export function ComposePage({
         </div>
       </div>
 
-      {/* FINAL REVIEW MODAL */}
+      {/* FINAL REVIEW MODAL (bottom sheet on phones) */}
       {showReview && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4">
-          <div className="studio-card flex max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden">
-            <div className="flex items-center justify-between border-b border-border px-5 py-4">
-              <div>
-                <h2 className="text-base font-semibold text-ink">Review exact text before {scheduleMode === "schedule" ? "scheduling" : "publishing"}</h2>
+        <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4">
+          <div className="studio-card flex max-h-[92dvh] sm:max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl rounded-b-none sm:rounded-xl">
+            <div className="flex items-center justify-between gap-2 border-b border-border px-4 sm:px-5 py-3.5 sm:py-4">
+              <div className="min-w-0">
+                <h2 className="text-sm sm:text-base font-semibold text-ink">Review exact text before {scheduleMode === "schedule" ? "scheduling" : "publishing"}</h2>
                 <p className="text-xs text-ink-secondary">
                   {scheduleMode === "schedule" && scheduleLocal
                     ? `Scheduled for ${new Date(scheduleLocal).toLocaleString()} (${localTz}).`
                     : "Confirm titles, captions, AI labels, and privacy settings — API labels often can't be edited later."}
                 </p>
               </div>
-              <button type="button" onClick={() => setShowReview(false)} className="studio-btn-ghost p-1">
+              <button type="button" onClick={() => setShowReview(false)} className="studio-btn-ghost p-2 shrink-0" aria-label="Close review">
                 <X className="h-4 w-4" />
               </button>
             </div>
 
-            <div className="flex-1 overflow-y-auto p-5 space-y-4">
+            <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
               {readyAccounts.map((acc) => {
                 const p = acc.platform;
                 const title = p === "youtube" ? ytMeta.title : p === "facebook" ? fbMeta.title : null;
@@ -1361,13 +1361,13 @@ export function ComposePage({
                 const effectiveAi = acc.defaultAiGenerated || aiGenerated;
 
                 return (
-                  <div key={acc.id} className="rounded-xl border border-border bg-surface-elevated p-4 space-y-2">
+                  <div key={acc.id} className="rounded-xl border border-border bg-surface-elevated p-3.5 sm:p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink">
                         <PlatformIcon platform={p} className="h-4 w-4" />
                         {PLATFORM_LABELS[p]} · <span className="font-normal text-ink-secondary">{acc.name}</span>
                       </span>
-                      <div className="flex items-center gap-1.5 text-[11px] font-mono">
+                      <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
                         <span className={`rounded px-1.5 py-0.5 border ${effectiveAi ? "border-amber-500/30 bg-amber-500/10 text-amber-400" : "border-border bg-canvas text-ink-muted"}`}>
                           AI: {effectiveAi ? (acc.defaultAiGenerated ? "ON (account default)" : "ON") : "OFF"}
                         </span>
@@ -1379,7 +1379,7 @@ export function ComposePage({
                         )}
                       </div>
                     </div>
-                    {title && <p className="text-xs font-semibold text-ink">{title}</p>}
+                    {title && <p className="text-xs font-semibold text-ink break-words">{title}</p>}
                     <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-surface p-2.5 text-xs text-ink-secondary font-sans">
                       {body || "(empty)"}
                     </pre>
@@ -1388,7 +1388,7 @@ export function ComposePage({
               })}
             </div>
 
-            <div className="flex items-center justify-end gap-2 border-t border-border px-5 py-3.5 bg-surface-elevated">
+            <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 border-t border-border px-4 sm:px-5 py-3.5 bg-surface-elevated safe-pb">
               <button type="button" onClick={() => setShowReview(false)} className="studio-btn-secondary text-xs">
                 Back to edit
               </button>

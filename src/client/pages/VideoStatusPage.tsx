@@ -165,11 +165,11 @@ export function VideoStatusPage({
             <PlatformIcon platform="youtube" className="h-5 w-5 opacity-40" />
           )}
         </div>
-        <div className="flex-1 min-w-0 space-y-1.5">
-          <h1 className="text-xl font-semibold tracking-tight text-ink truncate">
+        <div className="flex-1 min-w-0 space-y-1.5 w-full">
+          <h1 className="text-lg sm:text-xl font-semibold tracking-tight text-ink break-words">
             {video.title || video.originalFilename}
           </h1>
-          <div className="flex flex-wrap gap-x-4 gap-y-1 font-mono text-xs text-ink-secondary">
+          <div className="flex flex-wrap gap-x-3 sm:gap-x-4 gap-y-1 font-mono text-xs text-ink-secondary">
             <span>{formatBytes(video.sizeBytes)}</span>
             <span>{formatDuration(video.durationSec)}</span>
             {video.width && video.height && (
@@ -180,17 +180,19 @@ export function VideoStatusPage({
             {video.videoCodec && <span>{video.videoCodec.toUpperCase()}</span>}
             {video.audioCodec && <span>{video.audioCodec.toUpperCase()}</span>}
           </div>
-          <div className="flex items-center gap-2 text-[11px] text-ink-muted">
-            <HardDrive className="h-3 w-3" />
-            {video.r2DeletedAt
-              ? `R2 media cleaned up on ${new Date(video.r2DeletedAt).toLocaleDateString()}`
-              : video.cleanupEligibleAt
-              ? `All posts done — R2 media auto-deletes after ${new Date(video.cleanupEligibleAt).toLocaleDateString()}`
-              : "R2 media retained until all posts finish successfully"}
+          <div className="flex items-start gap-2 text-[11px] text-ink-muted">
+            <HardDrive className="h-3 w-3 shrink-0 mt-0.5" />
+            <span>
+              {video.r2DeletedAt
+                ? `R2 media cleaned up on ${new Date(video.r2DeletedAt).toLocaleDateString()}`
+                : video.cleanupEligibleAt
+                ? `All posts done — R2 media auto-deletes after ${new Date(video.cleanupEligibleAt).toLocaleDateString()}`
+                : "R2 media retained until all posts finish successfully"}
+            </span>
           </div>
         </div>
         {video.downloadUrl && (
-          <a href={video.downloadUrl} className="studio-btn-secondary text-xs shrink-0">
+          <a href={video.downloadUrl} className="studio-btn-secondary text-xs shrink-0 w-full sm:w-auto">
             <Download className="h-3.5 w-3.5" />
             Download video
           </a>
