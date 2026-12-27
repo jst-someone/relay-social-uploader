@@ -484,7 +484,7 @@ export function ComposePage({
   const uploadCoverBlob = async (blob: Blob, previewUrl: string, contentType: string) => {
     setCoverPreviewUrl(previewUrl);
     if (!upload.videoId) {
-      notify("Frame selected — upload your video to save the cover to R2.", "info");
+      notify("Frame selected — upload your video to save the cover to Backblaze B2.", "info");
       return;
     }
     setUploadingCover(true);
@@ -497,7 +497,7 @@ export function ComposePage({
       });
       if (!putRes.ok) throw new Error(`Cover upload failed (${putRes.status})`);
       setCoverKey(key);
-      notify("Custom cover uploaded to R2.", "success");
+      notify("Custom cover uploaded to Backblaze B2.", "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Cover upload failed.", "error");
     } finally {
@@ -620,7 +620,7 @@ export function ComposePage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink">New Upload</h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            Upload once to R2, fine-tune each platform, review exact final text, and publish or schedule.
+            Upload once to Backblaze B2, fine-tune each platform, review exact final text, and publish or schedule.
           </p>
         </div>
         <button
@@ -636,7 +636,7 @@ export function ComposePage({
       <div className="grid gap-6 lg:grid-cols-12 items-start">
         {/* LEFT WORKBENCH */}
         <div className="min-w-0 lg:col-span-7 xl:col-span-8 space-y-5">
-          {/* 1. R2 Multipart Dropzone */}
+          {/* 1. Backblaze B2 Multipart Dropzone */}
           <div className="studio-card p-5 space-y-4">
             <input
               ref={fileInputRef}
@@ -675,7 +675,7 @@ export function ComposePage({
                 </div>
                 <p className="text-sm font-medium text-ink">Drop your video here, or click to browse</p>
                 <p className="mt-1 text-xs text-ink-muted">
-                  Direct multipart upload to private Cloudflare R2 (200 MB+ supported, duplicate hash check included)
+                  Direct multipart upload to private Backblaze B2 (200 MB+ supported, duplicate hash check included)
                 </p>
               </div>
             ) : (
@@ -693,7 +693,7 @@ export function ComposePage({
                         {upload.phase === "uploading" && upload.speedBps > 0 && ` · ${formatBytes(upload.speedBps)}/s`}
                         {upload.phase === "uploading" && etaSec !== null && ` · ETA ${etaSec}s`}
                         {upload.phase === "probing" && " · Running server FFprobe inspection..."}
-                        {upload.phase === "ready" && " · Stored privately in R2"}
+                        {upload.phase === "ready" && " · Stored privately in B2"}
                       </p>
                     </div>
                   </div>
@@ -796,7 +796,7 @@ export function ComposePage({
               <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer sm:ml-auto">
                 <input type="checkbox" checked={keepVideo} onChange={(e) => setKeepVideo(e.target.checked)} className="accent-accent" />
                 <Pin className="h-3 w-3 shrink-0" />
-                <span>Keep in R2 (never auto-delete)</span>
+                <span>Keep in B2 (never auto-delete)</span>
               </label>
             </div>
           </div>

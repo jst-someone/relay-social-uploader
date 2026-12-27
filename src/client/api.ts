@@ -328,7 +328,7 @@ export function uploadChunkWithProgress(
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
         if (!etag) {
-          reject(new Error('R2 did not expose the ETag header. Enable ExposeHeaders: ["ETag"] in your R2 CORS policy.'));
+          reject(new Error('Backblaze B2 did not expose the ETag header. Include "exposeHeaders": ["etag"] in your B2 CORS rules.'));
           return;
         }
         resolve(etag);
@@ -336,7 +336,7 @@ export function uploadChunkWithProgress(
         reject(new Error(`Part upload failed with HTTP ${xhr.status}`));
       }
     };
-    xhr.onerror = () => reject(new Error("Network error while uploading video chunk to R2."));
+    xhr.onerror = () => reject(new Error("Network error while uploading video chunk to Backblaze B2."));
     xhr.onabort = () => reject(new DOMException("Upload aborted", "AbortError"));
     xhr.send(chunk);
   });

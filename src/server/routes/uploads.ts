@@ -41,7 +41,7 @@ function safeExt(filename: string): string {
 uploadsRouter.post("/", async (req, res) => {
   if (!isR2Configured()) {
     res.status(503).json({
-      error: "Cloudflare R2 is not configured. Set R2_* environment variables first."
+      error: "Backblaze B2 is not configured. Set B2_ENDPOINT, B2_REGION, B2_KEY_ID, B2_APP_KEY, and B2_BUCKET environment variables first."
     });
     return;
   }
@@ -169,7 +169,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
   const meta = await headObject(row.storage_key);
   const actualSize = meta.sizeBytes || Number(row.size_bytes);
 
-  // Server-side FFprobe validation streaming straight from R2 presigned GET URL
+  // Server-side FFprobe validation streaming straight from Backblaze B2 presigned GET URL
   let probeInfo = {
     durationSec: null as number | null,
     width: null as number | null,

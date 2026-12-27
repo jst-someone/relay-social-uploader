@@ -1,13 +1,13 @@
 # Relay Studio — Personal Multi-Platform Video Uploader
 
-A single-owner personal web studio to upload a video **once** (direct multipart to private Cloudflare R2), inspect it with FFprobe, review the exact final text and compliance flags per platform, and publish to **YouTube**, **Instagram Reels**, **Facebook Page Reels**, and **TikTok (Draft Mode)**.
+A single-owner personal web studio to upload a video **once** (direct multipart to private Backblaze B2), inspect it with FFprobe, review the exact final text and compliance flags per platform, and publish to **YouTube**, **Instagram Reels**, **Facebook Page Reels**, and **TikTok (Draft Mode)**.
 
 ---
 
 ## Architecture
 
 ```text
-Browser ──► POST /api/uploads (presigned multipart URLs) ──► Cloudflare R2 (private)
+Browser ──► POST /api/uploads (presigned multipart URLs) ──► Backblaze B2 (private, S3-compatible)
 Browser ──► POST /api/videos/:id/publish ──► Postgres (platform_posts)
 In-process single-concurrency runner (FOR UPDATE SKIP LOCKED) ──► YouTube | Instagram | Facebook | TikTok
 Browser polls GET /api/videos/:id every 5 s (keeps Render free awake)
@@ -15,7 +15,7 @@ Browser polls GET /api/videos/:id every 5 s (keeps Render free awake)
 
 - **Backend & Frontend in one service:** Node.js + TypeScript, Express, React + Vite + Tailwind CSS.
 - **Database:** PostgreSQL on Supabase or Neon (*do not use Render free Postgres — it expires after 30 days*).
-- **Storage:** Private Cloudflare R2 bucket (zero egress fees). Files auto-delete `R2_CLEANUP_DAYS` (default `7`) days after **all** platform posts succeed. Files with `failed`, `needs_check`, or `scheduled` posts are kept.
+- **Storage:** Private Backblaze B2 bucket via its S3-compatible API (10 GB free tier). Files auto-delete `B2_CLEANUP_DAYS` (default `7`) days after **all** platform posts succeed when auto-cleanup is enabled. Files with `failed`, `needs_check`, `scheduled`, or `Keep` status are never deleted.
 - **Security:** Single owner (`ADMIN_EMAIL` + `ADMIN_PASSWORD_HASH` via Argon2id), HTTP-only Postgres-backed session cookie, rate-limited login, AES-256-GCM encrypted OAuth tokens (`TOKEN_ENC_KEY`), CSRF-verified `state` (+ PKCE for TikTok).
 
 ---
@@ -54,7 +54,7 @@ Browser polls GET /api/videos/:id every 5 s (keeps Render free awake)
    npm start
    ```
 
-> **UI-only preview (no DB/R2/OAuth needed):** Run `npm run preview:demo` to click through the full studio UI with mocked data at `http://localhost:4173`.
+> **UI-only preview (no DB/B2/OAuth needed):** Run `npm run preview:demo` to click through the full studio UI with mocked data at `http://localhost:4173`.
 
 ---
 
@@ -69,22 +69,33 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 {APP_URL}/api/oauth/tiktok/callback
 ```
 
-### 1. Cloudflare R2 (Private Bucket + CORS)
-1. Create a private R2 bucket (e.g., `social-uploader-media`).
-2. Create an R2 API Token with **Object Read & Write** scoped to that bucket.
-3. Configure **CORS Policy** on the bucket so browser multipart uploads can read `ETag`:
+### 1. Backblaze B2 (Private Bucket + S3 Key + Lifecycle + CORS)
+1. Create a **Private** bucket in Backblaze B2 (e.g. `social-uploader-media`).
+2. Copy the bucket's **Endpoint** from the bucket card (format: `s3.<region>.backblazeb2.com`, e.g. `s3.us-west-004.backblazeb2.com`). Set:
+   - `B2_ENDPOINT=https://s3.us-west-004.backblazeb2.com`
+   - `B2_REGION=us-west-004` *(must match the bucket region — do not use `auto`)*
+   - `B2_BUCKET=social-uploader-media`
+3. Under **Application Keys → Add a New Application Key**, create a **non-master** key scoped to that bucket with **Read and Write** access *(the master key does not work with the S3-compatible API)*. Set:
+   - `B2_KEY_ID` = `keyID`
+   - `B2_APP_KEY` = `applicationKey`
+4. Open **Bucket Settings → Lifecycle Settings** and choose **Keep only the last version of the file** (so deleted videos do not stay hidden and consume your 10 GB free tier).
+5. Configure **CORS Rules** on the bucket (via the B2 web UI under **Bucket Settings → CORS Rules**, or the `b2` CLI) so direct browser multipart uploads work and expose `ETag`:
    ```json
    [
      {
-       "AllowedOrigins": ["https://your-app.onrender.com", "http://localhost:5173"],
-       "AllowedMethods": ["GET", "PUT", "HEAD"],
-       "AllowedHeaders": ["*"],
-       "ExposeHeaders": ["ETag"],
-       "MaxAgeSeconds": 3600
+       "corsRuleName": "relay-studio-s3-uploads",
+       "allowedOrigins": [
+         "https://your-app.onrender.com",
+         "http://localhost:5173"
+       ],
+       "allowedHeaders": ["*"],
+       "allowedOperations": ["s3_put", "s3_get", "s3_head"],
+       "exposeHeaders": ["etag"],
+       "maxAgeSeconds": 3600
      }
    ]
    ```
-4. Set `R2_ACCOUNT_ID`, `R2_ACCESS_KEY_ID`, `R2_SECRET_ACCESS_KEY`, `R2_BUCKET`.
+   *(If you configure CORS in the B2 web UI toggle mode instead of JSON, allow both **S3** and your app origin, and ensure `ETag` is exposed.)*
 
 ### 2. YouTube (Google Cloud Console)
 1. Create a Google Cloud project and enable **YouTube Data API v3**.
@@ -135,7 +146,7 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
    - **Health Check Path:** `/healthz`
 3. Add all variables from `.env.example`.
 4. Migrations run automatically on startup.
-5. *(Optional for scheduled Instagram posts & R2 cleanup)* Point a free cron service (e.g. cron-job.org or GitHub Actions) at:
+5. *(Optional for scheduled Instagram posts & B2 cleanup)* Point a free cron service (e.g. cron-job.org or GitHub Actions) at:
    `POST {APP_URL}/internal/tick` with header `x-cron-secret: {CRON_SECRET}`.
 
 ---
@@ -160,7 +171,7 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 
 ## Milestone Acceptance Checklist
 
-1. **Foundation:** Login, Postgres migrations (`001_initial.sql`, `002_v2_features.sql`), 200 MB R2 multipart upload, FFprobe validation, Compose form.
+1. **Foundation:** Login, Postgres migrations (`001_initial.sql`, `002_v2_features.sql`), 200 MB Backblaze B2 multipart upload, FFprobe validation, Compose form.
 2. **YouTube:** Title, description, tags, AI flag, and privacy match in YouTube Studio; resumable upload continues after server restart.
 3. **Instagram & Facebook:** Publish one Reel each; AI label visible; retrying `needs_check` does not duplicate posts.
 4. **TikTok Draft:** Draft appears in TikTok mobile inbox; Copy caption + checklist works.

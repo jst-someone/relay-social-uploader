@@ -4,7 +4,7 @@ import { recordLog } from "../logger.js";
 import { deleteObject, isR2Configured } from "../storage.js";
 
 /**
- * Optional R2 cleanup respecting app_settings.autoCleanupEnabled and
+ * Optional Backblaze B2 cleanup respecting app_settings.autoCleanupEnabled and
  * app_settings.autoCleanupDays. NEVER deletes videos marked keep = TRUE or
  * videos with any pending, scheduled, paused, failed, or needs_check posts.
  */
@@ -61,12 +61,12 @@ export async function runR2Cleanup(): Promise<number> {
         [row.id]
       );
       cleaned++;
-      await recordLog("info", "cleanup", `Auto-cleaned R2 media for video ${row.id}.`);
+      await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${row.id}.`);
     } catch (err) {
       await recordLog(
         "error",
         "cleanup",
-        `Failed to delete R2 objects for video ${row.id}: ${err instanceof Error ? err.message : err}`
+        `Failed to delete Backblaze B2 objects for video ${row.id}: ${err instanceof Error ? err.message : err}`
       );
     }
   }

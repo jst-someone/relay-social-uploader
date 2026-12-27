@@ -14,10 +14,11 @@ export interface AppConfig {
   cronSecret: string;
   adminEmail: string;
   adminPasswordHash: string;
-  r2: {
-    accountId: string;
-    accessKeyId: string;
-    secretAccessKey: string;
+  b2: {
+    endpoint: string;
+    region: string;
+    keyId: string;
+    appKey: string;
     bucket: string;
   };
   google: {
@@ -52,9 +53,25 @@ function cleanUrl(raw: string): string {
   return raw.replace(/\/+$/, "");
 }
 
+export function normalizeB2Endpoint(raw: string): string {
+  const trimmed = cleanUrl(raw.trim());
+  if (!trimmed) return "";
+  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  return `https://${trimmed}`;
+}
+
+export function deriveB2Region(endpoint: string, explicitRegion: string): string {
+  const region = explicitRegion.trim();
+  if (region) return region;
+  const match = endpoint.match(/s3\.([a-z0-9-]+)\.backblazeb2\.com/i);
+  return match ? match[1].toLowerCase() : "";
+}
+
 export function loadConfig(): AppConfig {
   const nodeEnv = process.env.NODE_ENV || "development";
   const appUrl = cleanUrl(process.env.APP_URL || "http://localhost:3000");
+  const b2Endpoint = normalizeB2Endpoint(process.env.B2_ENDPOINT || "");
+  const b2Region = deriveB2Region(b2Endpoint, process.env.B2_REGION || "");
 
   return {
     appUrl,
@@ -68,11 +85,12 @@ export function loadConfig(): AppConfig {
     cronSecret: process.env.CRON_SECRET || "",
     adminEmail: (process.env.ADMIN_EMAIL || "").trim().toLowerCase(),
     adminPasswordHash: process.env.ADMIN_PASSWORD_HASH || "",
-    r2: {
-      accountId: process.env.R2_ACCOUNT_ID || "",
-      accessKeyId: process.env.R2_ACCESS_KEY_ID || "",
-      secretAccessKey: process.env.R2_SECRET_ACCESS_KEY || "",
-      bucket: process.env.R2_BUCKET || ""
+    b2: {
+      endpoint: b2Endpoint,
+      region: b2Region,
+      keyId: (process.env.B2_KEY_ID || "").trim(),
+      appKey: (process.env.B2_APP_KEY || "").trim(),
+      bucket: (process.env.B2_BUCKET || "").trim()
     },
     google: {
       clientId: process.env.GOOGLE_CLIENT_ID || "",
@@ -99,7 +117,7 @@ export function loadConfig(): AppConfig {
       baseUrl: cleanUrl(process.env.LLM_BASE_URL || "")
     },
     enableAnalyticsScopes: process.env.ENABLE_ANALYTICS_SCOPES === "true",
-    r2CleanupDays: Math.max(1, Number(process.env.R2_CLEANUP_DAYS || 7))
+    r2CleanupDays: Math.max(1, Number(process.env.B2_CLEANUP_DAYS || process.env.R2_CLEANUP_DAYS || 7))
   };
 }
 

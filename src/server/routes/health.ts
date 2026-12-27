@@ -1,16 +1,18 @@
 import { Router } from "express";
 import { query } from "../db.js";
-import { isR2Configured } from "../storage.js";
+import { isB2Configured } from "../storage.js";
 
 export const healthRouter = Router();
 
 healthRouter.get("/healthz", async (_req, res) => {
   try {
     await query("SELECT 1");
+    const storageReady = isB2Configured();
     res.json({
       ok: true,
       db: "ok",
-      r2Configured: isR2Configured(),
+      b2Configured: storageReady,
+      r2Configured: storageReady,
       uptimeSec: Math.round(process.uptime())
     });
   } catch {

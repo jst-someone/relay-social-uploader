@@ -17,47 +17,57 @@ export const DEFAULT_PART_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB parts (support
 
 let clientInstance: S3Client | null = null;
 
-export function isR2Configured(): boolean {
+export function isB2Configured(): boolean {
   return Boolean(
-    config.r2.accountId &&
-      config.r2.accessKeyId &&
-      config.r2.secretAccessKey &&
-      config.r2.bucket
+    config.b2.endpoint &&
+      config.b2.region &&
+      config.b2.keyId &&
+      config.b2.appKey &&
+      config.b2.bucket
   );
 }
 
-export function getR2Client(): S3Client {
+// Backward-compatible alias for existing internal callers
+export const isR2Configured = isB2Configured;
+
+export function getB2Client(): S3Client {
   if (!clientInstance) {
-    if (!isR2Configured()) {
+    if (!isB2Configured()) {
       throw new Error(
-        "Cloudflare R2 is not configured. Set R2_ACCOUNT_ID, R2_ACCESS_KEY_ID, R2_SECRET_ACCESS_KEY, and R2_BUCKET."
+        "Backblaze B2 is not configured. Set B2_ENDPOINT, B2_REGION, B2_KEY_ID, B2_APP_KEY, and B2_BUCKET."
       );
     }
     clientInstance = new S3Client({
-      region: "auto",
-      endpoint: `https://${config.r2.accountId}.r2.cloudflarestorage.com`,
+      region: config.b2.region,
+      endpoint: config.b2.endpoint,
+      // AWS SDK v3 defaults to CRC32 checksum query params that break presigned multipart uploads on Backblaze B2.
+      requestChecksumCalculation: "WHEN_REQUIRED",
+      responseChecksumValidation: "WHEN_REQUIRED",
       credentials: {
-        accessKeyId: config.r2.accessKeyId,
-        secretAccessKey: config.r2.secretAccessKey
+        accessKeyId: config.b2.keyId,
+        secretAccessKey: config.b2.appKey
       }
     });
   }
   return clientInstance;
 }
 
+// Backward-compatible alias for existing internal callers
+export const getR2Client = getB2Client;
+
 export async function createMultipartUpload(
   key: string,
   contentType: string
 ): Promise<string> {
-  const res = await getR2Client().send(
+  const res = await getB2Client().send(
     new CreateMultipartUploadCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key,
       ContentType: contentType
     })
   );
   if (!res.UploadId) {
-    throw new Error("R2 did not return an UploadId.");
+    throw new Error("Backblaze B2 did not return an UploadId.");
   }
   return res.UploadId;
 }
@@ -68,11 +78,11 @@ export async function signMultipartPartUrls(
   partNumbers: number[],
   expiresInSec = 3600
 ): Promise<Array<{ partNumber: number; url: string }>> {
-  const client = getR2Client();
+  const client = getB2Client();
   const signed = await Promise.all(
     partNumbers.map(async (partNumber) => {
       const cmd = new UploadPartCommand({
-        Bucket: config.r2.bucket,
+        Bucket: config.b2.bucket,
         Key: key,
         UploadId: uploadId,
         PartNumber: partNumber
@@ -96,9 +106,9 @@ export async function completeMultipartUpload(
       ETag: p.etag.replace(/^"+|"+$/g, "").length > 0 ? `"${p.etag.replace(/^"+|"+$/g, "")}"` : p.etag
     }));
 
-  await getR2Client().send(
+  await getB2Client().send(
     new CompleteMultipartUploadCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key,
       UploadId: uploadId,
       MultipartUpload: { Parts: sorted }
@@ -107,9 +117,9 @@ export async function completeMultipartUpload(
 }
 
 export async function abortMultipartUpload(key: string, uploadId: string): Promise<void> {
-  await getR2Client().send(
+  await getB2Client().send(
     new AbortMultipartUploadCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key,
       UploadId: uploadId
     })
@@ -119,9 +129,9 @@ export async function abortMultipartUpload(key: string, uploadId: string): Promi
 export async function headObject(
   key: string
 ): Promise<{ sizeBytes: number; contentType: string | null }> {
-  const res = await getR2Client().send(
+  const res = await getB2Client().send(
     new HeadObjectCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key
     })
   );
@@ -137,13 +147,13 @@ export async function getPresignedGetUrl(
   downloadFilename?: string
 ): Promise<string> {
   const cmd = new GetObjectCommand({
-    Bucket: config.r2.bucket,
+    Bucket: config.b2.bucket,
     Key: key,
     ...(downloadFilename
       ? { ResponseContentDisposition: `attachment; filename="${downloadFilename.replace(/"/g, "")}"` }
       : {})
   });
-  return getSignedUrl(getR2Client(), cmd, { expiresIn: expiresInSec });
+  return getSignedUrl(getB2Client(), cmd, { expiresIn: expiresInSec });
 }
 
 export async function getObjectRangeStream(
@@ -151,15 +161,15 @@ export async function getObjectRangeStream(
   start: number,
   endInclusive: number
 ): Promise<{ stream: Readable; contentLength: number }> {
-  const res = await getR2Client().send(
+  const res = await getB2Client().send(
     new GetObjectCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key,
       Range: `bytes=${start}-${endInclusive}`
     })
   );
   if (!res.Body) {
-    throw new Error(`R2 returned empty body for range ${start}-${endInclusive}`);
+    throw new Error(`Backblaze B2 returned empty body for range ${start}-${endInclusive}`);
   }
   return {
     stream: res.Body as Readable,
@@ -168,14 +178,14 @@ export async function getObjectRangeStream(
 }
 
 export async function getObjectBuffer(key: string): Promise<Buffer> {
-  const res = await getR2Client().send(
+  const res = await getB2Client().send(
     new GetObjectCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key
     })
   );
   if (!res.Body) {
-    throw new Error(`R2 returned empty body for key ${key}`);
+    throw new Error(`Backblaze B2 returned empty body for key ${key}`);
   }
   const bytes = await res.Body.transformToByteArray();
   return Buffer.from(bytes);
@@ -187,17 +197,17 @@ export async function getPresignedPutUrl(
   expiresInSec = 900
 ): Promise<string> {
   const cmd = new PutObjectCommand({
-    Bucket: config.r2.bucket,
+    Bucket: config.b2.bucket,
     Key: key,
     ContentType: contentType
   });
-  return getSignedUrl(getR2Client(), cmd, { expiresIn: expiresInSec });
+  return getSignedUrl(getB2Client(), cmd, { expiresIn: expiresInSec });
 }
 
 export async function deleteObject(key: string): Promise<void> {
-  await getR2Client().send(
+  await getB2Client().send(
     new DeleteObjectCommand({
-      Bucket: config.r2.bucket,
+      Bucket: config.b2.bucket,
       Key: key
     })
   );

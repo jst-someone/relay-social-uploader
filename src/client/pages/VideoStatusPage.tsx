@@ -184,10 +184,10 @@ export function VideoStatusPage({
             <HardDrive className="h-3 w-3 shrink-0 mt-0.5" />
             <span>
               {video.r2DeletedAt
-                ? `R2 media cleaned up on ${new Date(video.r2DeletedAt).toLocaleDateString()}`
+                ? `B2 media cleaned up on ${new Date(video.r2DeletedAt).toLocaleDateString()}`
                 : video.cleanupEligibleAt
-                ? `All posts done — R2 media auto-deletes after ${new Date(video.cleanupEligibleAt).toLocaleDateString()}`
-                : "R2 media retained until all posts finish successfully"}
+                ? `All posts done — B2 media auto-deletes after ${new Date(video.cleanupEligibleAt).toLocaleDateString()}`
+                : "B2 media retained until all posts finish successfully"}
             </span>
           </div>
         </div>

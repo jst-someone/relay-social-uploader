@@ -82,7 +82,7 @@ libraryRouter.delete("/folders/:id", async (req, res) => {
   res.json({ ok: true });
 });
 
-// Storage monitor & R2 budget
+// Storage monitor & Backblaze B2 budget
 libraryRouter.get("/storage", async (_req, res) => {
   const stats = await query<{
     total_bytes: string;

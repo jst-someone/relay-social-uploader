@@ -68,7 +68,7 @@ export function HistoryPage({
   }, [videos, search, filter]);
 
   const handleDelete = async (v: VideoDTO) => {
-    if (!confirm(`Delete "${v.title || v.originalFilename}" from history and remove its R2 media?`)) {
+    if (!confirm(`Delete "${v.title || v.originalFilename}" from history and remove its B2 media?`)) {
       return;
     }
     setDeletingId(v.id);
@@ -89,8 +89,8 @@ export function HistoryPage({
       return `Auto-cleans ${new Date(v.cleanupEligibleAt).toLocaleDateString()}`;
     }
     const hasRisk = v.posts.some((p) => p.status === "failed" || p.status === "needs_check" || p.status === "scheduled");
-    if (hasRisk) return "Kept in R2 (pending/failed)";
-    return "Stored in R2";
+    if (hasRisk) return "Kept in B2 (pending/failed)";
+    return "Stored in B2";
   };
 
   return (
@@ -99,7 +99,7 @@ export function HistoryPage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink">History</h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            Every uploaded video, its per-platform publish status, and R2 storage retention.
+            Every uploaded video, its per-platform publish status, and Backblaze B2 storage retention.
           </p>
         </div>
         <div className="flex items-center gap-2">

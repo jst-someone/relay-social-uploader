@@ -83,7 +83,7 @@ export function SettingsPage() {
       <div>
         <h1 className="text-2xl font-semibold tracking-tight text-ink">Settings</h1>
         <p className="mt-1 text-sm text-ink-secondary">
-          Timezone, R2 storage cleanup policy, browser alerts, token-free backups, and sanitized logs.
+          Timezone, Backblaze B2 storage cleanup policy, browser alerts, token-free backups, and sanitized logs.
         </p>
       </div>
 
@@ -102,7 +102,7 @@ export function SettingsPage() {
             />
           </div>
           <div className="space-y-1.5">
-            <label className="studio-label">R2 storage budget (GB)</label>
+            <label className="studio-label">Backblaze B2 storage budget (GB)</label>
             <input
               type="number"
               min={1}
@@ -123,7 +123,7 @@ export function SettingsPage() {
               className="mt-0.5 accent-accent"
             />
             <div>
-              <p className="font-medium text-ink">Optional R2 auto-cleanup</p>
+              <p className="font-medium text-ink">Optional Backblaze B2 auto-cleanup</p>
               <p className="text-[11px] text-ink-muted">
                 Deletes completed files after {settings.autoCleanupDays}d. Never deletes videos marked <strong>Keep</strong>.
               </p>

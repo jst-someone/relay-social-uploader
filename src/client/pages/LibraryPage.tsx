@@ -175,7 +175,7 @@ export function LibraryPage({
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink">Media Library</h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            Organize videos in library folders, bulk upload to R2, protect files with Keep, and feed automation rules.
+            Organize videos in library folders, bulk upload to Backblaze B2, protect files with Keep, and feed automation rules.
           </p>
         </div>
         <div>
@@ -206,7 +206,7 @@ export function LibraryPage({
         <div className="studio-card p-4 flex flex-col sm:flex-row sm:items-center gap-4">
           <div className="flex items-center gap-2.5 shrink-0">
             <HardDrive className="h-4 w-4 text-ink-secondary" />
-            <span className="text-xs font-medium text-ink">R2 Storage Budget</span>
+            <span className="text-xs font-medium text-ink">B2 Storage Budget</span>
           </div>
           <div className="flex-1 space-y-1">
             <div className="h-2 w-full rounded-full bg-surface-muted overflow-hidden">
