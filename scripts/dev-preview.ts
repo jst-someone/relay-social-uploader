@@ -287,4 +287,4 @@ const publicDir = path.resolve(process.cwd(), "dist/public");
 app.use(express.static(publicDir));
 app.get("*", (_req, res) => res.sendFile(path.join(publicDir, "index.html")));
 
-app.listen(PORT, () => console.log(`[demo-preview] Relay Studio v2 preview at http://localhost:${PORT}`));
+app.listen(PORT, "127.0.0.1", () => console.log(`[demo-preview] Relay Studio v2 preview at http://127.0.0.1:${PORT}`));

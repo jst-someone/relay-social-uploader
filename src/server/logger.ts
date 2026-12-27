@@ -6,16 +6,20 @@ const SECRET_PATTERNS = [
   /IG[A-Za-z0-9._-]{25,}/g,
   /act\.[A-Za-z0-9._-]{20,}/g,
   /rft\.[A-Za-z0-9._-]{20,}/g,
+  /AIza[0-9A-Za-z_-]{20,}/g,
+  /sk-[A-Za-z0-9_-]{20,}/g,
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /OAuth\s+[A-Za-z0-9._~+/-]+=*/gi,
-  /(access_token|refresh_token|client_secret|authorization|x-cron-secret)=([^&\s]+)/gi
+  /(postgres(?:ql)?:\/\/[^:\s/]+:)([^@\s]+)(@)/gi,
+  /(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier)=([^&\s]+)/gi
 ];
 
 export function redactSecrets(input: string): string {
   let out = input;
   for (const re of SECRET_PATTERNS) {
-    out = out.replace(re, (match, key) => {
-      if (key && match.includes("=")) return `${key}=[REDACTED]`;
+    out = out.replace(re, (match, g1, g2, g3) => {
+      if (g3 === "@" && g1 && g2) return `${g1}[REDACTED]${g3}`;
+      if (g1 && match.includes("=")) return `${g1}=[REDACTED]`;
       return "[REDACTED]";
     });
   }

@@ -103,7 +103,6 @@ export async function fetchFacebookPages(
   const initialUrl = new URL(`${graphBase()}/me/accounts`);
   initialUrl.searchParams.set("fields", "id,name,access_token,category,picture{url}");
   initialUrl.searchParams.set("limit", "100");
-  initialUrl.searchParams.set("access_token", userAccessToken);
 
   const pages: FacebookPageRecord[] = [];
   let nextUrl: string | null = initialUrl.toString();
@@ -114,7 +113,12 @@ export async function fetchFacebookPages(
       break;
     }
     pageCount++;
-    const { res, text } = await fetchTextWithTimeout(nextUrl, {}, undefined, fetchFn);
+    const { res, text } = await fetchTextWithTimeout(
+      nextUrl,
+      { headers: { Authorization: `Bearer ${userAccessToken}` } },
+      undefined,
+      fetchFn
+    );
     if (!res.ok) throw classifyHttpError(res.status, text, "FB_PAGES_FETCH_FAILED");
 
     const data = safeJsonParse<{

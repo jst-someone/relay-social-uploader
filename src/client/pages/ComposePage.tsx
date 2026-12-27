@@ -686,6 +686,15 @@ export function ComposePage({
 
             {upload.phase === "idle" ? (
               <div
+                role="button"
+                tabIndex={0}
+                aria-label="Upload video file"
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" || e.key === " ") {
+                    e.preventDefault();
+                    fileInputRef.current?.click();
+                  }
+                }}
                 onDragOver={(e) => {
                   e.preventDefault();
                   setDragOver(true);
@@ -698,7 +707,7 @@ export function ComposePage({
                   if (file) void handleFileSelected(file);
                 }}
                 onClick={() => fileInputRef.current?.click()}
-                className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-10 text-center cursor-pointer transition-colors ${
+                className={`flex flex-col items-center justify-center rounded-xl border border-dashed px-6 py-10 text-center cursor-pointer transition-colors focus:outline-none focus:ring-2 focus:ring-accent/40 ${
                   dragOver
                     ? "border-ink bg-surface-muted"
                     : "border-border-strong bg-surface-elevated hover:border-ink hover:bg-surface-muted"
@@ -993,7 +1002,9 @@ export function ComposePage({
                       setCoverPreviewUrl(null);
                       setCoverKey(null);
                       if (upload.videoId) {
-                        void api.clearCover(upload.videoId).catch(() => undefined);
+                        void api.clearCover(upload.videoId).catch((err) => {
+                          notify(err instanceof Error ? err.message : "Failed to remove saved cover.", "error");
+                        });
                       }
                     }}
                     uploading={uploadingCover}

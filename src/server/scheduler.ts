@@ -3,6 +3,7 @@ export interface SlotDefinition {
   dayOfWeek: number | null; // null = daily, 0=Sun..6=Sat
   timeOfDay: string; // HH:MM
   timezone: string;
+  platforms?: string[];
   enabled: boolean;
 }
 
@@ -16,8 +17,32 @@ const WEEKDAY_MAP: Record<string, number> = {
   Sat: 6
 };
 
+function getOffsetMsAt(utcMs: number, fmt: Intl.DateTimeFormat): number {
+  const parts = Object.fromEntries(
+    fmt.formatToParts(new Date(utcMs)).map((p) => [p.type, p.value])
+  );
+  const tzYear = Number(parts.year);
+  const tzMonth = Number(parts.month);
+  const tzDay = Number(parts.day);
+  const tzHour = Number(parts.hour === "24" ? "0" : parts.hour);
+  const tzMin = Number(parts.minute);
+  const tzSec = Number(parts.second);
+  const asUtcMs = Date.UTC(tzYear, tzMonth - 1, tzDay, tzHour, tzMin, tzSec, 0);
+  return asUtcMs - utcMs;
+}
+
+function isValidTimeZone(tz: string): boolean {
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: tz });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
 /**
- * Converts a local wall-clock date/time in an IANA timezone into a UTC Date.
+ * Converts a local wall-clock date/time in an IANA timezone into a UTC Date
+ * using a two-pass offset lookup so DST transitions resolve accurately.
  */
 export function zonedDateTimeToUtc(
   year: number,
@@ -27,9 +52,10 @@ export function zonedDateTimeToUtc(
   minute: number,
   timeZone: string
 ): Date {
-  const approxUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
+  const safeTz = isValidTimeZone(timeZone) ? timeZone : "UTC";
+  const targetUtcMs = Date.UTC(year, month - 1, day, hour, minute, 0, 0);
   const fmt = new Intl.DateTimeFormat("en-US", {
-    timeZone,
+    timeZone: safeTz,
     year: "numeric",
     month: "2-digit",
     day: "2-digit",
@@ -38,17 +64,9 @@ export function zonedDateTimeToUtc(
     second: "2-digit",
     hour12: false
   });
-  const parts = Object.fromEntries(
-    fmt.formatToParts(new Date(approxUtcMs)).map((p) => [p.type, p.value])
-  );
-  const tzYear = Number(parts.year);
-  const tzMonth = Number(parts.month);
-  const tzDay = Number(parts.day);
-  const tzHour = Number(parts.hour === "24" ? "0" : parts.hour);
-  const tzMin = Number(parts.minute);
-  const asUtcMs = Date.UTC(tzYear, tzMonth - 1, tzDay, tzHour, tzMin, 0, 0);
-  const offsetMs = asUtcMs - approxUtcMs;
-  return new Date(approxUtcMs - offsetMs);
+  const firstPassMs = targetUtcMs - getOffsetMsAt(targetUtcMs, fmt);
+  const secondPassOffset = getOffsetMsAt(firstPassMs, fmt);
+  return new Date(targetUtcMs - secondPassOffset);
 }
 
 /**
@@ -59,9 +77,21 @@ export function zonedDateTimeToUtc(
 export function findNextFreeSlotUtc(
   slots: SlotDefinition[],
   occupiedIsoTimes: string[],
-  now: Date = new Date()
+  now: Date = new Date(),
+  targetPlatforms?: string[]
 ): Date | null {
-  const active = slots.filter((s) => s.enabled && /^\d{2}:\d{2}$/.test(s.timeOfDay));
+  const active = slots.filter((s) => {
+    if (!s.enabled || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.timeOfDay)) return false;
+    if (
+      targetPlatforms &&
+      targetPlatforms.length > 0 &&
+      Array.isArray(s.platforms) &&
+      s.platforms.length > 0
+    ) {
+      return targetPlatforms.some((p) => s.platforms!.includes(p));
+    }
+    return true;
+  });
   if (active.length === 0) return null;
 
   const occupiedMs = occupiedIsoTimes.map((t) => Date.parse(t)).filter((n) => !Number.isNaN(n));
@@ -70,7 +100,7 @@ export function findNextFreeSlotUtc(
 
   for (const slot of active) {
     const [hh, mm] = slot.timeOfDay.split(":").map(Number);
-    const tz = slot.timezone || "UTC";
+    const tz = slot.timezone && isValidTimeZone(slot.timezone) ? slot.timezone : "UTC";
 
     const dayFmt = new Intl.DateTimeFormat("en-US", {
       timeZone: tz,

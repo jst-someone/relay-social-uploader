@@ -26,6 +26,7 @@ calendarRouter.get("/", async (req, res) => {
   }
 
   const where = clauses.length > 0 ? `WHERE ${clauses.join(" AND ")}` : "";
+  const orderDir = from || to ? "ASC" : "DESC";
   const result = await query<{
     id: string;
     video_id: string;
@@ -57,8 +58,8 @@ calendarRouter.get("/", async (req, res) => {
      JOIN videos v ON v.id = pp.video_id
      JOIN social_accounts sa ON sa.id = pp.social_account_id
      ${where}
-     ORDER BY COALESCE(pp.scheduled_for, pp.published_at, pp.created_at) ASC
-     LIMIT 300`,
+     ORDER BY COALESCE(pp.scheduled_for, pp.published_at, pp.created_at) ${orderDir}
+     LIMIT 500`,
     params
   );
 

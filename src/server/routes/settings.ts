@@ -120,6 +120,8 @@ settingsRouter.post("/restore", async (req, res) => {
     return;
   }
 
+  const restored = { settings: false, folders: 0, templates: 0, scheduleSlots: 0, skippedAutomationRules: Array.isArray((payload as { automationRules?: unknown[] }).automationRules) ? (payload as { automationRules: unknown[] }).automationRules.length : 0 };
+
   await withTransaction(async (client) => {
     if (payload.settings) {
       const merged = { ...DEFAULT_SETTINGS, ...payload.settings };
@@ -129,13 +131,15 @@ settingsRouter.post("/restore", async (req, res) => {
          ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
         [JSON.stringify(merged)]
       );
+      restored.settings = true;
     }
     for (const f of payload.folders ?? []) {
       if (!f.name) continue;
-      await client.query(
+      const ins = await client.query(
         `INSERT INTO folders (name, description, color) VALUES ($1, $2, $3) ON CONFLICT (name) DO NOTHING`,
         [f.name, f.description ?? null, f.color ?? "#6B7280"]
       );
+      if (ins.rowCount) restored.folders += ins.rowCount;
     }
     for (const t of payload.templates ?? []) {
       if (!t.name || !t.body) continue;
@@ -143,16 +147,18 @@ settingsRouter.post("/restore", async (req, res) => {
         `INSERT INTO templates (name, kind, platform, body, hashtags) VALUES ($1, $2, $3, $4, $5::text[])`,
         [t.name, t.kind === "ai_prompt" ? "ai_prompt" : "caption", t.platform ?? null, t.body, t.hashtags ?? []]
       );
+      restored.templates++;
     }
     for (const s of payload.scheduleSlots ?? []) {
-      if (!s.time_of_day || !/^\d{2}:\d{2}$/.test(s.time_of_day)) continue;
+      if (!s.time_of_day || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time_of_day)) continue;
       await client.query(
         `INSERT INTO schedule_slots (label, day_of_week, time_of_day, timezone, platforms, enabled)
          VALUES ($1, $2, $3, $4, $5::text[], $6)`,
         [s.label ?? null, s.day_of_week ?? null, s.time_of_day, s.timezone ?? "UTC", s.platforms ?? ["youtube", "instagram", "facebook", "tiktok"], s.enabled !== false]
       );
+      restored.scheduleSlots++;
     }
   });
 
-  res.json({ ok: true });
+  res.json({ ok: true, restored });
 });

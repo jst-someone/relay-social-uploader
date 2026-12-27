@@ -70,9 +70,10 @@ export async function runAutomationTick(): Promise<number> {
                 day_of_week: number | null;
                 time_of_day: string;
                 timezone: string;
+                platforms: string[];
                 enabled: boolean;
               }>(
-                `SELECT id, day_of_week, time_of_day, timezone, enabled
+                `SELECT id, day_of_week, time_of_day, timezone, platforms, enabled
                  FROM schedule_slots WHERE id = ANY($1::uuid[]) AND enabled = TRUE`,
                 [rule.slot_ids]
               )
@@ -81,14 +82,16 @@ export async function runAutomationTick(): Promise<number> {
                 day_of_week: number | null;
                 time_of_day: string;
                 timezone: string;
+                platforms: string[];
                 enabled: boolean;
-              }>(`SELECT id, day_of_week, time_of_day, timezone, enabled FROM schedule_slots WHERE enabled = TRUE`);
+              }>(`SELECT id, day_of_week, time_of_day, timezone, platforms, enabled FROM schedule_slots WHERE enabled = TRUE`);
 
         const slots: SlotDefinition[] = slotsRes.rows.map((s) => ({
           id: s.id,
           dayOfWeek: s.day_of_week,
           timeOfDay: s.time_of_day,
           timezone: s.timezone,
+          platforms: s.platforms ?? [],
           enabled: s.enabled
         }));
 
@@ -116,7 +119,7 @@ export async function runAutomationTick(): Promise<number> {
           }
         }
 
-        // Pull up to 100 candidates so duplicate-hashed videos don't block newer videos
+        // Filter out already-posted AND hash-duplicate videos directly in SQL (zero head-of-line blocking)
         const vidRes = await query<{
           id: string;
           title: string | null;
@@ -135,6 +138,16 @@ export async function runAutomationTick(): Promise<number> {
                  SELECT 1 FROM platform_posts pp
                  WHERE pp.video_id = v.id AND pp.social_account_id = acc_id
                )
+               AND (
+                 v.file_hash IS NULL
+                 OR NOT EXISTS (
+                   SELECT 1 FROM platform_posts pp2
+                   JOIN videos v2 ON v2.id = pp2.video_id
+                   WHERE pp2.social_account_id = acc_id
+                     AND v2.file_hash = v.file_hash
+                     AND v2.id <> v.id
+                 )
+               )
              )
            ORDER BY v.created_at ASC
            LIMIT 100`,
@@ -142,22 +155,29 @@ export async function runAutomationTick(): Promise<number> {
         );
         if (vidRes.rows.length === 0) continue;
 
-        // Check AI-review pause FIRST so slot assignment never bypasses review pause
+        // Check AI-review pause FIRST so paused drafts never reserve/waste live schedule slots
         const requiresReviewPause = rule.use_ai && !rule.allow_unreviewed_ai;
 
-        const existingOccupiedRes = await query<{ scheduled_for: Date }>(
-          `SELECT scheduled_for FROM platform_posts
-           WHERE status IN ('scheduled', 'queued', 'paused') AND scheduled_for IS NOT NULL`
-        );
-        const nextSlot = findNextFreeSlotUtc(
-          slots,
-          existingOccupiedRes.rows.map((r) => r.scheduled_for.toISOString())
-        );
-
-        // If recurring slots are configured but none is currently free (and we're not pausing for AI review),
-        // wait until a slot opens rather than unexpectedly publishing immediately.
-        if (!requiresReviewPause && slots.length > 0 && !nextSlot) {
-          continue;
+        let nextSlot: Date | null = null;
+        if (!requiresReviewPause) {
+          // If user explicitly picked specific slots that are all disabled now, wait instead of blasting immediately
+          if (rule.slot_ids.length > 0 && slots.length === 0) {
+            continue;
+          }
+          const existingOccupiedRes = await query<{ scheduled_for: Date }>(
+            `SELECT scheduled_for FROM platform_posts
+             WHERE status IN ('scheduled', 'queued') AND scheduled_for IS NOT NULL`
+          );
+          const rulePlatforms = Array.from(new Set(accRes.rows.map((a) => a.platform)));
+          nextSlot = findNextFreeSlotUtc(
+            slots,
+            existingOccupiedRes.rows.map((r) => r.scheduled_for.toISOString()),
+            new Date(),
+            rulePlatforms
+          );
+          if (slots.length > 0 && !nextSlot) {
+            continue;
+          }
         }
 
         const initialStatus = requiresReviewPause

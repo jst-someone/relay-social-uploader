@@ -40,10 +40,12 @@ type Route =
   | { page: "history" }
   | { page: "connections" }
   | { page: "settings" }
-  | { page: "video"; videoId: string };
+  | { page: "video"; videoId: string }
+  | { page: "notfound" };
 
 function parseRoute(pathname: string): Route {
   const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/") return { page: "compose" };
   if (clean === "/calendar") return { page: "calendar" };
   if (clean === "/library") return { page: "library" };
   if (clean === "/automation") return { page: "automation" };
@@ -53,7 +55,7 @@ function parseRoute(pathname: string): Route {
   if (clean === "/settings") return { page: "settings" };
   const match = clean.match(/^\/videos\/([0-9a-fA-F-]+)$/);
   if (match) return { page: "video", videoId: match[1] };
-  return { page: "compose" };
+  return { page: "notfound" };
 }
 
 function routePath(route: Route): string {
@@ -76,6 +78,8 @@ function routePath(route: Route): string {
       return "/settings";
     case "video":
       return `/videos/${route.videoId}`;
+    case "notfound":
+      return window.location.pathname || "/404";
   }
 }
 
@@ -224,7 +228,7 @@ function AppShell() {
     return <LoginPage onSuccess={() => void checkSession()} />;
   }
 
-  const navItems: Array<{ id: Exclude<Route["page"], "video">; label: string; icon: typeof Upload }> = [
+  const navItems: Array<{ id: Exclude<Route["page"], "video" | "notfound">; label: string; icon: typeof Upload }> = [
     { id: "compose", label: "New upload", icon: Upload },
     { id: "calendar", label: "Calendar", icon: CalendarDays },
     { id: "library", label: "Library", icon: FolderOpen },
@@ -500,6 +504,22 @@ function AppShell() {
           )}
           {route.page === "settings" && <SettingsPage />}
           {route.page === "video" && <VideoStatusPage videoId={route.videoId} onBack={() => navigate({ page: "history" })} />}
+          {route.page === "notfound" && (
+            <div className="mx-auto max-w-md py-20 text-center space-y-4">
+              <p className="font-mono text-xs uppercase tracking-widest text-ink-muted">404</p>
+              <h1 className="text-xl font-semibold text-ink">Page not found</h1>
+              <p className="text-sm text-ink-secondary">
+                No studio view matches <code className="font-mono text-xs">{window.location.pathname}</code>.
+              </p>
+              <button
+                type="button"
+                onClick={() => navigate({ page: "compose" })}
+                className="studio-btn-primary text-xs"
+              >
+                Go to New upload
+              </button>
+            </div>
+          )}
         </main>
 
         {/* Fixed Bottom Navigation Bar for phones */}

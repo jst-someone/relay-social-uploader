@@ -1,3 +1,4 @@
+import { useId } from "react";
 import type { Platform } from "../../shared/types";
 
 export function PlatformIcon({
@@ -7,6 +8,7 @@ export function PlatformIcon({
   platform: Platform;
   className?: string;
 }) {
+  const igGradId = useId();
   switch (platform) {
     case "youtube":
       return (
@@ -19,13 +21,13 @@ export function PlatformIcon({
       return (
         <svg viewBox="0 0 24 24" className={className} fill="none" aria-hidden="true">
           <defs>
-            <linearGradient id="ig-g" x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse">
+            <linearGradient id={igGradId} x1="2" y1="22" x2="22" y2="2" gradientUnits="userSpaceOnUse">
               <stop offset="0" stopColor="#F58529" />
               <stop offset="0.5" stopColor="#DD2A7B" />
               <stop offset="1" stopColor="#8134AF" />
             </linearGradient>
           </defs>
-          <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" fill="url(#ig-g)" />
+          <rect x="2.5" y="2.5" width="19" height="19" rx="5.5" fill={`url(#${igGradId})`} />
           <circle cx="12" cy="12" r="4" stroke="#FFFFFF" strokeWidth="1.9" />
           <circle cx="17.2" cy="6.8" r="1.1" fill="#FFFFFF" />
         </svg>

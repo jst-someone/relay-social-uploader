@@ -7,15 +7,18 @@ export const notificationsRouter = Router();
 notificationsRouter.use(requireAuth);
 
 notificationsRouter.get("/", async (_req, res) => {
-  const result = await query<{
-    id: string;
-    kind: NotificationDTO["kind"];
-    title: string;
-    message: string;
-    video_id: string | null;
-    read_at: Date | null;
-    created_at: Date;
-  }>(`SELECT * FROM notifications ORDER BY created_at DESC LIMIT 50`);
+  const [result, countRes] = await Promise.all([
+    query<{
+      id: string;
+      kind: NotificationDTO["kind"];
+      title: string;
+      message: string;
+      video_id: string | null;
+      read_at: Date | null;
+      created_at: Date;
+    }>(`SELECT * FROM notifications ORDER BY created_at DESC LIMIT 50`),
+    query<{ cnt: string }>(`SELECT COUNT(*)::text AS cnt FROM notifications WHERE read_at IS NULL`)
+  ]);
 
   const notifications: NotificationDTO[] = result.rows.map((r) => ({
     id: r.id,
@@ -29,7 +32,7 @@ notificationsRouter.get("/", async (_req, res) => {
 
   res.json({
     notifications,
-    unreadCount: notifications.filter((n) => !n.readAt).length
+    unreadCount: Number(countRes.rows[0]?.cnt ?? 0)
   });
 });
 

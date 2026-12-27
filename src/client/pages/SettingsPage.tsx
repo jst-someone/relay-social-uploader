@@ -78,8 +78,28 @@ export function SettingsPage() {
     try {
       const text = await file.text();
       const parsed = JSON.parse(text) as Record<string, unknown>;
+      const ruleCount = Array.isArray(parsed.automationRules) ? parsed.automationRules.length : 0;
+      const folderCount = Array.isArray(parsed.folders) ? parsed.folders.length : 0;
+      const tplCount = Array.isArray(parsed.templates) ? parsed.templates.length : 0;
+      const slotCount = Array.isArray(parsed.scheduleSlots) ? parsed.scheduleSlots.length : 0;
+      const note =
+        ruleCount > 0
+          ? `\n\nNote: ${ruleCount} automation rule(s) in the backup are excluded because OAuth tokens/accounts are not backed up.`
+          : "";
+      if (
+        !confirm(
+          `Restore settings, ${folderCount} folder(s), ${tplCount} template(s), and ${slotCount} slot(s) from "${file.name}"?${note}`
+        )
+      ) {
+        return;
+      }
       await api.restoreBackup(parsed);
-      notify("Backup restored (tokens excluded).", "success");
+      notify(
+        ruleCount > 0
+          ? `Backup restored (${ruleCount} automation rule(s) skipped — re-create them after connecting accounts).`
+          : "Backup restored (tokens excluded).",
+        "success"
+      );
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Invalid backup JSON.", "error");

@@ -29,7 +29,37 @@ function isNotFoundError(err: unknown): boolean {
  *    instead of permanently orphaning the object in Backblaze B2.
  */
 export async function runR2Cleanup(): Promise<number> {
+  // Always purge expired temporary OAuth/FB selection records regardless of B2 auto-cleanup setting
+  await query(`DELETE FROM pending_fb_selections WHERE expires_at < NOW()`).catch(() => undefined);
+  await query(`DELETE FROM oauth_states WHERE expires_at < NOW()`).catch(() => undefined);
+
   if (!isR2Configured()) return 0;
+
+  // Reap abandoned multipart uploads older than 24 hours so orphaned parts don't pile up in Backblaze B2
+  const abandoned = await query<{ id: string; storage_key: string; multipart_upload_id: string }>(
+    `SELECT id, storage_key, multipart_upload_id
+     FROM videos
+     WHERE upload_status = 'uploading'
+       AND multipart_upload_id IS NOT NULL
+       AND created_at < NOW() - interval '24 hours'
+     LIMIT 20`
+  ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string; multipart_upload_id: string }> }));
+
+  for (const row of abandoned.rows) {
+    try {
+      const { abortMultipartUpload } = await import("../storage.js");
+      await abortMultipartUpload(row.storage_key, row.multipart_upload_id).catch(() => undefined);
+      await query(
+        `UPDATE videos
+         SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours.', updated_at = NOW()
+         WHERE id = $1 AND upload_status = 'uploading'`,
+        [row.id]
+      );
+      await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
+    } catch {
+      // retry next cycle
+    }
+  }
 
   const settingsRes = await query<{
     value_json: { autoCleanupEnabled?: boolean; autoCleanupDays?: number };

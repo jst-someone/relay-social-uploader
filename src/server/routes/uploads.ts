@@ -266,13 +266,20 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
 
   const meta = await headObject(row.storage_key);
   const actualSize = meta.sizeBytes;
-  if (actualSize <= 0 || actualSize > MAX_UPLOAD_BYTES) {
+  const declaredSize = Number(row.size_bytes);
+  if (actualSize <= 0 || actualSize > MAX_UPLOAD_BYTES || actualSize !== declaredSize) {
     await deleteObject(row.storage_key).catch(() => undefined);
+    const msg =
+      actualSize !== declaredSize
+        ? `Uploaded size (${actualSize} bytes) does not match declared size (${declaredSize} bytes).`
+        : "Uploaded file size is invalid or exceeds 4 GB limit.";
     await query(
-      `UPDATE videos SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = $2, updated_at = NOW() WHERE id = $1`,
-      [id, "Uploaded file size is invalid or exceeds 4 GB limit."]
+      `UPDATE videos
+       SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = $2, updated_at = NOW()
+       WHERE id = $1 AND upload_status = 'uploading'`,
+      [id, msg]
     );
-    res.status(400).json({ error: "Uploaded file size is invalid or exceeds 4 GB limit." });
+    res.status(400).json({ error: msg });
     return;
   }
 
@@ -316,7 +323,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
          probe_error = $9,
          validation_json = $10::jsonb,
          updated_at = NOW()
-     WHERE id = $1`,
+     WHERE id = $1 AND upload_status = 'uploading'`,
     [
       id,
       actualSize,

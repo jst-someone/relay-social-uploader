@@ -266,7 +266,9 @@ export function ConnectionsPage({
                 ) : (
                   <div className="space-y-2.5">
                     {platformAccounts.map((account) => {
-                      const needsReconnect = account.status === "needs_reconnect";
+                      const isExpired =
+                        account.expiresAt !== null && Date.parse(account.expiresAt) <= Date.now();
+                      const needsReconnect = account.status === "needs_reconnect" || isExpired;
                       return (
                         <div
                           key={account.id}
@@ -292,7 +294,7 @@ export function ConnectionsPage({
                             {needsReconnect ? (
                               <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-500 shrink-0">
                                 <AlertTriangle className="h-3 w-3" />
-                                Reconnect
+                                {isExpired && account.status !== "needs_reconnect" ? "Expired" : "Reconnect"}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500 shrink-0">

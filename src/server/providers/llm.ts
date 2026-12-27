@@ -107,6 +107,36 @@ function extractJsonResponse(raw: string): { text: string; hashtags: string[] } 
   }
 }
 
+async function fetchLlmOnce(
+  url: string,
+  init: RequestInit,
+  fetchFn: typeof fetch
+): Promise<{ res: Response; textBody: string }> {
+  const res = await fetchWithTimeout(url, init, LLM_TIMEOUT_MS, fetchFn);
+  const textBody = await res.text();
+  return { res, textBody };
+}
+
+async function fetchLlmWithRetry(
+  url: string,
+  init: RequestInit,
+  fetchFn: typeof fetch
+): Promise<{ res: Response; textBody: string }> {
+  try {
+    const first = await fetchLlmOnce(url, init, fetchFn);
+    if (first.res.status !== 429 && first.res.status < 500) {
+      return first;
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message.toLowerCase() : "";
+    if (!msg.includes("timed out") && !msg.includes("abort") && !msg.includes("fetch failed") && !msg.includes("econnreset")) {
+      throw err;
+    }
+  }
+  await new Promise((resolve) => setTimeout(resolve, 800));
+  return fetchLlmOnce(url, init, fetchFn);
+}
+
 export async function generateWithLlm(
   req: AiGenerateRequest,
   fetchFn: typeof fetch = fetch
@@ -124,7 +154,7 @@ export async function generateWithLlm(
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
     )}:generateContent`;
-    const res = await fetchWithTimeout(
+    const { res, textBody } = await fetchLlmWithRetry(
       url,
       {
         method: "POST",
@@ -138,10 +168,8 @@ export async function generateWithLlm(
           generationConfig: { responseMimeType: "application/json" }
         })
       },
-      LLM_TIMEOUT_MS,
       fetchFn
     );
-    const textBody = await res.text();
     if (!res.ok) {
       throw new Error(`LLM request failed (${res.status}): ${textBody.slice(0, 300)}`);
     }
@@ -174,7 +202,7 @@ export async function generateWithLlm(
 
   // Default: OpenAI-compatible chat completions endpoint
   const baseUrl = config.llm.baseUrl || "https://api.openai.com/v1";
-  const res = await fetchWithTimeout(
+  const { res, textBody } = await fetchLlmWithRetry(
     `${baseUrl}/chat/completions`,
     {
       method: "POST",
@@ -191,10 +219,8 @@ export async function generateWithLlm(
         response_format: { type: "json_object" }
       })
     },
-    LLM_TIMEOUT_MS,
     fetchFn
   );
-  const textBody = await res.text();
   if (!res.ok) {
     throw new Error(`LLM request failed (${res.status}): ${textBody.slice(0, 300)}`);
   }

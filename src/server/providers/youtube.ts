@@ -429,6 +429,9 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       if (typeof item.status?.containsSyntheticMedia === "boolean") {
         aiLabelVerified = item.status.containsSyntheticMedia;
       }
+    } else {
+      actualProcessingStatus = "unverified";
+      console.warn(`[youtube] Read-back returned no items for video ${videoId}`);
     }
   } else if (wasAlreadyUploaded && meta.publishAt) {
     // Scheduled status check failed — let runner retry propagation check later
@@ -438,6 +441,9 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
       nextPollDelayMs: 120_000
     };
+  } else {
+    actualProcessingStatus = "unverified";
+    console.warn(`[youtube] Read-back returned HTTP ${checkRes.status} for video ${videoId}`);
   }
 
   const publishAtMs = meta.publishAt ? Date.parse(meta.publishAt) : NaN;

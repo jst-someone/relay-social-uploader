@@ -87,6 +87,8 @@ export function LibraryPage({
     const targetFolder = selectedFolder === "all" || selectedFolder === "unfiled" ? null : selectedFolder;
     setBulkQueue(arr.map((f) => ({ name: f.name, pct: 0, status: "Queued" })));
 
+    let succeeded = 0;
+    let failed = 0;
     for (let i = 0; i < arr.length; i++) {
       const file = arr[i];
       setBulkQueue((prev) =>
@@ -127,10 +129,12 @@ export function LibraryPage({
         }
 
         await api.completeUpload(init.videoId, parts);
+        succeeded++;
         setBulkQueue((prev) =>
           prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Done" } : it))
         );
       } catch (err) {
+        failed++;
         setBulkQueue((prev) =>
           prev.map((it, idx) =>
             idx === i ? { ...it, status: err instanceof Error ? err.message : "Failed" } : it
@@ -138,7 +142,13 @@ export function LibraryPage({
         );
       }
     }
-    notify(`Bulk upload finished (${arr.length} file(s)).`, "success");
+    if (failed > 0 && succeeded === 0) {
+      notify(`Bulk upload failed for all ${failed} file(s).`, "error");
+    } else if (failed > 0) {
+      notify(`Uploaded ${succeeded} file(s), ${failed} failed.`, "info");
+    } else {
+      notify(`Bulk upload complete (${succeeded} file(s)).`, "success");
+    }
     await load();
   };
 

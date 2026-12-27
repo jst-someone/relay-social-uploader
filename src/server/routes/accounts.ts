@@ -95,6 +95,7 @@ accountsRouter.get("/:id/tiktok-creator-info", async (req, res) => {
 
 accountsRouter.post("/:id/disconnect", async (req, res) => {
   const id = String(req.params.id);
+  const force = req.query.force === "1";
   const existing = await query<{
     id: string;
     platform: string;
@@ -109,6 +110,23 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
     return;
   }
 
+  if (!force) {
+    const active = await query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+       FROM platform_posts
+       WHERE social_account_id = $1
+         AND locked_at IS NOT NULL
+         AND locked_at >= NOW() - interval '5 minutes'`,
+      [id]
+    );
+    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+      res.status(409).json({
+        error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
+      });
+      return;
+    }
+  }
+
   const row = existing.rows[0];
   if (row.platform === "youtube") {
     try {
@@ -118,6 +136,26 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       await revokeGoogleToken(tokenToRevoke);
     } catch {
       // Proceed with deletion even if remote revocation fails
+    }
+  } else if (row.platform === "tiktok") {
+    try {
+      const { fetchWithTimeout } = await import("../http.js");
+      const token = decryptToken(row.access_token_enc, config.tokenEncKey);
+      await fetchWithTimeout(
+        "https://open.tiktokapis.com/v2/oauth/revoke/",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_key: config.tiktok.clientKey,
+            client_secret: config.tiktok.clientSecret,
+            token
+          })
+        },
+        15_000
+      ).catch(() => undefined);
+    } catch {
+      // Best-effort revoke
     }
   }
 

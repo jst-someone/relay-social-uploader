@@ -104,9 +104,13 @@ export async function fetchInstagramProfile(
 ): Promise<{ id: string; name: string; username: string | null; avatarUrl: string | null }> {
   const url = new URL(`${graphBase()}/me`);
   url.searchParams.set("fields", "user_id,username,name,profile_picture_url,account_type");
-  url.searchParams.set("access_token", accessToken);
 
-  const { res, text } = await fetchTextWithTimeout(url.toString(), {}, undefined, fetchFn);
+  const { res, text } = await fetchTextWithTimeout(
+    url.toString(),
+    { headers: { Authorization: `Bearer ${accessToken}` } },
+    undefined,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_PROFILE_FETCH_FAILED");
 
   const data = safeJsonParse<{
