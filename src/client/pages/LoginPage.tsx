@@ -3,7 +3,13 @@ import { Eye, EyeOff, Lock, Loader2, ArrowRight } from "lucide-react";
 import { api } from "../api";
 import { BrandMark } from "../components/Icons";
 
-export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
+export function LoginPage({
+  onSuccess,
+  onOpenLegal
+}: {
+  onSuccess: () => void;
+  onOpenLegal?: (kind: "privacy" | "terms") => void;
+}) {
   const [email, setEmail] = useState("");
   const [password, setPassword] = useState("");
   const [showPw, setShowPw] = useState(false);
@@ -113,6 +119,32 @@ export function LoginPage({ onSuccess }: { onSuccess: () => void }) {
         <p className="mt-5 text-center text-[11px] text-ink-muted">
           Sessions are encrypted, HTTP-only, and persisted in Postgres. Login is rate-limited.
         </p>
+
+        <div className="mt-3 flex items-center justify-center gap-2.5 text-[11px] text-ink-muted">
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              if (!onOpenLegal) return;
+              e.preventDefault();
+              onOpenLegal("privacy");
+            }}
+            className="hover:text-ink hover:underline"
+          >
+            Privacy Policy
+          </a>
+          <span aria-hidden="true">·</span>
+          <a
+            href="/terms"
+            onClick={(e) => {
+              if (!onOpenLegal) return;
+              e.preventDefault();
+              onOpenLegal("terms");
+            }}
+            className="hover:text-ink hover:underline"
+          >
+            Terms of Service
+          </a>
+        </div>
       </div>
     </div>
   );

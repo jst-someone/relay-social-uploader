@@ -27,6 +27,7 @@ import { automationRouter } from "./routes/automation.js";
 import { analyticsRouter } from "./routes/analytics.js";
 import { notificationsRouter } from "./routes/notifications.js";
 import { settingsRouter } from "./routes/settings.js";
+import { legalRouter } from "./routes/legal.js";
 
 const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
 
@@ -72,6 +73,9 @@ async function main() {
 
   // Public health check (wrapped for Express 4 async error safety)
   app.use(wrapAsyncRouter(healthRouter));
+
+  // Public legal pages (/privacy and /terms) served as semantic HTML for OAuth reviewers & browsers
+  app.use(legalRouter);
 
   // Secret-protected internal cron endpoint (call every 10 min on Render free)
   app.use("/internal", wrapAsyncRouter(internalRouter));

@@ -27,6 +27,7 @@ import { ComposePage } from "./pages/ComposePage";
 import { ConnectionsPage } from "./pages/ConnectionsPage";
 import { HistoryPage } from "./pages/HistoryPage";
 import { LibraryPage } from "./pages/LibraryPage";
+import { LegalPage } from "./pages/LegalPage";
 import { LoginPage } from "./pages/LoginPage";
 import { SettingsPage } from "./pages/SettingsPage";
 import { VideoStatusPage } from "./pages/VideoStatusPage";
@@ -41,6 +42,8 @@ type Route =
   | { page: "connections" }
   | { page: "settings" }
   | { page: "video"; videoId: string }
+  | { page: "privacy" }
+  | { page: "terms" }
   | { page: "notfound" };
 
 function parseRoute(pathname: string): Route {
@@ -53,6 +56,8 @@ function parseRoute(pathname: string): Route {
   if (clean === "/history") return { page: "history" };
   if (clean === "/connections") return { page: "connections" };
   if (clean === "/settings") return { page: "settings" };
+  if (clean === "/privacy" || clean === "/privacy-policy") return { page: "privacy" };
+  if (clean === "/terms" || clean === "/terms-of-service") return { page: "terms" };
   const match = clean.match(/^\/videos\/([0-9a-fA-F-]+)$/);
   if (match) return { page: "video", videoId: match[1] };
   return { page: "notfound" };
@@ -78,6 +83,10 @@ function routePath(route: Route): string {
       return "/settings";
     case "video":
       return `/videos/${route.videoId}`;
+    case "privacy":
+      return "/privacy";
+    case "terms":
+      return "/terms";
     case "notfound":
       return window.location.pathname || "/404";
   }
@@ -230,6 +239,18 @@ function AppShell() {
     notify("Signed out.", "info");
   };
 
+  if (route.page === "privacy" || route.page === "terms") {
+    return (
+      <LegalPage
+        kind={route.page}
+        dark={dark}
+        onToggleTheme={toggleTheme}
+        onNavigate={(kind) => navigate({ page: kind })}
+        onBack={() => navigate({ page: "compose" })}
+      />
+    );
+  }
+
   if (!authChecked) {
     return (
       <div className="min-h-screen flex items-center justify-center bg-canvas text-ink-muted text-sm">
@@ -239,10 +260,19 @@ function AppShell() {
   }
 
   if (!configStatus) {
-    return <LoginPage onSuccess={() => void checkSession()} />;
+    return (
+      <LoginPage
+        onSuccess={() => void checkSession()}
+        onOpenLegal={(kind) => navigate({ page: kind })}
+      />
+    );
   }
 
-  const navItems: Array<{ id: Exclude<Route["page"], "video" | "notfound">; label: string; icon: typeof Upload }> = [
+  const navItems: Array<{
+    id: Exclude<Route["page"], "video" | "privacy" | "terms" | "notfound">;
+    label: string;
+    icon: typeof Upload;
+  }> = [
     { id: "compose", label: "New upload", icon: Upload },
     { id: "calendar", label: "Calendar", icon: CalendarDays },
     { id: "library", label: "Library", icon: FolderOpen },
@@ -368,6 +398,29 @@ function AppShell() {
           <LogOut className="h-3.5 w-3.5" />
           Sign out
         </button>
+        <div className="flex items-center justify-center gap-2 pt-0.5 text-[10px] text-ink-muted">
+          <a
+            href="/privacy"
+            onClick={(e) => {
+              e.preventDefault();
+              navigate({ page: "privacy" });
+            }}
+            className="hover:text-ink hover:underline"
+          >
+            Privacy
+          </a>
+          <span aria-hidden="true">·</span>
+          <a
+            href="/terms"
+            onClick={(e) => {
+              e.preventDefault();
+              navigate({ page: "terms" });
+            }}
+            className="hover:text-ink hover:underline"
+          >
+            Terms
+          </a>
+        </div>
       </div>
     </div>
   );
