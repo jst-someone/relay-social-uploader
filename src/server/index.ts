@@ -1,5 +1,6 @@
 import path from "node:path";
 import fs from "node:fs";
+import { fileURLToPath } from "node:url";
 import express from "express";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
@@ -7,8 +8,10 @@ import { config, validateRequiredConfig } from "./config.js";
 import { closePool, runMigrations } from "./db.js";
 import { collectDailyAnalytics } from "./analytics.js";
 import { runAutomationTick } from "./automation.js";
-import { startJobRunner, stopJobRunner } from "./jobs/runner.js";
+import { wrapAsyncRouter } from "./http.js";
+import { startJobRunner, stopJobRunner, waitForRunnerIdle } from "./jobs/runner.js";
 import { runR2Cleanup } from "./jobs/cleanup.js";
+import { refreshExpiringInstagramTokens } from "./tokens.js";
 import { healthRouter } from "./routes/health.js";
 import { authRouter } from "./routes/auth.js";
 import { accountsRouter } from "./routes/accounts.js";
@@ -25,14 +28,31 @@ import { analyticsRouter } from "./routes/analytics.js";
 import { notificationsRouter } from "./routes/notifications.js";
 import { settingsRouter } from "./routes/settings.js";
 
+const MODULE_DIR = path.dirname(fileURLToPath(import.meta.url));
+
+function resolvePublicDir(): string {
+  const cwdCandidate = path.resolve(process.cwd(), "dist/public");
+  if (fs.existsSync(cwdCandidate)) return cwdCandidate;
+  // Built layout: dist/server/server/index.js -> ../../public
+  return path.resolve(MODULE_DIR, "../../public");
+}
+
 async function main() {
   const missing = validateRequiredConfig(config);
   if (missing.length > 0) {
     console.error(
-      `[startup] Missing required environment variables: ${missing.join(", ")}. See .env.example.`
+      `[startup] Missing or placeholder required environment variables: ${missing.join(", ")}. See .env.example.`
     );
     process.exit(1);
   }
+
+  if (config.isProduction && (!config.appUrl.startsWith("https://") || config.appUrl.includes("localhost"))) {
+    console.warn(`[startup] WARNING: APP_URL="${config.appUrl}" looks non-production; OAuth redirects may fail.`);
+  }
+
+  process.on("unhandledRejection", (reason) => {
+    console.error("[process] Unhandled promise rejection:", reason instanceof Error ? reason.message : reason);
+  });
 
   const applied = await runMigrations();
   if (applied.length > 0) {
@@ -40,7 +60,7 @@ async function main() {
   }
 
   const app = express();
-  app.set("trust proxy", 1);
+  app.set("trust proxy", config.isProduction ? 1 : false);
 
   app.use(
     helmet({
@@ -50,32 +70,32 @@ async function main() {
   app.use(cookieParser());
   app.use(express.json({ limit: "4mb" }));
 
-  // Public health check
-  app.use(healthRouter);
+  // Public health check (wrapped for Express 4 async error safety)
+  app.use(wrapAsyncRouter(healthRouter));
 
   // Secret-protected internal cron endpoint (call every 10 min on Render free)
-  app.use("/internal", internalRouter);
+  app.use("/internal", wrapAsyncRouter(internalRouter));
 
-  // API routes
-  app.use("/api/auth", authRouter);
-  app.use("/api/oauth", oauthRouter);
-  app.use("/api/accounts", accountsRouter);
-  app.use("/api/uploads", uploadsRouter);
-  app.use("/api/videos", videosRouter);
-  app.use("/api/posts", postsRouter);
-  app.use("/api/calendar", calendarRouter);
-  app.use("/api/ai", aiRouter);
-  app.use("/api/library", libraryRouter);
-  app.use("/api/automation", automationRouter);
-  app.use("/api/analytics", analyticsRouter);
-  app.use("/api/notifications", notificationsRouter);
-  app.use("/api/settings", settingsRouter);
+  // API routes (all wrapped so async rejections hit Express error middleware instead of crashing)
+  app.use("/api/auth", wrapAsyncRouter(authRouter));
+  app.use("/api/oauth", wrapAsyncRouter(oauthRouter));
+  app.use("/api/accounts", wrapAsyncRouter(accountsRouter));
+  app.use("/api/uploads", wrapAsyncRouter(uploadsRouter));
+  app.use("/api/videos", wrapAsyncRouter(videosRouter));
+  app.use("/api/posts", wrapAsyncRouter(postsRouter));
+  app.use("/api/calendar", wrapAsyncRouter(calendarRouter));
+  app.use("/api/ai", wrapAsyncRouter(aiRouter));
+  app.use("/api/library", wrapAsyncRouter(libraryRouter));
+  app.use("/api/automation", wrapAsyncRouter(automationRouter));
+  app.use("/api/analytics", wrapAsyncRouter(analyticsRouter));
+  app.use("/api/notifications", wrapAsyncRouter(notificationsRouter));
+  app.use("/api/settings", wrapAsyncRouter(settingsRouter));
 
   app.use("/api/*", (_req, res) => {
     res.status(404).json({ error: "API route not found." });
   });
 
-  const publicDir = path.resolve(process.cwd(), "dist/public");
+  const publicDir = resolvePublicDir();
   if (fs.existsSync(publicDir)) {
     app.use(express.static(publicDir));
     app.get("*", (_req, res) => {
@@ -95,6 +115,7 @@ async function main() {
       _next: express.NextFunction
     ) => {
       console.error("[http] Unhandled error:", err instanceof Error ? err.message : err);
+      if (res.headersSent) return;
       res.status(500).json({ error: "Internal server error." });
     }
   );
@@ -105,7 +126,7 @@ async function main() {
 
   startJobRunner(4000);
 
-  // Periodic background timers (optional cleanup, automation, daily analytics)
+  // Periodic background timers (optional cleanup, automation, IG token refresh, daily analytics)
   const cleanupTimer = setInterval(() => {
     void runR2Cleanup().catch(() => undefined);
   }, 6 * 60 * 60 * 1000);
@@ -114,22 +135,34 @@ async function main() {
     void runAutomationTick().catch(() => undefined);
   }, 10 * 60 * 1000);
 
+  const tokenRefreshTimer = setInterval(() => {
+    void refreshExpiringInstagramTokens().catch(() => undefined);
+  }, 12 * 60 * 60 * 1000);
+
   const analyticsTimer = setInterval(() => {
     void collectDailyAnalytics().catch(() => undefined);
   }, 24 * 60 * 60 * 1000);
 
+  let shuttingDown = false;
   const shutdown = async () => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log("[server] Shutting down gracefully...");
     stopJobRunner();
     clearInterval(cleanupTimer);
     clearInterval(automationTimer);
+    clearInterval(tokenRefreshTimer);
     clearInterval(analyticsTimer);
-    server.close();
+    await Promise.race([
+      new Promise<void>((resolve) => server.close(() => resolve())),
+      new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+    ]);
+    await waitForRunnerIdle(10_000);
     await closePool();
     process.exit(0);
   };
-  process.on("SIGTERM", shutdown);
-  process.on("SIGINT", shutdown);
+  process.on("SIGTERM", () => void shutdown());
+  process.on("SIGINT", () => void shutdown());
 }
 
 main().catch((err) => {

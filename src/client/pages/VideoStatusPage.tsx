@@ -72,11 +72,24 @@ export function VideoStatusPage({
     return () => clearInterval(timer);
   }, [hasActiveJobs, load]);
 
-  const handleRetry = async (post: PlatformPostDTO) => {
+  const handleRetry = async (post: PlatformPostDTO, fresh = false) => {
+    if (
+      fresh &&
+      !confirm(
+        `Start a completely fresh upload for ${PLATFORM_LABELS[post.platform]}? Only do this if the previous upload did NOT publish.`
+      )
+    ) {
+      return;
+    }
     setRetryingId(post.id);
     try {
-      await api.retryPost(post.id);
-      notify(`Queued ${PLATFORM_LABELS[post.platform]} retry.`, "info");
+      await api.retryPost(post.id, fresh);
+      notify(
+        fresh
+          ? `Queued fresh ${PLATFORM_LABELS[post.platform]} upload.`
+          : `Queued ${PLATFORM_LABELS[post.platform]} retry.`,
+        "info"
+      );
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Retry failed.", "error");
@@ -319,12 +332,23 @@ export function VideoStatusPage({
                   <button
                     type="button"
                     disabled={retryingId === post.id}
-                    onClick={() => handleRetry(post)}
+                    onClick={() => handleRetry(post, false)}
                     className="studio-btn-primary py-1.5 px-3 text-xs"
                   >
                     <RotateCcw className="h-3.5 w-3.5" />
                     {retryingId === post.id ? "Retrying..." : "Retry platform"}
                   </button>
+                  {post.status === "failed" &&
+                    (post.containerId || post.remoteId || post.hasUploadSession) && (
+                      <button
+                        type="button"
+                        disabled={retryingId === post.id}
+                        onClick={() => handleRetry(post, true)}
+                        className="studio-btn-secondary py-1.5 px-3 text-xs"
+                      >
+                        Retry fresh
+                      </button>
+                    )}
                   {post.status === "needs_check" && (
                     <>
                       <button

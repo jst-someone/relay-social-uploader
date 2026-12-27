@@ -25,15 +25,21 @@ export function SettingsPage() {
     browserNotificationsEnabled: false
   });
   const [logs, setLogs] = useState<AppLogDTO[]>([]);
+  const [loaded, setLoaded] = useState(false);
+  const [loadError, setLoadError] = useState<string | null>(null);
   const [saving, setSaving] = useState(false);
 
   const load = useCallback(async () => {
+    setLoadError(null);
     try {
       const [sRes, lRes] = await Promise.all([api.getSettings(), api.getLogs(80)]);
       setSettings(sRes.settings);
       setLogs(lRes.logs);
+      setLoaded(true);
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to load settings.", "error");
+      const msg = err instanceof Error ? err.message : "Failed to load settings.";
+      setLoadError(msg);
+      notify(msg, "error");
     }
   }, [notify]);
 
@@ -42,6 +48,7 @@ export function SettingsPage() {
   }, [load]);
 
   const handleSave = async () => {
+    if (!loaded) return;
     setSaving(true);
     try {
       const res = await api.updateSettings(settings);
@@ -55,6 +62,7 @@ export function SettingsPage() {
   };
 
   const handleEnablePush = async () => {
+    if (!loaded) return;
     if (!("Notification" in window)) {
       notify("This browser does not support desktop notifications.", "error");
       return;
@@ -87,6 +95,16 @@ export function SettingsPage() {
         </p>
       </div>
 
+      {loadError && (
+        <div className="studio-card border-rose-500/40 bg-rose-500/5 p-4 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <span className="text-rose-500">Could not load saved settings: {loadError}. Saving is disabled to protect your config.</span>
+          <button type="button" onClick={() => void load()} className="studio-btn-secondary text-xs">
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
+      )}
+
       {/* General Settings */}
       <div className="studio-card p-5 space-y-4">
         <h2 className="text-sm font-semibold text-ink">General & storage policy</h2>
@@ -95,6 +113,7 @@ export function SettingsPage() {
             <label className="studio-label">Display timezone (IANA)</label>
             <input
               type="text"
+              disabled={!loaded}
               value={settings.timezone}
               onChange={(e) => setSettings((s) => ({ ...s, timezone: e.target.value }))}
               placeholder="Asia/Kolkata"
@@ -105,6 +124,7 @@ export function SettingsPage() {
             <label className="studio-label">Backblaze B2 storage budget (GB)</label>
             <input
               type="number"
+              disabled={!loaded}
               min={1}
               max={10000}
               value={settings.r2BudgetGb}
@@ -118,6 +138,7 @@ export function SettingsPage() {
           <label className="flex items-start gap-2.5 rounded-lg border border-border bg-surface-elevated p-3 cursor-pointer text-xs">
             <input
               type="checkbox"
+              disabled={!loaded}
               checked={settings.autoCleanupEnabled}
               onChange={(e) => setSettings((s) => ({ ...s, autoCleanupEnabled: e.target.checked }))}
               className="mt-0.5 accent-accent"
@@ -133,6 +154,7 @@ export function SettingsPage() {
             <label className="studio-label">Auto-cleanup delay (days after all posts finish)</label>
             <input
               type="number"
+              disabled={!loaded}
               min={1}
               max={365}
               value={settings.autoCleanupDays}
@@ -143,13 +165,13 @@ export function SettingsPage() {
         </div>
 
         <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-border">
-          <button type="button" onClick={handleEnablePush} className="studio-btn-secondary text-xs">
+          <button type="button" disabled={!loaded} onClick={handleEnablePush} className="studio-btn-secondary text-xs">
             <Bell className="h-3.5 w-3.5" />
             {settings.browserNotificationsEnabled ? "Browser alerts enabled" : "Enable browser notifications"}
           </button>
-          <button type="button" disabled={saving} onClick={handleSave} className="studio-btn-primary text-xs">
+          <button type="button" disabled={!loaded || saving} onClick={handleSave} className="studio-btn-primary text-xs">
             <Save className="h-3.5 w-3.5" />
-            {saving ? "Saving..." : "Save settings"}
+            {saving ? "Saving..." : !loaded ? "Loading..." : "Save settings"}
           </button>
         </div>
       </div>

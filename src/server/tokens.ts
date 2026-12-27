@@ -2,6 +2,7 @@ import { config } from "./config.js";
 import { decryptToken, encryptToken } from "./crypto.js";
 import { query, withTransaction } from "./db.js";
 import type { Platform } from "../shared/types.js";
+import { ProviderError } from "./providers/types.js";
 import { refreshGoogleToken } from "./providers/youtube.js";
 import { refreshInstagramLongLivedToken } from "./providers/instagram.js";
 import { refreshTikTokToken } from "./providers/tiktok.js";
@@ -41,45 +42,128 @@ export class NeedsReconnectError extends Error {
   platform: Platform;
 }
 
+function isTransientRefreshNetworkError(err: unknown): boolean {
+  if (!(err instanceof Error)) return false;
+  const msg = `${err.name} ${err.message}`.toLowerCase();
+  return (
+    msg.includes("abort") ||
+    msg.includes("timeout") ||
+    msg.includes("timed out") ||
+    msg.includes("econnreset") ||
+    msg.includes("etimedout") ||
+    msg.includes("enotfound") ||
+    msg.includes("eai_again") ||
+    msg.includes("fetch failed") ||
+    msg.includes("socket hang up")
+  );
+}
+
+/**
+ * Classifies token refresh errors so transient 429/5xx/network outages retry
+ * instead of forcing account reconnection.
+ */
+export function classifyRefreshFailure(err: unknown): "reconnect" | "retryable" {
+  if (err instanceof NeedsReconnectError) return "reconnect";
+  if (err instanceof ProviderError) {
+    if (err.needsReconnect) return "reconnect";
+    if (err.retryable) return "retryable";
+    if (err.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500) return "reconnect";
+    return "retryable";
+  }
+  if (isTransientRefreshNetworkError(err)) return "retryable";
+  return "reconnect";
+}
+
+function advisoryLockKeyForAccount(accountId: string): [number, number] {
+  let h1 = 0x811c9dc5;
+  let h2 = 0x9e3779b1;
+  for (let i = 0; i < accountId.length; i++) {
+    const c = accountId.charCodeAt(i);
+    h1 = Math.imul(h1 ^ c, 0x01000193) | 0;
+    h2 = Math.imul(h2 ^ (c + i), 0x85ebca6b) | 0;
+  }
+  return [h1, h2];
+}
+
 /**
  * Returns a valid decrypted access token for an account.
- * Uses a transactional row lock (SELECT ... FOR UPDATE) so two concurrent
- * operations never race to refresh rotating tokens (especially TikTok).
+ * Uses a transaction-scoped advisory lock during refresh (so rotating tokens like
+ * TikTok never race), never holds a row lock across failed rollbacks, and commits
+ * `needs_reconnect` OUTSIDE any rolled-back transaction so permanent auth failures
+ * stop retrying immediately.
  */
-export async function getValidToken(accountId: string): Promise<{
+export async function getValidToken(
+  accountId: string,
+  options: { forceRefresh?: boolean } = {}
+): Promise<{
   account: SocialAccountRow;
   accessToken: string;
 }> {
-  return withTransaction(async (client) => {
-    const res = await client.query<SocialAccountRow>(
-      `SELECT * FROM social_accounts WHERE id = $1 FOR UPDATE`,
-      [accountId]
+  const initialRes = await query<SocialAccountRow>(
+    `SELECT * FROM social_accounts WHERE id = $1`,
+    [accountId]
+  );
+  if (initialRes.rowCount === 0) {
+    throw new Error(`Connected account ${accountId} was not found.`);
+  }
+  const initialAccount = initialRes.rows[0];
+  if (initialAccount.status === "needs_reconnect") {
+    throw new NeedsReconnectError(
+      initialAccount.platform,
+      initialAccount.last_error || `${initialAccount.platform} account needs reconnection.`
     );
-    if (res.rowCount === 0) {
-      throw new Error(`Connected account ${accountId} was not found.`);
-    }
-    const account = res.rows[0];
-    if (account.status === "needs_reconnect") {
-      throw new NeedsReconnectError(
-        account.platform,
-        account.last_error || `${account.platform} account needs reconnection.`
+  }
+
+  const bufferMs = REFRESH_BUFFER_MS[initialAccount.platform];
+  const expiresAtMs = initialAccount.expires_at ? initialAccount.expires_at.getTime() : null;
+  const isNearExpiry =
+    bufferMs > 0 && expiresAtMs !== null && expiresAtMs - Date.now() <= bufferMs;
+  const shouldRefresh = isNearExpiry || (Boolean(options.forceRefresh) && initialAccount.platform !== "facebook");
+
+  if (!shouldRefresh) {
+    const currentAccess = decryptToken(initialAccount.access_token_enc, config.tokenEncKey);
+    return { account: initialAccount, accessToken: currentAccess };
+  }
+
+  const [lockA, lockB] = advisoryLockKeyForAccount(accountId);
+  let accountForError: SocialAccountRow = initialAccount;
+
+  try {
+    return await withTransaction(async (client) => {
+      // Serialize concurrent refreshes for this account without blocking unrelated reads
+      await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
+
+      const res = await client.query<SocialAccountRow>(
+        `SELECT * FROM social_accounts WHERE id = $1`,
+        [accountId]
       );
-    }
+      if (res.rowCount === 0) {
+        throw new Error(`Connected account ${accountId} was not found.`);
+      }
+      const account = res.rows[0];
+      accountForError = account;
 
-    const bufferMs = REFRESH_BUFFER_MS[account.platform];
-    const expiresAtMs = account.expires_at ? account.expires_at.getTime() : null;
-    const isNearExpiry =
-      bufferMs > 0 && expiresAtMs !== null && expiresAtMs - Date.now() <= bufferMs;
+      if (account.status === "needs_reconnect") {
+        throw new NeedsReconnectError(
+          account.platform,
+          account.last_error || `${account.platform} account needs reconnection.`
+        );
+      }
 
-    const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey);
-    if (!isNearExpiry) {
-      return { account, accessToken: currentAccess };
-    }
+      const freshBuffer = REFRESH_BUFFER_MS[account.platform];
+      const freshExp = account.expires_at ? account.expires_at.getTime() : null;
+      const stillNeedsRefresh =
+        Boolean(options.forceRefresh) ||
+        (freshBuffer > 0 && freshExp !== null && freshExp - Date.now() <= freshBuffer);
 
-    try {
+      const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey);
+      if (!stillNeedsRefresh || account.platform === "facebook") {
+        return { account, accessToken: currentAccess };
+      }
+
       if (account.platform === "youtube") {
         if (!account.refresh_token_enc) {
-          throw new Error("Missing Google refresh token. Reconnect YouTube.");
+          throw new NeedsReconnectError("youtube", "Missing Google refresh token. Reconnect YouTube.");
         }
         const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
         const refreshed = await refreshGoogleToken(refreshToken);
@@ -125,7 +209,7 @@ export async function getValidToken(accountId: string): Promise<{
 
       if (account.platform === "tiktok") {
         if (!account.refresh_token_enc) {
-          throw new Error("Missing TikTok refresh token. Reconnect TikTok.");
+          throw new NeedsReconnectError("tiktok", "Missing TikTok refresh token. Reconnect TikTok.");
         }
         const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
         const refreshed = await refreshTikTokToken(refreshToken);
@@ -158,17 +242,22 @@ export async function getValidToken(accountId: string): Promise<{
       }
 
       return { account, accessToken: currentAccess };
-    } catch (err) {
-      const message = err instanceof Error ? err.message : "Token refresh failed.";
-      await client.query(
-        `UPDATE social_accounts
-         SET status = 'needs_reconnect', last_error = $2, updated_at = NOW()
-         WHERE id = $1`,
-        [account.id, message]
-      );
-      throw new NeedsReconnectError(account.platform, message);
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Token refresh failed.";
+    const classification = classifyRefreshFailure(err);
+    if (classification === "retryable") {
+      throw new ProviderError({
+        code: err instanceof ProviderError ? err.code : "TOKEN_REFRESH_RETRYABLE",
+        message: `Temporary error refreshing ${accountForError.platform} token: ${message}`,
+        retryable: true,
+        httpStatus: err instanceof ProviderError ? err.httpStatus : undefined
+      });
     }
-  });
+    // Commit needs_reconnect OUTSIDE the rolled-back transaction so it always persists!
+    await markAccountNeedsReconnect(accountForError.id, message).catch(() => undefined);
+    throw new NeedsReconnectError(accountForError.platform, message);
+  }
 }
 
 export async function markAccountNeedsReconnect(accountId: string, reason: string): Promise<void> {
@@ -178,4 +267,28 @@ export async function markAccountNeedsReconnect(accountId: string, reason: strin
      WHERE id = $1`,
     [accountId, reason]
   );
+}
+
+/**
+ * Proactively refreshes connected Instagram long-lived tokens expiring within 7 days
+ * so idle accounts don't silently lose access after 60 days.
+ */
+export async function refreshExpiringInstagramTokens(): Promise<number> {
+  const res = await query<{ id: string }>(
+    `SELECT id FROM social_accounts
+     WHERE platform = 'instagram'
+       AND status = 'connected'
+       AND expires_at IS NOT NULL
+       AND expires_at <= NOW() + interval '7 days'`
+  );
+  let refreshed = 0;
+  for (const row of res.rows) {
+    try {
+      await getValidToken(row.id);
+      refreshed++;
+    } catch {
+      // Permanent errors already persisted needs_reconnect; transient will retry next tick
+    }
+  }
+  return refreshed;
 }

@@ -16,15 +16,19 @@ export function AnalyticsPage({ onOpenVideo }: { onOpenVideo: (videoId: string) 
   const [period, setPeriod] = useState<"weekly" | "monthly">("weekly");
   const [data, setData] = useState<AnalyticsSummaryDTO | null>(null);
   const [loading, setLoading] = useState(true);
+  const [error, setError] = useState<string | null>(null);
   const [collecting, setCollecting] = useState(false);
 
   const load = useCallback(async () => {
     setLoading(true);
+    setError(null);
     try {
       const res = await api.getAnalyticsSummary(period);
       setData(res);
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to load analytics.", "error");
+      const msg = err instanceof Error ? err.message : "Failed to load analytics.";
+      setError(msg);
+      notify(msg, "error");
     } finally {
       setLoading(false);
     }
@@ -86,8 +90,16 @@ export function AnalyticsPage({ onOpenVideo }: { onOpenVideo: (videoId: string) 
         </div>
       </div>
 
-      {loading || !data ? (
+      {loading ? (
         <div className="studio-card p-12 text-center text-sm text-ink-muted">Loading snapshots...</div>
+      ) : error || !data ? (
+        <div className="studio-card p-12 text-center space-y-3">
+          <p className="text-sm text-rose-500">{error || "Could not load analytics snapshots."}</p>
+          <button type="button" onClick={() => void load()} className="studio-btn-secondary text-xs">
+            <RefreshCw className="h-3.5 w-3.5" />
+            Retry
+          </button>
+        </div>
       ) : (
         <>
           {/* KPI Totals */}

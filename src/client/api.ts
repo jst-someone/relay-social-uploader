@@ -119,6 +119,8 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ contentType })
     }),
+  clearCover: (videoId: string) =>
+    request<{ ok: boolean }>(`/api/uploads/${videoId}/cover`, { method: "DELETE" }),
 
   listVideos: (limit = 100, folderId?: string) =>
     request<{ videos: VideoDTO[] }>(
@@ -142,8 +144,11 @@ export const api = {
   deleteVideo: (videoId: string) =>
     request<{ ok: boolean }>(`/api/videos/${videoId}`, { method: "DELETE" }),
 
-  retryPost: (postId: string) =>
-    request<{ ok: boolean }>(`/api/posts/${postId}/retry`, { method: "POST" }),
+  retryPost: (postId: string, fresh = false) =>
+    request<{ ok: boolean }>(`/api/posts/${postId}/retry`, {
+      method: "POST",
+      body: JSON.stringify({ fresh })
+    }),
   resolvePost: (postId: string, status: "published" | "failed", publishedUrl?: string) =>
     request<{ ok: boolean }>(`/api/posts/${postId}/mark-resolved`, {
       method: "POST",

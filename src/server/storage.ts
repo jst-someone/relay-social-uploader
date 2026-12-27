@@ -11,7 +11,7 @@ import {
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Readable } from "node:stream";
-import { config } from "./config.js";
+import { config, isB2EndpointRegionConsistent } from "./config.js";
 
 export const DEFAULT_PART_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB parts (supports 200 MB+ easily)
 
@@ -21,6 +21,7 @@ export function isB2Configured(): boolean {
   return Boolean(
     config.b2.endpoint &&
       config.b2.region &&
+      isB2EndpointRegionConsistent(config.b2.endpoint, config.b2.region) &&
       config.b2.keyId &&
       config.b2.appKey &&
       config.b2.bucket

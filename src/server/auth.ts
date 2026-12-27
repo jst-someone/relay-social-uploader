@@ -30,9 +30,20 @@ export async function hashPassword(password: string): Promise<string> {
   });
 }
 
+const MAX_PASSWORD_LENGTH = 256;
+
+function computeSessionIdHash(rawId: string): string {
+  // Binding session ID hash to SESSION_SECRET + current admin credentials ensures
+  // rotating any of them immediately invalidates all previously issued cookies.
+  return sha256Hex(`${rawId}:${config.sessionSecret}:${config.adminEmail}:${config.adminPasswordHash}`);
+}
+
 export async function verifyAdminCredentials(email: string, password: string): Promise<boolean> {
   if (!config.adminEmail || !config.adminPasswordHash) {
     throw new Error("ADMIN_EMAIL and ADMIN_PASSWORD_HASH must be configured.");
+  }
+  if (typeof password !== "string" || password.length === 0 || password.length > MAX_PASSWORD_LENGTH) {
+    return false;
   }
   const normalized = email.trim().toLowerCase();
   const emailOk = timingSafeEqualStr(normalized, config.adminEmail);
@@ -47,7 +58,7 @@ export async function verifyAdminCredentials(email: string, password: string): P
 
 export async function createSession(res: Response, email: string): Promise<SessionInfo> {
   const rawId = randomToken(32);
-  const idHash = sha256Hex(rawId);
+  const idHash = computeSessionIdHash(rawId);
   const expiresAt = new Date(Date.now() + SESSION_TTL_MS);
 
   await query(
@@ -73,7 +84,7 @@ export async function createSession(res: Response, email: string): Promise<Sessi
 export async function destroySession(req: Request, res: Response): Promise<void> {
   const rawId = req.cookies?.[SESSION_COOKIE_NAME];
   if (typeof rawId === "string" && rawId.length > 0) {
-    const idHash = sha256Hex(rawId);
+    const idHash = computeSessionIdHash(rawId);
     await query(`DELETE FROM sessions WHERE id_hash = $1`, [idHash]);
   }
   res.clearCookie(SESSION_COOKIE_NAME, {
@@ -88,7 +99,7 @@ export async function getSessionFromRequest(req: Request): Promise<SessionInfo |
   const rawId = req.cookies?.[SESSION_COOKIE_NAME];
   if (typeof rawId !== "string" || rawId.length < 16) return null;
 
-  const idHash = sha256Hex(rawId);
+  const idHash = computeSessionIdHash(rawId);
   const result = await query<{ id_hash: string; email: string; expires_at: Date }>(
     `SELECT id_hash, email, expires_at
      FROM sessions

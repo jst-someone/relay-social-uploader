@@ -1,4 +1,5 @@
 import { config } from "../config.js";
+import { fetchWithTimeout } from "../http.js";
 import type { Platform } from "../../shared/types.js";
 
 export type AiTask =
@@ -26,6 +27,8 @@ export interface AiGenerateResult {
   model: string;
 }
 
+const LLM_TIMEOUT_MS = 30_000;
+
 const PLATFORM_LIMITS: Record<Platform | "all", string> = {
   youtube: "Title <= 100 chars (no < or >). Description <= 4500 chars.",
   instagram: "Caption <= 2200 chars. Recommend at most 5 focused hashtags.",
@@ -40,7 +43,7 @@ export function buildAiPrompt(req: AiGenerateRequest): { system: string; user: s
     "You are an expert short-form video copywriter for a personal creator studio.",
     "Always obey platform limits strictly.",
     limitNote,
-    "Return JSON only with keys: \"text\" (string) and \"hashtags\" (array of strings starting with #)."
+    'Return JSON only with keys: "text" (string) and "hashtags" (array of strings starting with #).'
   ].join(" ");
 
   const taskDesc: Record<AiTask, string> = {
@@ -64,6 +67,25 @@ export function buildAiPrompt(req: AiGenerateRequest): { system: string; user: s
   if (req.customPrompt) parts.push(`Extra instructions: ${req.customPrompt.trim()}`);
 
   return { system, user: parts.join("\n") };
+}
+
+function clampOutputLimits(req: AiGenerateRequest, out: { text: string; hashtags: string[] }): {
+  text: string;
+  hashtags: string[];
+} {
+  let text = out.text.trim();
+  let hashtags = Array.from(new Set(out.hashtags));
+  if (req.task === "title") {
+    text = text.replace(/[<>]/g, "").slice(0, 100).trim();
+  } else if (req.platform === "instagram" || req.platform === "tiktok") {
+    text = text.slice(0, 2200).trim();
+  } else if (req.platform === "youtube") {
+    text = text.slice(0, 4500).trim();
+  }
+  if (req.platform === "instagram" || req.platform === "all") {
+    hashtags = hashtags.slice(0, 5);
+  }
+  return { text, hashtags };
 }
 
 function extractJsonResponse(raw: string): { text: string; hashtags: string[] } {
@@ -97,56 +119,107 @@ export async function generateWithLlm(
   const model = config.llm.model || "gpt-4o-mini";
 
   // Support native Gemini REST API when model starts with gemini- and no custom baseUrl is set
+  // Send API key via x-goog-api-key header instead of URL query string to avoid log leakage.
   if (model.startsWith("gemini-") && !config.llm.baseUrl) {
     const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
       model
-    )}:generateContent?key=${encodeURIComponent(config.llm.apiKey)}`;
-    const res = await fetchFn(url, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        systemInstruction: { parts: [{ text: system }] },
-        contents: [{ role: "user", parts: [{ text: user }] }],
-        generationConfig: { responseMimeType: "application/json" }
-      })
-    });
+    )}:generateContent`;
+    const res = await fetchWithTimeout(
+      url,
+      {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": config.llm.apiKey
+        },
+        body: JSON.stringify({
+          systemInstruction: { parts: [{ text: system }] },
+          contents: [{ role: "user", parts: [{ text: user }] }],
+          generationConfig: { responseMimeType: "application/json" }
+        })
+      },
+      LLM_TIMEOUT_MS,
+      fetchFn
+    );
     const textBody = await res.text();
     if (!res.ok) {
       throw new Error(`LLM request failed (${res.status}): ${textBody.slice(0, 300)}`);
     }
-    const data = JSON.parse(textBody) as {
-      candidates?: Array<{ content?: { parts?: Array<{ text?: string }> } }>;
+    let data: {
+      candidates?: Array<{ finishReason?: string; content?: { parts?: Array<{ text?: string }> } }>;
+      promptFeedback?: { blockReason?: string };
     };
-    const rawOut = data.candidates?.[0]?.content?.parts?.[0]?.text ?? "";
-    const parsed = extractJsonResponse(rawOut);
+    try {
+      data = JSON.parse(textBody) as typeof data;
+    } catch {
+      throw new Error("LLM returned malformed JSON.");
+    }
+    const candidate = data.candidates?.[0];
+    if (data.promptFeedback?.blockReason) {
+      throw new Error(`LLM request blocked (${data.promptFeedback.blockReason}).`);
+    }
+    if (candidate?.finishReason === "SAFETY" || candidate?.finishReason === "RECITATION") {
+      throw new Error(`LLM response blocked (${candidate.finishReason}).`);
+    }
+    const rawOut = candidate?.content?.parts?.[0]?.text ?? "";
+    if (!rawOut.trim()) {
+      throw new Error("LLM returned an empty response.");
+    }
+    const parsed = clampOutputLimits(req, extractJsonResponse(rawOut));
+    if (!parsed.text && parsed.hashtags.length === 0) {
+      throw new Error("LLM returned empty content.");
+    }
     return { ...parsed, model };
   }
 
   // Default: OpenAI-compatible chat completions endpoint
   const baseUrl = config.llm.baseUrl || "https://api.openai.com/v1";
-  const res = await fetchFn(`${baseUrl}/chat/completions`, {
-    method: "POST",
-    headers: {
-      "Content-Type": "application/json",
-      Authorization: `Bearer ${config.llm.apiKey}`
+  const res = await fetchWithTimeout(
+    `${baseUrl}/chat/completions`,
+    {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Authorization: `Bearer ${config.llm.apiKey}`
+      },
+      body: JSON.stringify({
+        model,
+        messages: [
+          { role: "system", content: system },
+          { role: "user", content: user }
+        ],
+        response_format: { type: "json_object" }
+      })
     },
-    body: JSON.stringify({
-      model,
-      messages: [
-        { role: "system", content: system },
-        { role: "user", content: user }
-      ],
-      response_format: { type: "json_object" }
-    })
-  });
+    LLM_TIMEOUT_MS,
+    fetchFn
+  );
   const textBody = await res.text();
   if (!res.ok) {
     throw new Error(`LLM request failed (${res.status}): ${textBody.slice(0, 300)}`);
   }
-  const data = JSON.parse(textBody) as {
-    choices?: Array<{ message?: { content?: string } }>;
+  let data: {
+    choices?: Array<{ finish_reason?: string; message?: { content?: string; refusal?: string } }>;
   };
-  const rawOut = data.choices?.[0]?.message?.content ?? "";
-  const parsed = extractJsonResponse(rawOut);
+  try {
+    data = JSON.parse(textBody) as typeof data;
+  } catch {
+    throw new Error("LLM returned malformed JSON.");
+  }
+  const choice = data.choices?.[0];
+  if (choice?.message?.refusal) {
+    throw new Error(`LLM refused request: ${choice.message.refusal}`);
+  }
+  if (choice?.finish_reason === "content_filter") {
+    throw new Error("LLM response was blocked by content filter.");
+  }
+  const rawOut = choice?.message?.content ?? "";
+  if (!rawOut.trim()) {
+    throw new Error("LLM returned an empty response.");
+  }
+  const parsed = clampOutputLimits(req, extractJsonResponse(rawOut));
+  if (!parsed.text && parsed.hashtags.length === 0) {
+    throw new Error("LLM returned empty content.");
+  }
   return { ...parsed, model };
 }

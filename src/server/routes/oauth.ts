@@ -1,8 +1,8 @@
 import { Router } from "express";
 import { z } from "zod";
-import { requireAuth } from "../auth.js";
+import { getSessionFromRequest, requireAuth } from "../auth.js";
 import { config, isProviderConfigured } from "../config.js";
-import { decryptToken, encryptToken, pkceChallenge, randomToken, sha256Hex } from "../crypto.js";
+import { decryptToken, encryptToken, pkceChallenge, randomToken, sha256Hex, timingSafeEqualStr } from "../crypto.js";
 import { query } from "../db.js";
 import type { OAuthProvider, PendingFacebookPage } from "../../shared/types.js";
 import {
@@ -118,6 +118,7 @@ oauthRouter.get("/:provider/start", requireAuth, async (req, res) => {
     [stateHash, provider, req.session!.idHash, codeVerifier, expiresAt.toISOString()]
   );
   void query(`DELETE FROM oauth_states WHERE expires_at < NOW()`).catch(() => undefined);
+  void query(`DELETE FROM pending_fb_selections WHERE expires_at < NOW()`).catch(() => undefined);
 
   if (provider === "google") {
     res.redirect(buildGoogleAuthUrl(rawState));
@@ -170,6 +171,16 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
   }
 
   const stateRow = stateRes.rows[0];
+  const currentSession = await getSessionFromRequest(req);
+  if (
+    !currentSession ||
+    !timingSafeEqualStr(stateRow.session_id_hash, currentSession.idHash)
+  ) {
+    redirectWithResult(res, {
+      error: "OAuth session mismatch. Please sign in and start connecting again."
+    });
+    return;
+  }
 
   try {
     if (provider === "google") {

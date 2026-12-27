@@ -1,4 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
+import { coverMimeTypeFromKey, fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
 import type { FacebookMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -69,30 +70,45 @@ export async function fetchFacebookPages(
   userAccessToken: string,
   fetchFn: typeof fetch = fetch
 ): Promise<FacebookPageRecord[]> {
-  const url = new URL(`${graphBase()}/me/accounts`);
-  url.searchParams.set("fields", "id,name,access_token,category,picture{url}");
-  url.searchParams.set("access_token", userAccessToken);
+  const initialUrl = new URL(`${graphBase()}/me/accounts`);
+  initialUrl.searchParams.set("fields", "id,name,access_token,category,picture{url}");
+  initialUrl.searchParams.set("limit", "100");
+  initialUrl.searchParams.set("access_token", userAccessToken);
 
-  const res = await fetchFn(url.toString());
-  const text = await res.text();
-  if (!res.ok) throw classifyHttpError(res.status, text, "FB_PAGES_FETCH_FAILED");
+  const pages: FacebookPageRecord[] = [];
+  let nextUrl: string | null = initialUrl.toString();
+  let pageCount = 0;
 
-  const data = JSON.parse(text) as {
-    data?: Array<{
-      id: string;
-      name: string;
-      access_token: string;
-      category?: string;
-      picture?: { data?: { url?: string } };
-    }>;
-  };
-  return (data.data ?? []).map((p) => ({
-    id: p.id,
-    name: p.name,
-    accessToken: p.access_token,
-    category: p.category,
-    pictureUrl: p.picture?.data?.url ?? null
-  }));
+  while (nextUrl && pageCount < 10) {
+    pageCount++;
+    const res = await fetchWithTimeout(nextUrl, {}, undefined, fetchFn);
+    const text = await res.text();
+    if (!res.ok) throw classifyHttpError(res.status, text, "FB_PAGES_FETCH_FAILED");
+
+    const data = safeJsonParse<{
+      data?: Array<{
+        id: string;
+        name: string;
+        access_token: string;
+        category?: string;
+        picture?: { data?: { url?: string } };
+      }>;
+      paging?: { next?: string };
+    }>(text, { code: "FB_PAGES_BAD_JSON", retryable: true });
+
+    for (const p of data.data ?? []) {
+      pages.push({
+        id: p.id,
+        name: p.name,
+        accessToken: p.access_token,
+        category: p.category,
+        pictureUrl: p.picture?.data?.url ?? null
+      });
+    }
+    nextUrl = data.paging?.next ?? null;
+  }
+
+  return pages;
 }
 
 export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOutcome> {
@@ -170,11 +186,16 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
 
     let finRes: Response;
     try {
-      finRes = await fetchFn(`${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/video_reels`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify(finishBody)
-      });
+      finRes = await fetchWithTimeout(
+        `${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/video_reels`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(finishBody)
+        },
+        undefined,
+        fetchFn
+      );
     } catch (err) {
       throw new ProviderError({
         code: "FB_FINISH_TIMEOUT",
@@ -193,6 +214,17 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
       }
       throw classifyHttpError(finRes.status, finText, "FB_REEL_FINISH_FAILED");
     }
+    const finData = safeJsonParse<{ success?: boolean; message?: string }>(finText, {
+      code: "FB_FINISH_BAD_JSON",
+      needsCheck: true
+    });
+    if (finData.success === false) {
+      throw new ProviderError({
+        code: "FB_FINISH_REJECTED",
+        message: finData.message || "Facebook rejected the Reel finish request (success=false).",
+        retryable: false
+      });
+    }
 
     await ctx.saveProgress({ status: "processing", containerId: "finished" });
   }
@@ -201,14 +233,21 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
   if (ctx.coverKey) {
     const coverBuf = await ctx.getCoverBuffer();
     if (coverBuf) {
+      const coverMime = coverMimeTypeFromKey(ctx.coverKey);
+      const coverExt = coverMime === "image/png" ? "png" : coverMime === "image/webp" ? "webp" : "jpg";
       const form = new FormData();
-      form.append("source", new Blob([coverBuf], { type: "image/jpeg" }), "cover.jpg");
+      form.append("source", new Blob([coverBuf], { type: coverMime }), `cover.${coverExt}`);
       form.append("is_preferred", "true");
       form.append("access_token", ctx.accessToken);
-      await fetchFn(`${graphBase()}/${encodeURIComponent(videoId)}/thumbnails`, {
-        method: "POST",
-        body: form
-      }).catch(() => undefined);
+      await fetchWithTimeout(
+        `${graphBase()}/${encodeURIComponent(videoId)}/thumbnails`,
+        {
+          method: "POST",
+          body: form
+        },
+        undefined,
+        fetchFn
+      ).catch(() => undefined);
     }
   }
 

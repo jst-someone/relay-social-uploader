@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import { query, withTransaction } from "../db.js";
 import { recordLog } from "../logger.js";
 import { createNotification } from "../notifications.js";
@@ -19,7 +20,9 @@ import { publishToFacebook } from "../providers/facebook.js";
 import { publishToTikTok } from "../providers/tiktok.js";
 
 export const MAX_JOB_ATTEMPTS = 5;
+export const MAX_PROCESSING_POLLS = 120; // ~20 min at 10s poll intervals
 export const STALE_LOCK_MINUTES = 5;
+export const LOCK_HEARTBEAT_MS = 60_000;
 
 export function computeBackoffMs(attempts: number): number {
   const base = 15_000 * Math.pow(2, Math.max(0, attempts - 1));
@@ -38,7 +41,9 @@ export function isTransientNetworkError(err: unknown): boolean {
     msg.includes("eai_again") ||
     msg.includes("fetch failed") ||
     msg.includes("socket hang up") ||
-    msg.includes("networkerror")
+    msg.includes("networkerror") ||
+    msg.includes("timed out") ||
+    msg.includes("aborterror")
   );
 }
 
@@ -54,6 +59,9 @@ interface ClaimedJobRow {
   container_id: string | null;
   remote_id: string | null;
   attempts: number;
+  poll_count: number;
+  scheduled_for: Date | null;
+  lock_token: string;
   storage_key: string;
   cover_key: string | null;
   mime_type: string;
@@ -62,8 +70,14 @@ interface ClaimedJobRow {
 }
 
 async function claimNextJob(): Promise<ClaimedJobRow | null> {
+  const lockToken = crypto.randomUUID();
   return withTransaction(async (client) => {
-    // Unified UTC scheduler: claims queued/uploading/processing jobs AND any due 'scheduled' job across ALL platforms
+    // Unified UTC scheduler with fenced lock_token:
+    // - Always honors next_attempt_at backoff (including for scheduled jobs).
+    // - Native YouTube/Facebook scheduled jobs upload BEFORE their scheduled_for publish time
+    //   when remote_id IS NULL, then wait until scheduled_for <= NOW() to finalize status.
+    // - Local-scheduled jobs (Instagram/TikTok/YT-without-publishAt/FB-without-scheduledPublishTime)
+    //   are claimed once scheduled_for <= NOW().
     const res = await client.query<ClaimedJobRow>(
       `WITH candidate AS (
          SELECT pp.id
@@ -72,13 +86,26 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
          JOIN videos v ON v.id = pp.video_id
          WHERE sa.status = 'connected'
            AND v.upload_status = 'uploaded'
+           AND (pp.next_attempt_at IS NULL OR pp.next_attempt_at <= NOW())
            AND (
-             (pp.status IN ('queued', 'uploading', 'processing')
-               AND (pp.next_attempt_at IS NULL OR pp.next_attempt_at <= NOW()))
-             OR
-             (pp.status = 'scheduled'
+             pp.status IN ('queued', 'uploading', 'processing')
+             OR (
+               pp.status = 'scheduled'
                AND pp.scheduled_for IS NOT NULL
-               AND pp.scheduled_for <= NOW())
+               AND (
+                 -- Native provider scheduling: upload ahead of publish time (at least while publishAt is still future)
+                 (
+                   pp.remote_id IS NULL
+                   AND (
+                     (pp.platform = 'youtube' AND COALESCE(pp.metadata_json->>'publishAt', '') <> '')
+                     OR (pp.platform = 'facebook' AND pp.metadata_json->>'videoState' = 'SCHEDULED' AND COALESCE(pp.metadata_json->>'scheduledPublishTime', '') <> '')
+                   )
+                 )
+                 OR
+                 -- Local scheduling (or already-uploaded native scheduled post reaching its publish time)
+                 pp.scheduled_for <= NOW()
+               )
+             )
            )
            AND (
              pp.locked_at IS NULL
@@ -90,6 +117,7 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
        )
        UPDATE platform_posts pp
        SET locked_at = NOW(),
+           lock_token = $2,
            updated_at = NOW()
        FROM candidate c
        JOIN videos v ON v.id = (SELECT video_id FROM platform_posts WHERE id = c.id)
@@ -106,12 +134,15 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
          pp.container_id,
          pp.remote_id,
          pp.attempts,
+         COALESCE(pp.poll_count, 0) AS poll_count,
+         pp.scheduled_for,
+         pp.lock_token,
          v.storage_key,
          v.cover_key,
          v.mime_type,
          v.size_bytes,
          COALESCE(v.title, v.original_filename) AS video_title`,
-      [String(STALE_LOCK_MINUTES)]
+      [String(STALE_LOCK_MINUTES), lockToken]
     );
     return res.rows[0] ?? null;
   });
@@ -130,11 +161,43 @@ function dispatchToProvider(platform: Platform, ctx: PostJobContext): Promise<Pu
   }
 }
 
+async function safeRecordLog(
+  level: "info" | "warn" | "error",
+  scope: string,
+  message: string,
+  meta?: Record<string, unknown>
+): Promise<void> {
+  try {
+    await recordLog(level, scope, message, meta);
+  } catch (err) {
+    console.warn(`[${scope}] Failed to record DB log:`, err instanceof Error ? err.message : err);
+  }
+}
+
+async function safeNotify(input: Parameters<typeof createNotification>[0]): Promise<void> {
+  try {
+    await createNotification(input);
+  } catch (err) {
+    console.warn("[notify] Failed to create notification:", err instanceof Error ? err.message : err);
+  }
+}
+
 export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void> {
+  const lockToken = job.lock_token;
+
+  // Heartbeat refreshes locked_at while long uploads are active so another worker never steals the lock
+  const heartbeat = setInterval(() => {
+    void query(
+      `UPDATE platform_posts SET locked_at = NOW() WHERE id = $1 AND lock_token = $2`,
+      [job.id, lockToken]
+    ).catch(() => undefined);
+  }, LOCK_HEARTBEAT_MS);
+  heartbeat.unref?.();
+
   const saveProgress: PostJobContext["saveProgress"] = async (patch) => {
     const sets: string[] = ["updated_at = NOW()"];
-    const values: unknown[] = [job.id];
-    let idx = 2;
+    const values: unknown[] = [job.id, lockToken];
+    let idx = 3;
 
     if (patch.status !== undefined) {
       sets.push(`status = $${idx++}`);
@@ -177,20 +240,30 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       values.push(patch.publishedAt ? patch.publishedAt.toISOString() : null);
     }
 
-    await query(`UPDATE platform_posts SET ${sets.join(", ")} WHERE id = $1`, values);
+    const updated = await query(
+      `UPDATE platform_posts SET ${sets.join(", ")} WHERE id = $1 AND lock_token = $2`,
+      values
+    );
+    if (updated.rowCount === 0) {
+      throw new ProviderError({
+        code: "LOCK_LOST",
+        message: "Job lock was lost to another worker; aborting stale write.",
+        retryable: false
+      });
+    }
   };
 
   try {
-    const { account, accessToken } = await getValidToken(job.social_account_id);
+    let { account, accessToken } = await getValidToken(job.social_account_id);
 
-    const ctx: PostJobContext = {
+    const buildCtx = (token: string): PostJobContext => ({
       postId: job.id,
       videoId: job.video_id,
       storageKey: job.storage_key,
       coverKey: job.cover_key,
       mimeType: job.mime_type,
       sizeBytes: Number(job.size_bytes),
-      accessToken,
+      accessToken: token,
       platformAccountId: account.platform_account_id,
       metadata: job.metadata_json,
       uploadSessionUrl: job.upload_session_url,
@@ -208,33 +281,146 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       getSignedCoverUrl: async (expiresInSec = 7200) =>
         job.cover_key ? getPresignedGetUrl(job.cover_key, expiresInSec) : null,
       getCoverBuffer: async () => (job.cover_key ? getObjectBuffer(job.cover_key) : null)
-    };
+    });
 
-    const outcome = await dispatchToProvider(job.platform, ctx);
-    const nextAttemptAt =
-      outcome.status === "processing"
-        ? new Date(Date.now() + (outcome.nextPollDelayMs ?? 10_000)).toISOString()
-        : null;
+    let outcome: PublishOutcome;
+    try {
+      outcome = await dispatchToProvider(job.platform, buildCtx(accessToken));
+    } catch (firstErr) {
+      // If a long upload crossed token expiry mid-flight (401), refresh once and resume safely
+      if (
+        firstErr instanceof ProviderError &&
+        firstErr.httpStatus === 401 &&
+        job.platform !== "facebook"
+      ) {
+        const refreshed = await getValidToken(job.social_account_id, { forceRefresh: true });
+        account = refreshed.account;
+        accessToken = refreshed.accessToken;
+        // Re-read saved offset/session/remote_id so we resume without repeating finished steps
+        const latest = await query<{
+          upload_session_url: string | null;
+          upload_offset: string | number;
+          container_id: string | null;
+          remote_id: string | null;
+          status: PostStatus;
+        }>(
+          `SELECT upload_session_url, upload_offset, container_id, remote_id, status
+           FROM platform_posts WHERE id = $1 AND lock_token = $2`,
+          [job.id, lockToken]
+        );
+        if (latest.rows[0]) {
+          job.upload_session_url = latest.rows[0].upload_session_url;
+          job.upload_offset = latest.rows[0].upload_offset;
+          job.container_id = latest.rows[0].container_id;
+          job.remote_id = latest.rows[0].remote_id;
+          job.status = latest.rows[0].status;
+        }
+        outcome = await dispatchToProvider(job.platform, buildCtx(accessToken));
+      } else {
+        throw firstErr;
+      }
+    }
+
+    // Enforce max processing poll count so stuck IG/FB/TikTok jobs never poll forever
+    if (outcome.status === "processing") {
+      const nextPollCount = job.poll_count + 1;
+      if (nextPollCount >= MAX_PROCESSING_POLLS) {
+        await query(
+          `UPDATE platform_posts
+           SET status = 'needs_check',
+               poll_count = $3,
+               error_code = 'PROCESSING_TIMEOUT',
+               error_message = $4,
+               next_attempt_at = NULL,
+               locked_at = NULL,
+               lock_token = NULL,
+               updated_at = NOW()
+           WHERE id = $1 AND lock_token = $2`,
+          [
+            job.id,
+            lockToken,
+            nextPollCount,
+            `Stopped polling after ${nextPollCount} checks (~20 min). Verify post status on ${job.platform}.`
+          ]
+        );
+        await safeRecordLog("warn", "runner", `${job.platform} processing poll limit reached.`, {
+          postId: job.id
+        });
+        await safeNotify({
+          kind: "needs_check",
+          title: `Check ${job.platform} processing`,
+          message: `"${job.video_title}" exceeded polling timeout. Check on ${job.platform} before retrying.`,
+          videoId: job.video_id
+        });
+        return;
+      }
+
+      const nextAttemptAt = new Date(Date.now() + (outcome.nextPollDelayMs ?? 10_000)).toISOString();
+      await query(
+        `UPDATE platform_posts
+         SET status = 'processing',
+             remote_id = COALESCE($3, remote_id),
+             published_url = COALESCE($4, published_url),
+             actual_privacy = COALESCE($5, actual_privacy),
+             actual_processing_status = COALESCE($6, actual_processing_status),
+             ai_label_verified = COALESCE($7, ai_label_verified),
+             poll_count = $8,
+             processing_started_at = COALESCE(processing_started_at, NOW()),
+             error_code = NULL,
+             error_message = NULL,
+             next_attempt_at = $9,
+             locked_at = NULL,
+             lock_token = NULL,
+             updated_at = NOW()
+         WHERE id = $1 AND lock_token = $2`,
+        [
+          job.id,
+          lockToken,
+          outcome.remoteId ?? null,
+          outcome.publishedUrl ?? null,
+          outcome.actualPrivacy ?? null,
+          outcome.actualProcessingStatus ?? null,
+          outcome.aiLabelVerified ?? null,
+          nextPollCount,
+          nextAttemptAt
+        ]
+      );
+      return;
+    }
+
+    // Native provider scheduling (YouTube publishAt / Facebook SCHEDULED):
+    // Park next_attempt_at at the scheduled publish time so the runner does not reclaim in a loop!
+    let nextAttemptAt: string | null = null;
+    if (outcome.status === "scheduled") {
+      const targetMs = job.scheduled_for ? job.scheduled_for.getTime() : NaN;
+      const parkMs = Number.isFinite(targetMs) && targetMs > Date.now()
+        ? targetMs
+        : Date.now() + 15 * 60_000;
+      nextAttemptAt = new Date(parkMs).toISOString();
+    }
+
     const isTerminalSuccess =
       outcome.status === "published" || outcome.status === "draft_sent";
 
     await query(
       `UPDATE platform_posts
-       SET status = $2,
-           remote_id = COALESCE($3, remote_id),
-           published_url = COALESCE($4, published_url),
-           actual_privacy = COALESCE($5, actual_privacy),
-           actual_processing_status = COALESCE($6, actual_processing_status),
-           ai_label_verified = COALESCE($7, ai_label_verified),
+       SET status = $3,
+           remote_id = COALESCE($4, remote_id),
+           published_url = COALESCE($5, published_url),
+           actual_privacy = COALESCE($6, actual_privacy),
+           actual_processing_status = COALESCE($7, actual_processing_status),
+           ai_label_verified = COALESCE($8, ai_label_verified),
            error_code = NULL,
            error_message = NULL,
-           next_attempt_at = $8,
+           next_attempt_at = $9,
            locked_at = NULL,
-           published_at = CASE WHEN $9 THEN COALESCE(published_at, NOW()) ELSE published_at END,
+           lock_token = NULL,
+           published_at = CASE WHEN $10 THEN COALESCE(published_at, NOW()) ELSE published_at END,
            updated_at = NOW()
-       WHERE id = $1`,
+       WHERE id = $1 AND lock_token = $2`,
       [
         job.id,
+        lockToken,
         outcome.status,
         outcome.remoteId ?? null,
         outcome.publishedUrl ?? null,
@@ -246,22 +432,24 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       ]
     );
 
+    // Log/notification writes are best-effort OUTSIDE failure catch so a DB blip
+    // after publish can never flip a live post to 'failed'.
     if (outcome.status === "published") {
-      await recordLog("info", "runner", `Published "${job.video_title}" to ${job.platform}.`, {
+      await safeRecordLog("info", "runner", `Published "${job.video_title}" to ${job.platform}.`, {
         postId: job.id,
         remoteId: outcome.remoteId
       });
-      await createNotification({
+      await safeNotify({
         kind: "success",
         title: `Published to ${job.platform}`,
         message: `"${job.video_title}" is now live.`,
         videoId: job.video_id
       });
     } else if (outcome.status === "draft_sent") {
-      await recordLog("info", "runner", `Sent "${job.video_title}" draft to ${job.platform}.`, {
+      await safeRecordLog("info", "runner", `Sent "${job.video_title}" draft to ${job.platform}.`, {
         postId: job.id
       });
-      await createNotification({
+      await safeNotify({
         kind: job.platform === "tiktok" ? "tiktok_draft" : "success",
         title: job.platform === "tiktok" ? "TikTok draft ready in inbox" : `Draft sent to ${job.platform}`,
         message:
@@ -270,20 +458,33 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
             : `"${job.video_title}" saved as draft.`,
         videoId: job.video_id
       });
+    } else if (outcome.status === "scheduled") {
+      await safeRecordLog("info", "runner", `Uploaded and scheduled "${job.video_title}" on ${job.platform}.`, {
+        postId: job.id,
+        remoteId: outcome.remoteId,
+        nextAttemptAt
+      });
     }
   } catch (err) {
+    // Never overwrite state if lock was lost to another worker
+    if (err instanceof ProviderError && err.code === "LOCK_LOST") {
+      await safeRecordLog("warn", "runner", `Aborted stale worker write for post ${job.id}.`);
+      return;
+    }
+
     if (err instanceof NeedsReconnectError) {
       await query(
         `UPDATE platform_posts
          SET error_code = 'NEEDS_RECONNECT',
-             error_message = $2,
+             error_message = $3,
              locked_at = NULL,
+             lock_token = NULL,
              next_attempt_at = NULL,
              updated_at = NOW()
-         WHERE id = $1`,
-        [job.id, err.message]
+         WHERE id = $1 AND lock_token = $2`,
+        [job.id, lockToken, err.message]
       );
-      await createNotification({
+      await safeNotify({
         kind: "reconnect",
         title: `Reconnect ${job.platform}`,
         message: err.message,
@@ -302,19 +503,20 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           });
 
     if (pErr.needsReconnect) {
-      await markAccountNeedsReconnect(job.social_account_id, pErr.message);
+      await markAccountNeedsReconnect(job.social_account_id, pErr.message).catch(() => undefined);
       await query(
         `UPDATE platform_posts
-         SET error_code = $2,
-             error_message = $3,
+         SET error_code = $3,
+             error_message = $4,
              locked_at = NULL,
+             lock_token = NULL,
              next_attempt_at = NULL,
              updated_at = NOW()
-         WHERE id = $1`,
-        [job.id, pErr.code, pErr.message]
+         WHERE id = $1 AND lock_token = $2`,
+        [job.id, lockToken, pErr.code, pErr.message]
       );
-      await recordLog("warn", "runner", `Auth expired for ${job.platform}: ${pErr.code}`, { postId: job.id });
-      await createNotification({
+      await safeRecordLog("warn", "runner", `Auth expired for ${job.platform}: ${pErr.code}`, { postId: job.id });
+      await safeNotify({
         kind: "reconnect",
         title: `Reconnect ${job.platform}`,
         message: pErr.message,
@@ -327,18 +529,19 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       await query(
         `UPDATE platform_posts
          SET status = 'needs_check',
-             error_code = $2,
-             error_message = $3,
+             error_code = $3,
+             error_message = $4,
              locked_at = NULL,
+             lock_token = NULL,
              next_attempt_at = NULL,
              updated_at = NOW()
-         WHERE id = $1`,
-        [job.id, pErr.code, pErr.message]
+         WHERE id = $1 AND lock_token = $2`,
+        [job.id, lockToken, pErr.code, pErr.message]
       );
-      await recordLog("warn", "runner", `${job.platform} needs check (${pErr.code}): ${pErr.message}`, {
+      await safeRecordLog("warn", "runner", `${job.platform} needs check (${pErr.code}): ${pErr.message}`, {
         postId: job.id
       });
-      await createNotification({
+      await safeNotify({
         kind: "needs_check",
         title: `Check ${job.platform} before retry`,
         message: pErr.message,
@@ -353,16 +556,17 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       const nextAt = new Date(Date.now() + delayMs).toISOString();
       await query(
         `UPDATE platform_posts
-         SET attempts = $2,
-             error_code = $3,
-             error_message = $4,
-             next_attempt_at = $5,
+         SET attempts = $3,
+             error_code = $4,
+             error_message = $5,
+             next_attempt_at = $6,
              locked_at = NULL,
+             lock_token = NULL,
              updated_at = NOW()
-         WHERE id = $1`,
-        [job.id, nextAttempts, pErr.code, pErr.message, nextAt]
+         WHERE id = $1 AND lock_token = $2`,
+        [job.id, lockToken, nextAttempts, pErr.code, pErr.message, nextAt]
       );
-      await recordLog(
+      await safeRecordLog(
         "warn",
         "runner",
         `Retrying ${job.platform} job (attempt ${nextAttempts}/${MAX_JOB_ATTEMPTS}): ${pErr.code}`,
@@ -372,45 +576,62 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       await query(
         `UPDATE platform_posts
          SET status = 'failed',
-             attempts = $2,
-             error_code = $3,
-             error_message = $4,
+             attempts = $3,
+             error_code = $4,
+             error_message = $5,
              next_attempt_at = NULL,
              locked_at = NULL,
+             lock_token = NULL,
              updated_at = NOW()
-         WHERE id = $1`,
-        [job.id, nextAttempts, pErr.code, pErr.message]
+         WHERE id = $1 AND lock_token = $2`,
+        [job.id, lockToken, nextAttempts, pErr.code, pErr.message]
       );
-      await recordLog("error", "runner", `Failed ${job.platform} job (${pErr.code}): ${pErr.message}`, {
+      await safeRecordLog("error", "runner", `Failed ${job.platform} job (${pErr.code}): ${pErr.message}`, {
         postId: job.id
       });
-      await createNotification({
+      await safeNotify({
         kind: "failure",
         title: `${job.platform} upload failed`,
         message: `${pErr.code}: ${pErr.message}`,
         videoId: job.video_id
       });
     }
+  } finally {
+    clearInterval(heartbeat);
   }
 }
 
 let runningTick = false;
+let activeTickPromise: Promise<boolean> | null = null;
 let timerHandle: NodeJS.Timeout | null = null;
 
 export async function runJobTick(): Promise<boolean> {
   if (runningTick) return false;
   runningTick = true;
-  try {
-    const job = await claimNextJob();
-    if (!job) return false;
-    await processSingleClaimedJob(job);
-    return true;
-  } catch (err) {
-    await recordLog("error", "runner", `Tick error: ${err instanceof Error ? err.message : err}`);
-    return false;
-  } finally {
-    runningTick = false;
-  }
+  const work = (async () => {
+    try {
+      const job = await claimNextJob();
+      if (!job) return false;
+      await processSingleClaimedJob(job);
+      return true;
+    } catch (err) {
+      await safeRecordLog("error", "runner", `Tick error: ${err instanceof Error ? err.message : err}`);
+      return false;
+    } finally {
+      runningTick = false;
+      activeTickPromise = null;
+    }
+  })();
+  activeTickPromise = work;
+  return work;
+}
+
+export async function waitForRunnerIdle(timeoutMs = 10_000): Promise<void> {
+  if (!activeTickPromise) return;
+  await Promise.race([
+    activeTickPromise.catch(() => undefined),
+    new Promise((resolve) => setTimeout(resolve, timeoutMs))
+  ]);
 }
 
 export function startJobRunner(intervalMs = 4000): void {

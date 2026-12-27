@@ -121,6 +121,7 @@ export function ComposePage({
   const [coverPreviewUrl, setCoverPreviewUrl] = useState<string | null>(null);
   const [coverKey, setCoverKey] = useState<string | null>(null);
   const [uploadingCover, setUploadingCover] = useState(false);
+  const pendingCoverRef = useRef<{ blob: Blob; previewUrl: string; contentType: string } | null>(null);
 
   // Common fields
   const [commonTitle, setCommonTitle] = useState("");
@@ -461,6 +462,11 @@ export function ComposePage({
       setProbeError(complete.probeError);
       setValidation(complete.validation);
       setUpload((prev) => ({ ...prev, phase: "ready", videoId: init.videoId }));
+      if (pendingCoverRef.current) {
+        const pending = pendingCoverRef.current;
+        pendingCoverRef.current = null;
+        void uploadCoverBlobForVideo(init.videoId, pending.blob, pending.previewUrl, pending.contentType);
+      }
       notify("Upload complete & validated with FFprobe.", "success");
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") {
@@ -481,15 +487,16 @@ export function ComposePage({
     setUpload(INITIAL_UPLOAD);
   };
 
-  const uploadCoverBlob = async (blob: Blob, previewUrl: string, contentType: string) => {
+  const uploadCoverBlobForVideo = async (
+    targetVideoId: string,
+    blob: Blob,
+    previewUrl: string,
+    contentType: string
+  ) => {
     setCoverPreviewUrl(previewUrl);
-    if (!upload.videoId) {
-      notify("Frame selected — upload your video to save the cover to Backblaze B2.", "info");
-      return;
-    }
     setUploadingCover(true);
     try {
-      const { coverKey: key, uploadUrl } = await api.requestCoverUpload(upload.videoId, contentType);
+      const { coverKey: key, uploadUrl } = await api.requestCoverUpload(targetVideoId, contentType);
       const putRes = await fetch(uploadUrl, {
         method: "PUT",
         headers: { "Content-Type": contentType },
@@ -503,6 +510,17 @@ export function ComposePage({
     } finally {
       setUploadingCover(false);
     }
+  };
+
+  const uploadCoverBlob = async (blob: Blob, previewUrl: string, contentType: string) => {
+    setCoverPreviewUrl(previewUrl);
+    if (!upload.videoId) {
+      pendingCoverRef.current = { blob, previewUrl, contentType };
+      notify("Cover saved locally — it will upload automatically when the video finishes.", "info");
+      return;
+    }
+    pendingCoverRef.current = null;
+    await uploadCoverBlobForVideo(upload.videoId, blob, previewUrl, contentType);
   };
 
   const addHashtagsFromInput = () => {
@@ -530,9 +548,16 @@ export function ComposePage({
 
   const handleConfirmPublish = async () => {
     if (!upload.videoId) return;
-    if (scheduleMode === "schedule" && !scheduleLocal) {
-      notify("Pick a future date/time or switch back to Publish now.", "error");
-      return;
+    if (scheduleMode === "schedule") {
+      if (!scheduleLocal) {
+        notify("Pick a future date/time or switch back to Publish now.", "error");
+        return;
+      }
+      const parsedMs = Date.parse(scheduleLocal);
+      if (Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000) {
+        notify("Scheduled time must be at least 1 minute in the future.", "error");
+        return;
+      }
     }
     const scheduledForUtc =
       scheduleMode === "schedule" && scheduleLocal ? new Date(scheduleLocal).toISOString() : null;
@@ -573,7 +598,7 @@ export function ComposePage({
         };
       });
 
-      await api.publishVideo(upload.videoId, {
+      const res = await api.publishVideo(upload.videoId, {
         title: commonTitle || upload.filename,
         defaultCaption: composedCommonCaption,
         folderId: folderId || null,
@@ -582,12 +607,16 @@ export function ComposePage({
         targets
       });
       setShowReview(false);
-      notify(
-        scheduledForUtc
-          ? `Scheduled ${targets.length} account(s) for ${new Date(scheduledForUtc).toLocaleString()}.`
-          : `Queued publishing to ${targets.length} account(s).`,
-        "success"
-      );
+      if (res.createdCount === 0) {
+        notify("These accounts already have a post queued or published for this video.", "info");
+      } else {
+        notify(
+          scheduledForUtc
+            ? `Scheduled ${res.createdCount} account(s) for ${new Date(scheduledForUtc).toLocaleString()}.`
+            : `Queued publishing to ${res.createdCount} account(s).`,
+          "success"
+        );
+      }
       onPublished(upload.videoId);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Publish failed.", "error");
@@ -955,8 +984,12 @@ export function ComposePage({
                       reader.readAsDataURL(file);
                     }}
                     onClearCover={() => {
+                      pendingCoverRef.current = null;
                       setCoverPreviewUrl(null);
                       setCoverKey(null);
+                      if (upload.videoId) {
+                        void api.clearCover(upload.videoId).catch(() => undefined);
+                      }
                     }}
                     uploading={uploadingCover}
                   />

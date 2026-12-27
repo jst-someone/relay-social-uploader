@@ -99,9 +99,11 @@ export function CalendarPage({
       });
     }
     const first = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
+    const daysInMonth = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0).getDate();
+    const totalCells = first.getDay() + daysInMonth > 35 ? 42 : 35;
     const start = new Date(first);
     start.setDate(first.getDate() - first.getDay());
-    return Array.from({ length: 35 }, (_, i) => {
+    return Array.from({ length: totalCells }, (_, i) => {
       const d = new Date(start);
       d.setDate(start.getDate() + i);
       return d;

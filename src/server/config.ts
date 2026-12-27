@@ -56,7 +56,8 @@ function cleanUrl(raw: string): string {
 export function normalizeB2Endpoint(raw: string): string {
   const trimmed = cleanUrl(raw.trim());
   if (!trimmed) return "";
-  if (/^https?:\/\//i.test(trimmed)) return trimmed;
+  if (/^https:\/\//i.test(trimmed)) return trimmed;
+  if (/^http:\/\//i.test(trimmed)) return trimmed.replace(/^http:\/\//i, "https://");
   return `https://${trimmed}`;
 }
 
@@ -65,6 +66,19 @@ export function deriveB2Region(endpoint: string, explicitRegion: string): string
   if (region) return region;
   const match = endpoint.match(/s3\.([a-z0-9-]+)\.backblazeb2\.com/i);
   return match ? match[1].toLowerCase() : "";
+}
+
+export function isB2EndpointRegionConsistent(endpoint: string, region: string): boolean {
+  if (!endpoint || !region) return false;
+  const match = endpoint.match(/s3\.([a-z0-9-]+)\.backblazeb2\.com/i);
+  if (!match) return true; // Non-standard custom S3-compatible endpoint
+  return match[1].toLowerCase() === region.trim().toLowerCase();
+}
+
+export function parseCleanupDays(raw: string | undefined, fallback = 7): number {
+  const parsed = Number(raw);
+  if (!Number.isFinite(parsed) || parsed < 1) return fallback;
+  return Math.min(365, Math.floor(parsed));
 }
 
 export function loadConfig(): AppConfig {
@@ -117,7 +131,7 @@ export function loadConfig(): AppConfig {
       baseUrl: cleanUrl(process.env.LLM_BASE_URL || "")
     },
     enableAnalyticsScopes: process.env.ENABLE_ANALYTICS_SCOPES === "true",
-    r2CleanupDays: Math.max(1, Number(process.env.B2_CLEANUP_DAYS || process.env.R2_CLEANUP_DAYS || 7))
+    r2CleanupDays: parseCleanupDays(process.env.B2_CLEANUP_DAYS || process.env.R2_CLEANUP_DAYS, 7)
   };
 }
 
@@ -144,12 +158,22 @@ export function isLlmConfigured(): boolean {
   return Boolean(config.llm.apiKey);
 }
 
+function isPlaceholder(val: string): boolean {
+  const lower = val.trim().toLowerCase();
+  return (
+    lower.startsWith("replace-with-") ||
+    lower.startsWith("your-") ||
+    lower.includes("user:password@host") ||
+    lower.includes("...")
+  );
+}
+
 export function validateRequiredConfig(cfg: AppConfig): string[] {
   const missing: string[] = [];
-  if (!cfg.databaseUrl) missing.push("DATABASE_URL");
-  if (!cfg.tokenEncKey) missing.push("TOKEN_ENC_KEY");
-  if (!cfg.sessionSecret) missing.push("SESSION_SECRET");
-  if (!cfg.adminEmail) missing.push("ADMIN_EMAIL");
-  if (!cfg.adminPasswordHash) missing.push("ADMIN_PASSWORD_HASH");
+  if (!cfg.databaseUrl || (cfg.isProduction && isPlaceholder(cfg.databaseUrl))) missing.push("DATABASE_URL");
+  if (!cfg.tokenEncKey || (cfg.isProduction && isPlaceholder(cfg.tokenEncKey))) missing.push("TOKEN_ENC_KEY");
+  if (!cfg.sessionSecret || (cfg.isProduction && isPlaceholder(cfg.sessionSecret))) missing.push("SESSION_SECRET");
+  if (!cfg.adminEmail || (cfg.isProduction && isPlaceholder(cfg.adminEmail))) missing.push("ADMIN_EMAIL");
+  if (!cfg.adminPasswordHash || (cfg.isProduction && isPlaceholder(cfg.adminPasswordHash))) missing.push("ADMIN_PASSWORD_HASH");
   return missing;
 }

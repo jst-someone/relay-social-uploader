@@ -56,8 +56,13 @@ export function classifyHttpError(
     // Keep raw text snippet
   }
 
-  const isAuth = status === 401;
-  const isRetryable = status === 429 || status >= 500;
+  const normalizedCode = code.split("/")[0];
+  const isAuth =
+    status === 401 ||
+    normalizedCode === "190" ||
+    normalizedCode === "invalid_grant" ||
+    normalizedCode === "access_token_invalid";
+  const isRetryable = !isAuth && (status === 429 || status >= 500);
   return new ProviderError({
     message: message || `HTTP ${status}`,
     code,

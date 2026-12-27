@@ -1,4 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
+import { coverMimeTypeFromKey, fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
 import type { YouTubeMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -266,23 +267,39 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       const stream = await ctx.getRangeStream(offset, endInclusive);
       const chunkBuffer = await readStreamToBuffer(stream);
 
-      const putRes = await fetchFn(sessionUrl, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${ctx.accessToken}`,
-          "Content-Type": ctx.mimeType || "video/mp4",
-          "Content-Length": String(chunkLen),
-          "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
+      const putRes = await fetchWithTimeout(
+        sessionUrl,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${ctx.accessToken}`,
+            "Content-Type": ctx.mimeType || "video/mp4",
+            "Content-Length": String(chunkLen),
+            "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
+          },
+          body: chunkBuffer
         },
-        body: chunkBuffer
-      });
+        UPLOAD_FETCH_TIMEOUT_MS,
+        fetchFn
+      );
 
       if (putRes.status === 308) {
         const confirmed = parseRangeHeaderEnd(putRes.headers.get("range"));
-        offset = confirmed ?? endInclusive + 1;
+        if (confirmed === null || confirmed <= offset) {
+          throw new ProviderError({
+            code: "YOUTUBE_RANGE_MISSING",
+            message: "YouTube returned 308 without a valid advancing Range header; retrying safely from last confirmed offset.",
+            retryable: true
+          });
+        }
+        offset = confirmed;
         await ctx.saveProgress({ status: "uploading", uploadOffset: offset });
       } else if (putRes.status === 200 || putRes.status === 201) {
-        const data = (await putRes.json()) as { id?: string };
+        const putText = await putRes.text();
+        const data = safeJsonParse<{ id?: string }>(putText, {
+          code: "YOUTUBE_BAD_JSON",
+          needsCheck: true
+        });
         if (!data.id) {
           throw new ProviderError({
             code: "YOUTUBE_NO_VIDEO_ID",
@@ -316,30 +333,33 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   if (ctx.coverKey) {
     const coverBuf = await ctx.getCoverBuffer();
     if (coverBuf) {
-      const thumbRes = await fetchFn(
+      const thumbRes = await fetchWithTimeout(
         `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}`,
         {
           method: "POST",
           headers: {
             Authorization: `Bearer ${ctx.accessToken}`,
-            "Content-Type": "image/jpeg"
+            "Content-Type": coverMimeTypeFromKey(ctx.coverKey)
           },
           body: coverBuf
-        }
+        },
+        undefined,
+        fetchFn
       );
       if (!thumbRes.ok) {
-        // Non-fatal: video is already uploaded; record warning in logs only
         console.warn(`[youtube] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
       }
     }
   }
 
   // Step 4: Read back actual privacy & processing status (important for unverified GCP apps)
-  const checkRes = await fetchFn(
+  const checkRes = await fetchWithTimeout(
     `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id=${encodeURIComponent(videoId)}`,
     {
       headers: { Authorization: `Bearer ${ctx.accessToken}` }
-    }
+    },
+    undefined,
+    fetchFn
   );
 
   let actualPrivacy: string | null = null;
@@ -347,23 +367,34 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   let aiLabelVerified: boolean | null = null;
 
   if (checkRes.ok) {
-    const checkData = (await checkRes.json()) as {
+    const checkText = await checkRes.text();
+    const checkData = safeJsonParse<{
       items?: Array<{
         status?: {
           privacyStatus?: string;
           containsSyntheticMedia?: boolean;
           uploadStatus?: string;
+          rejectionReason?: string;
+          failureReason?: string;
         };
         processingDetails?: {
           processingStatus?: string;
         };
       }>;
-    };
+    }>(checkText, { code: "YOUTUBE_READBACK_BAD_JSON", retryable: true });
     const item = checkData.items?.[0];
     if (item) {
+      const uploadStatus = item.status?.uploadStatus;
+      if (uploadStatus === "rejected" || uploadStatus === "failed") {
+        throw new ProviderError({
+          code: `YOUTUBE_UPLOAD_${uploadStatus.toUpperCase()}`,
+          message: `YouTube ${uploadStatus} video: ${item.status?.rejectionReason || item.status?.failureReason || "unknown reason"}`,
+          retryable: false
+        });
+      }
       actualPrivacy = item.status?.privacyStatus ?? null;
       actualProcessingStatus =
-        item.processingDetails?.processingStatus ?? item.status?.uploadStatus ?? null;
+        item.processingDetails?.processingStatus ?? uploadStatus ?? null;
       if (typeof item.status?.containsSyntheticMedia === "boolean") {
         aiLabelVerified = item.status.containsSyntheticMedia;
       }

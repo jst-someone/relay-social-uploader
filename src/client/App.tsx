@@ -43,14 +43,15 @@ type Route =
   | { page: "video"; videoId: string };
 
 function parseRoute(pathname: string): Route {
-  if (pathname.startsWith("/calendar")) return { page: "calendar" };
-  if (pathname.startsWith("/library")) return { page: "library" };
-  if (pathname.startsWith("/automation")) return { page: "automation" };
-  if (pathname.startsWith("/analytics")) return { page: "analytics" };
-  if (pathname.startsWith("/history")) return { page: "history" };
-  if (pathname.startsWith("/connections")) return { page: "connections" };
-  if (pathname.startsWith("/settings")) return { page: "settings" };
-  const match = pathname.match(/^\/videos\/([0-9a-fA-F-]+)$/);
+  const clean = pathname.replace(/\/+$/, "") || "/";
+  if (clean === "/calendar") return { page: "calendar" };
+  if (clean === "/library") return { page: "library" };
+  if (clean === "/automation") return { page: "automation" };
+  if (clean === "/analytics") return { page: "analytics" };
+  if (clean === "/history") return { page: "history" };
+  if (clean === "/connections") return { page: "connections" };
+  if (clean === "/settings") return { page: "settings" };
+  const match = clean.match(/^\/videos\/([0-9a-fA-F-]+)$/);
   if (match) return { page: "video", videoId: match[1] };
   return { page: "compose" };
 }
@@ -86,8 +87,19 @@ function AppShell() {
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifOpen, setNotifOpen] = useState(false);
+  const [seenNotifIds] = useState<Set<string>>(() => new Set());
+  const [initialNotifsLoaded, setInitialNotifsLoaded] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
-  const [dark, setDark] = useState(true);
+  const [dark, setDark] = useState(() => {
+    try {
+      const saved = window.localStorage.getItem("relay_theme");
+      if (saved === "light") return false;
+      if (saved === "dark") return true;
+      return window.matchMedia?.("(prefers-color-scheme: light)").matches ? false : true;
+    } catch {
+      return true;
+    }
+  });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
 
   const navigate = useCallback((next: Route) => {
@@ -108,6 +120,11 @@ function AppShell() {
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
+    try {
+      window.localStorage.setItem("relay_theme", dark ? "dark" : "light");
+    } catch {
+      // ignore storage errors
+    }
   }, [dark]);
 
   const loadAccounts = useCallback(async () => {
@@ -122,12 +139,30 @@ function AppShell() {
   const loadNotifications = useCallback(async () => {
     try {
       const res = await api.listNotifications();
-      setNotifications(Array.isArray(res.notifications) ? res.notifications : []);
+      const list = Array.isArray(res.notifications) ? res.notifications : [];
+      if (
+        initialNotifsLoaded &&
+        typeof Notification !== "undefined" &&
+        Notification.permission === "granted"
+      ) {
+        for (const n of list) {
+          if (!n.readAt && !seenNotifIds.has(n.id)) {
+            try {
+              new Notification(n.title, { body: n.message });
+            } catch {
+              // ignore browser notification errors
+            }
+          }
+        }
+      }
+      for (const n of list) seenNotifIds.add(n.id);
+      if (!initialNotifsLoaded) setInitialNotifsLoaded(true);
+      setNotifications(list);
       setUnreadCount(typeof res.unreadCount === "number" ? res.unreadCount : 0);
     } catch {
       // ignore
     }
-  }, []);
+  }, [initialNotifsLoaded, seenNotifIds]);
 
   const checkSession = useCallback(async () => {
     try {

@@ -1,4 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
+import { fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
 import type { TikTokMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -176,17 +177,22 @@ export async function queryTikTokCreatorInfo(
   duetDisabled: boolean;
   stitchDisabled: boolean;
 }> {
-  const res = await fetchFn("https://open.tiktokapis.com/v2/post/publish/creator_info/query/", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${accessToken}`,
-      "Content-Type": "application/json; charset=UTF-8"
-    }
-  });
+  const res = await fetchWithTimeout(
+    "https://open.tiktokapis.com/v2/post/publish/creator_info/query/",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8"
+      }
+    },
+    undefined,
+    fetchFn
+  );
   const text = await res.text();
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_CREATOR_INFO_FAILED");
 
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     data?: {
       privacy_level_options?: string[];
       max_video_post_duration_sec?: number;
@@ -194,7 +200,15 @@ export async function queryTikTokCreatorInfo(
       duet_disabled?: boolean;
       stitch_disabled?: boolean;
     };
-  };
+    error?: { code?: string; message?: string };
+  }>(text, { code: "TIKTOK_CREATOR_INFO_BAD_JSON", retryable: true });
+  if (data.error?.code && data.error.code !== "ok") {
+    throw new ProviderError({
+      code: data.error.code,
+      message: data.error.message || data.error.code,
+      needsReconnect: data.error.code === "access_token_invalid"
+    });
+  }
   return {
     privacyLevelOptions: data.data?.privacy_level_options ?? ["SELF_ONLY"],
     maxVideoPostDurationSec: data.data?.max_video_post_duration_sec ?? 600,
@@ -322,15 +336,20 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
       const stream = await ctx.getRangeStream(offset, endInclusive);
       const buffer = await readStreamToBuffer(stream);
 
-      const putRes = await fetchFn(uploadUrl, {
-        method: "PUT",
-        headers: {
-          "Content-Type": ctx.mimeType || "video/mp4",
-          "Content-Length": String(chunkLen),
-          "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
+      const putRes = await fetchWithTimeout(
+        uploadUrl,
+        {
+          method: "PUT",
+          headers: {
+            "Content-Type": ctx.mimeType || "video/mp4",
+            "Content-Length": String(chunkLen),
+            "Content-Range": `bytes ${offset}-${endInclusive}/${ctx.sizeBytes}`
+          },
+          body: buffer
         },
-        body: buffer
-      });
+        UPLOAD_FETCH_TIMEOUT_MS,
+        fetchFn
+      );
 
       if (putRes.status !== 200 && putRes.status !== 201 && putRes.status !== 206) {
         throw classifyHttpError(putRes.status, await putRes.text(), "TIKTOK_CHUNK_FAILED");
@@ -344,25 +363,39 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
   }
 
   // Step 3: Poll publish status
-  const statusRes = await fetchFn("https://open.tiktokapis.com/v2/post/publish/status/fetch/", {
-    method: "POST",
-    headers: {
-      Authorization: `Bearer ${ctx.accessToken}`,
-      "Content-Type": "application/json; charset=UTF-8"
+  const statusRes = await fetchWithTimeout(
+    "https://open.tiktokapis.com/v2/post/publish/status/fetch/",
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${ctx.accessToken}`,
+        "Content-Type": "application/json; charset=UTF-8"
+      },
+      body: JSON.stringify({ publish_id: publishId })
     },
-    body: JSON.stringify({ publish_id: publishId })
-  });
+    undefined,
+    fetchFn
+  );
   const statusText = await statusRes.text();
   if (!statusRes.ok) throw classifyHttpError(statusRes.status, statusText, "TIKTOK_STATUS_FAILED");
 
-  const statusData = JSON.parse(statusText) as {
+  const statusData = safeJsonParse<{
     data?: {
       status?: string;
       fail_reason?: string;
       publicaly_available_post_id?: number[];
     };
     error?: { code?: string; message?: string };
-  };
+  }>(statusText, { code: "TIKTOK_STATUS_BAD_JSON", retryable: true });
+  if (statusData.error?.code && statusData.error.code !== "ok") {
+    const code = statusData.error.code;
+    throw new ProviderError({
+      code,
+      message: statusData.error.message || code,
+      retryable: code === "rate_limit_exceeded" || code === "internal_error",
+      needsReconnect: code === "access_token_invalid"
+    });
+  }
   const ttStatus = statusData.data?.status ?? "PROCESSING_UPLOAD";
 
   if (ttStatus === "FAILED") {

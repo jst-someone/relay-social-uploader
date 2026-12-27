@@ -82,7 +82,10 @@ export function formatDuration(seconds: number | null): string {
   return `${mins}:${rem.toString().padStart(2, "0")}`;
 }
 
-export function validateVideoForPlatforms(info: VideoProbeInfo): ValidationMap {
+export function validateVideoForPlatforms(
+  info: VideoProbeInfo,
+  probeError?: string | null
+): ValidationMap {
   const mk = (): PlatformCompatibility => ({ compatible: true, blockers: [], warnings: [] });
   const result: ValidationMap = {
     youtube: mk(),
@@ -92,6 +95,11 @@ export function validateVideoForPlatforms(info: VideoProbeInfo): ValidationMap {
   };
 
   const { durationSec, width, height, fps, videoCodec, audioCodec, sizeBytes, mimeType } = info;
+  if (probeError) {
+    for (const p of Object.keys(result) as Platform[]) {
+      result[p].blockers.push(`Video inspection failed: ${probeError}`);
+    }
+  }
   const vCodec = (videoCodec ?? "").toLowerCase();
   const aCodec = (audioCodec ?? "").toLowerCase();
   const isVerticalOrSquare = width && height ? height >= width : true;

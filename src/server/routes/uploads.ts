@@ -10,6 +10,7 @@ import {
   completeMultipartUpload,
   createMultipartUpload,
   DEFAULT_PART_SIZE_BYTES,
+  deleteObject,
   getPresignedGetUrl,
   getPresignedPutUrl,
   headObject,
@@ -21,9 +22,21 @@ import { validateVideoForPlatforms } from "../../shared/validation.js";
 export const uploadsRouter = Router();
 uploadsRouter.use(requireAuth);
 
+const MAX_UPLOAD_BYTES = 4 * 1024 * 1024 * 1024;
+const ALLOWED_VIDEO_MIMES = new Set([
+  "video/mp4",
+  "video/quicktime",
+  "video/webm",
+  "video/x-m4v",
+  "video/mpeg",
+  "video/3gpp",
+  "video/x-matroska"
+]);
+const ALLOWED_EXTS = new Set([".mp4", ".mov", ".webm", ".m4v", ".mpeg", ".mpg", ".3gp", ".mkv"]);
+
 const initSchema = z.object({
   filename: z.string().min(1).max(255),
-  sizeBytes: z.number().int().positive().max(4 * 1024 * 1024 * 1024),
+  sizeBytes: z.number().int().positive().max(MAX_UPLOAD_BYTES),
   mimeType: z.string().min(1).max(100).default("video/mp4"),
   folderId: z.string().uuid().nullable().optional(),
   tags: z.array(z.string()).optional(),
@@ -35,7 +48,7 @@ const initSchema = z.object({
 
 function safeExt(filename: string): string {
   const ext = path.extname(filename).toLowerCase().replace(/[^a-z0-9.]/g, "");
-  return ext && ext.length <= 8 ? ext : ".mp4";
+  return ALLOWED_EXTS.has(ext) ? ext : ".mp4";
 }
 
 uploadsRouter.post("/", async (req, res) => {
@@ -53,6 +66,12 @@ uploadsRouter.post("/", async (req, res) => {
   }
 
   const { filename, sizeBytes, mimeType, folderId, tags, fileHash, keep, title, defaultCaption } = parsed.data;
+  const normalizedMime = mimeType.toLowerCase().split(";")[0].trim();
+  if (!ALLOWED_VIDEO_MIMES.has(normalizedMime)) {
+    res.status(400).json({ error: `Unsupported video MIME type "${mimeType}". Use MP4, MOV, or WebM.` });
+    return;
+  }
+
   const videoId = crypto.randomUUID();
   const datePrefix = new Date().toISOString().slice(0, 10);
   const storageKey = `videos/${datePrefix}/${videoId}${safeExt(filename)}`;
@@ -61,39 +80,45 @@ uploadsRouter.post("/", async (req, res) => {
   const partCount = Math.max(1, Math.ceil(sizeBytes / partSize));
   const initialPartCount = Math.min(partCount, 50); // Batch sign first 50 parts (500 MB)
 
-  const uploadId = await createMultipartUpload(storageKey, mimeType);
-  const partNumbers = Array.from({ length: initialPartCount }, (_, i) => i + 1);
-  const parts = await signMultipartPartUrls(storageKey, uploadId, partNumbers, 3600);
+  const uploadId = await createMultipartUpload(storageKey, normalizedMime);
+  try {
+    const partNumbers = Array.from({ length: initialPartCount }, (_, i) => i + 1);
+    const parts = await signMultipartPartUrls(storageKey, uploadId, partNumbers, 3600);
 
-  await query(
-    `INSERT INTO videos (
-       id, title, default_caption, original_filename, storage_key, mime_type, size_bytes,
-       multipart_upload_id, upload_status, folder_id, tags, file_hash, keep
-     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'uploading',$9,$10::text[],$11,$12)`,
-    [
+    await query(
+      `INSERT INTO videos (
+         id, title, default_caption, original_filename, storage_key, mime_type, size_bytes,
+         multipart_upload_id, upload_status, folder_id, tags, file_hash, keep
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'uploading',$9,$10::text[],$11,$12)`,
+      [
+        videoId,
+        title ?? null,
+        defaultCaption ?? null,
+        filename,
+        storageKey,
+        normalizedMime,
+        sizeBytes,
+        uploadId,
+        folderId ?? null,
+        (tags ?? []).map((t) => t.trim()).filter(Boolean),
+        fileHash ?? null,
+        Boolean(keep)
+      ]
+    );
+
+    res.status(201).json({
       videoId,
-      title ?? null,
-      defaultCaption ?? null,
-      filename,
       storageKey,
-      mimeType,
-      sizeBytes,
       uploadId,
-      folderId ?? null,
-      (tags ?? []).map((t) => t.trim()).filter(Boolean),
-      fileHash ?? null,
-      Boolean(keep)
-    ]
-  );
-
-  res.status(201).json({
-    videoId,
-    storageKey,
-    uploadId,
-    partSize,
-    partCount,
-    parts
-  });
+      partSize,
+      partCount,
+      parts
+    });
+  } catch (err) {
+    // Prevent orphaned multipart uploads in Backblaze B2 when DB insert or signing fails
+    await abortMultipartUpload(storageKey, uploadId).catch(() => undefined);
+    throw err;
+  }
 });
 
 const signPartsSchema = z.object({
@@ -107,8 +132,13 @@ uploadsRouter.post("/:id/parts", async (req, res) => {
     return;
   }
 
-  const rowRes = await query<{ storage_key: string; multipart_upload_id: string | null }>(
-    `SELECT storage_key, multipart_upload_id FROM videos WHERE id = $1 AND upload_status = 'uploading'`,
+  const rowRes = await query<{
+    storage_key: string;
+    multipart_upload_id: string | null;
+    size_bytes: string | number;
+  }>(
+    `SELECT storage_key, multipart_upload_id, size_bytes
+     FROM videos WHERE id = $1 AND upload_status = 'uploading'`,
     [String(req.params.id)]
   );
   if (rowRes.rowCount === 0 || !rowRes.rows[0].multipart_upload_id) {
@@ -116,9 +146,20 @@ uploadsRouter.post("/:id/parts", async (req, res) => {
     return;
   }
 
+  const row = rowRes.rows[0];
+  if (!row.multipart_upload_id) {
+    res.status(404).json({ error: "Active multipart upload not found." });
+    return;
+  }
+  const maxPart = Math.max(1, Math.ceil(Number(row.size_bytes) / DEFAULT_PART_SIZE_BYTES));
+  if (parsed.data.partNumbers.some((n) => n > maxPart)) {
+    res.status(400).json({ error: `Part numbers must be between 1 and ${maxPart}.` });
+    return;
+  }
+
   const parts = await signMultipartPartUrls(
-    rowRes.rows[0].storage_key,
-    rowRes.rows[0].multipart_upload_id,
+    row.storage_key,
+    row.multipart_upload_id,
     parsed.data.partNumbers,
     3600
   );
@@ -148,10 +189,20 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     id: string;
     storage_key: string;
     multipart_upload_id: string | null;
+    upload_status: string;
     mime_type: string;
     size_bytes: string | number;
+    duration_sec: string | number | null;
+    width: number | null;
+    height: number | null;
+    fps: string | number | null;
+    video_codec: string | null;
+    audio_codec: string | null;
+    probe_error: string | null;
+    validation_json: Record<string, unknown>;
   }>(
-    `SELECT id, storage_key, multipart_upload_id, mime_type, size_bytes
+    `SELECT id, storage_key, multipart_upload_id, upload_status, mime_type, size_bytes,
+            duration_sec, width, height, fps, video_codec, audio_codec, probe_error, validation_json
      FROM videos WHERE id = $1`,
     [id]
   );
@@ -160,14 +211,70 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     return;
   }
   const row = rowRes.rows[0];
-  if (!row.multipart_upload_id) {
-    res.status(400).json({ error: "Upload is already finalized." });
+
+  // Idempotent replay: if upload already completed, return the stored result instead of erroring
+  if (row.upload_status === "uploaded" && !row.multipart_upload_id) {
+    res.json({
+      ok: true,
+      videoId: id,
+      probe: {
+        durationSec: row.duration_sec !== null ? Number(row.duration_sec) : null,
+        width: row.width,
+        height: row.height,
+        fps: row.fps !== null ? Number(row.fps) : null,
+        videoCodec: row.video_codec,
+        audioCodec: row.audio_codec,
+        sizeBytes: Number(row.size_bytes),
+        mimeType: row.mime_type
+      },
+      probeError: row.probe_error,
+      validation: row.validation_json
+    });
     return;
   }
 
-  await completeMultipartUpload(row.storage_key, row.multipart_upload_id, parsed.data.parts);
+  if (!row.multipart_upload_id) {
+    res.status(400).json({ error: "Upload is already finalized or aborted." });
+    return;
+  }
+
+  // Verify part contiguity (1..N with no duplicates or gaps)
+  const expectedParts = Math.max(1, Math.ceil(Number(row.size_bytes) / DEFAULT_PART_SIZE_BYTES));
+  const sortedNums = parsed.data.parts.map((p) => p.partNumber).sort((a, b) => a - b);
+  if (sortedNums.length !== expectedParts) {
+    res.status(400).json({
+      error: `Expected ${expectedParts} uploaded part(s), received ${sortedNums.length}.`
+    });
+    return;
+  }
+  for (let i = 0; i < sortedNums.length; i++) {
+    if (sortedNums[i] !== i + 1) {
+      res.status(400).json({ error: `Missing or duplicate part number around part ${i + 1}.` });
+      return;
+    }
+  }
+
+  // Complete multipart upload on B2 (tolerating already-completed retries by verifying headObject)
+  try {
+    await completeMultipartUpload(row.storage_key, row.multipart_upload_id, parsed.data.parts);
+  } catch (err) {
+    const exists = await headObject(row.storage_key).catch(() => null);
+    if (!exists || exists.sizeBytes <= 0) {
+      throw err;
+    }
+  }
+
   const meta = await headObject(row.storage_key);
-  const actualSize = meta.sizeBytes || Number(row.size_bytes);
+  const actualSize = meta.sizeBytes;
+  if (actualSize <= 0 || actualSize > MAX_UPLOAD_BYTES) {
+    await deleteObject(row.storage_key).catch(() => undefined);
+    await query(
+      `UPDATE videos SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = $2, updated_at = NOW() WHERE id = $1`,
+      [id, "Uploaded file size is invalid or exceeds 4 GB limit."]
+    );
+    res.status(400).json({ error: "Uploaded file size is invalid or exceeds 4 GB limit." });
+    return;
+  }
 
   // Server-side FFprobe validation streaming straight from Backblaze B2 presigned GET URL
   let probeInfo = {
@@ -185,12 +292,15 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
   try {
     const signedUrl = await getPresignedGetUrl(row.storage_key, 900);
     probeInfo = await probeVideoUrl(signedUrl, actualSize, row.mime_type);
+    if (!probeInfo.videoCodec || !probeInfo.width || !probeInfo.height || probeInfo.durationSec == null) {
+      probeError = "File does not appear to contain a valid video stream.";
+    }
   } catch (err) {
     probeError = err instanceof Error ? err.message : "Failed to inspect video metadata.";
     console.warn(`[probe] Video ${id} probe warning:`, probeError);
   }
 
-  const validation = validateVideoForPlatforms(probeInfo);
+  const validation = validateVideoForPlatforms(probeInfo, probeError);
 
   await query(
     `UPDATE videos
@@ -232,8 +342,12 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
 
 uploadsRouter.post("/:id/abort", async (req, res) => {
   const id = String(req.params.id);
-  const rowRes = await query<{ storage_key: string; multipart_upload_id: string | null }>(
-    `SELECT storage_key, multipart_upload_id FROM videos WHERE id = $1`,
+  const rowRes = await query<{
+    storage_key: string;
+    multipart_upload_id: string | null;
+    upload_status: string;
+  }>(
+    `SELECT storage_key, multipart_upload_id, upload_status FROM videos WHERE id = $1`,
     [id]
   );
   if (rowRes.rowCount === 0) {
@@ -241,11 +355,18 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
     return;
   }
   const row = rowRes.rows[0];
+  // Never destroy an already-uploaded video on a stray abort request
+  if (row.upload_status !== "uploading") {
+    res.json({ ok: true, skipped: true });
+    return;
+  }
   if (row.multipart_upload_id) {
     await abortMultipartUpload(row.storage_key, row.multipart_upload_id).catch(() => undefined);
   }
   await query(
-    `UPDATE videos SET upload_status = 'failed', multipart_upload_id = NULL, updated_at = NOW() WHERE id = $1`,
+    `UPDATE videos
+     SET upload_status = 'failed', multipart_upload_id = NULL, updated_at = NOW()
+     WHERE id = $1 AND upload_status = 'uploading'`,
     [id]
   );
   res.json({ ok: true });
@@ -275,4 +396,22 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
 
   await query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, coverKey]);
   res.json({ coverKey, uploadUrl });
+});
+
+uploadsRouter.delete("/:id/cover", async (req, res) => {
+  const id = String(req.params.id);
+  const rowRes = await query<{ cover_key: string | null }>(
+    `SELECT cover_key FROM videos WHERE id = $1`,
+    [id]
+  );
+  if (rowRes.rowCount === 0) {
+    res.status(404).json({ error: "Video not found." });
+    return;
+  }
+  const coverKey = rowRes.rows[0].cover_key;
+  if (coverKey && isR2Configured()) {
+    await deleteObject(coverKey).catch(() => undefined);
+  }
+  await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [id]);
+  res.json({ ok: true });
 });

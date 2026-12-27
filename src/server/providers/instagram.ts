@@ -1,4 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
+import { fetchWithTimeout, safeJsonParse } from "../http.js";
 import type { InstagramMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -221,7 +222,7 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   if (!mediaId) {
     let pubRes: Response;
     try {
-      pubRes = await fetchFn(
+      pubRes = await fetchWithTimeout(
         `${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/media_publish`,
         {
           method: "POST",
@@ -230,7 +231,9 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
             "Content-Type": "application/json"
           },
           body: JSON.stringify({ creation_id: containerId })
-        }
+        },
+        undefined,
+        fetchFn
       );
     } catch (err) {
       throw new ProviderError({
@@ -251,7 +254,10 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
       }
       throw classifyHttpError(pubRes.status, pubText, "IG_PUBLISH_FAILED");
     }
-    const pubData = JSON.parse(pubText) as { id?: string };
+    const pubData = safeJsonParse<{ id?: string }>(pubText, {
+      code: "IG_PUBLISH_BAD_JSON",
+      needsCheck: true
+    });
     mediaId = pubData.id ?? null;
   }
 

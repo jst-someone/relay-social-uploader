@@ -8,21 +8,43 @@ postsRouter.use(requireAuth);
 
 postsRouter.post("/:id/retry", async (req, res) => {
   const id = String(req.params.id);
+  const fresh = Boolean(req.body?.fresh);
   const resUpdate = await query(
-    `UPDATE platform_posts
-     SET status = CASE
-           WHEN container_id IS NOT NULL OR remote_id IS NOT NULL THEN 'processing'
-           WHEN upload_session_url IS NOT NULL THEN 'uploading'
-           ELSE 'queued'
-         END,
-         attempts = 0,
-         error_code = NULL,
-         error_message = NULL,
-         next_attempt_at = NULL,
-         locked_at = NULL,
-         updated_at = NOW()
-     WHERE id = $1 AND status IN ('failed', 'needs_check')
-     RETURNING id, status`,
+    fresh
+      ? `UPDATE platform_posts
+         SET status = 'queued',
+             upload_session_url = NULL,
+             upload_offset = 0,
+             container_id = NULL,
+             remote_id = NULL,
+             attempts = 0,
+             poll_count = 0,
+             processing_started_at = NULL,
+             error_code = NULL,
+             error_message = NULL,
+             next_attempt_at = NULL,
+             locked_at = NULL,
+             lock_token = NULL,
+             updated_at = NOW()
+         WHERE id = $1 AND status IN ('failed', 'needs_check')
+         RETURNING id, status`
+      : `UPDATE platform_posts
+         SET status = CASE
+               WHEN container_id IS NOT NULL OR remote_id IS NOT NULL THEN 'processing'
+               WHEN upload_session_url IS NOT NULL THEN 'uploading'
+               ELSE 'queued'
+             END,
+             attempts = 0,
+             poll_count = 0,
+             processing_started_at = NULL,
+             error_code = NULL,
+             error_message = NULL,
+             next_attempt_at = NULL,
+             locked_at = NULL,
+             lock_token = NULL,
+             updated_at = NOW()
+         WHERE id = $1 AND status IN ('failed', 'needs_check')
+         RETURNING id, status`,
     [id]
   );
 

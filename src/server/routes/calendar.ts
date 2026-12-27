@@ -138,13 +138,15 @@ calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
   const id = String(req.params.id);
   const updated = await query(
     `UPDATE platform_posts
-     SET status = 'queued', scheduled_for = NULL, next_attempt_at = NULL, locked_at = NULL, updated_at = NOW()
-     WHERE id = $1 AND status IN ('scheduled', 'paused', 'queued')
+     SET status = 'queued', scheduled_for = NULL, next_attempt_at = NULL, locked_at = NULL, lock_token = NULL, updated_at = NOW()
+     WHERE id = $1
+       AND status IN ('scheduled', 'paused', 'queued')
+       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
      RETURNING id`,
     [id]
   );
   if (updated.rowCount === 0) {
-    res.status(404).json({ error: "Post cannot be published immediately from its current state." });
+    res.status(409).json({ error: "Post is currently uploading or cannot be published from its current state." });
     return;
   }
   setImmediate(() => {
@@ -158,13 +160,15 @@ calendarRouter.post("/posts/:id/pause", async (req, res) => {
   const id = String(req.params.id);
   const updated = await query(
     `UPDATE platform_posts
-     SET status = 'paused', locked_at = NULL, updated_at = NOW()
-     WHERE id = $1 AND status IN ('scheduled', 'queued')
+     SET status = 'paused', locked_at = NULL, lock_token = NULL, updated_at = NOW()
+     WHERE id = $1
+       AND status IN ('scheduled', 'queued')
+       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
      RETURNING id`,
     [id]
   );
   if (updated.rowCount === 0) {
-    res.status(404).json({ error: "Post is not in a pausable state." });
+    res.status(409).json({ error: "Post is currently uploading or not in a pausable state." });
     return;
   }
   res.json({ ok: true });
@@ -220,8 +224,20 @@ calendarRouter.get("/slots", async (_req, res) => {
 const createSlotSchema = z.object({
   label: z.string().max(80).nullable().optional(),
   dayOfWeek: z.number().int().min(0).max(6).nullable().optional(),
-  timeOfDay: z.string().regex(/^\d{2}:\d{2}$/),
-  timezone: z.string().min(1).max(64).default("UTC"),
+  timeOfDay: z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, "Use HH:MM (00:00-23:59)"),
+  timezone: z
+    .string()
+    .min(1)
+    .max(64)
+    .default("UTC")
+    .refine((tz) => {
+      try {
+        new Intl.DateTimeFormat(undefined, { timeZone: tz });
+        return true;
+      } catch {
+        return false;
+      }
+    }, "Invalid IANA timezone"),
   platforms: z
     .array(z.enum(["youtube", "instagram", "facebook", "tiktok"]))
     .min(1)
