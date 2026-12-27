@@ -217,7 +217,8 @@ export function LibraryPage({
             </div>
             <div className="flex flex-wrap justify-between gap-2 font-mono text-[11px] text-ink-muted">
               <span>
-                {formatBytes(storage.usedBytes)} / {storage.budgetGb} GB ({storage.activeVideos} active files)
+                {formatBytes(storage.usedBytes)} / {storage.budgetGb} GB ({storage.activeVideos}{" "}
+                {storage.activeVideos === 1 ? "active file" : "active files"})
               </span>
               <span>
                 Keep: {formatBytes(storage.keptBytes)} · Auto-cleanup:{" "}

@@ -140,7 +140,7 @@ export function AiAssistantModal({
             </div>
 
             <div className="space-y-1">
-              <label className="studio-label">Topic or video notes (v1 uses text notes, not video frames)</label>
+              <label className="studio-label">Topic or video notes (uses your text notes, not video frames)</label>
               <input
                 type="text"
                 value={topic}

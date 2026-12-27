@@ -139,7 +139,10 @@ export function ComposePage({
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
 
   useEffect(() => {
-    api.listFolders().then((r) => setFolders(r.folders)).catch(() => undefined);
+    api
+      .listFolders()
+      .then((r) => setFolders(Array.isArray(r.folders) ? r.folders : []))
+      .catch(() => undefined);
   }, []);
 
   // Pre-select connected accounts on first load
@@ -1235,7 +1238,13 @@ export function ComposePage({
           {/* Multi-account Target Picker + Unified Schedule */}
           <div className="studio-card p-4 space-y-3">
             <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-ink">Publish targets ({readyAccounts.length})</p>
+              <p className="text-xs font-semibold text-ink">
+                Publish targets ({readyAccounts.length}
+                {selectedAccountIds.length !== readyAccounts.length
+                  ? `/${selectedAccountIds.length} ready`
+                  : ""}
+                )
+              </p>
               <button type="button" onClick={onGoConnections} className="text-[11px] text-ink-muted hover:text-ink">
                 Manage accounts
               </button>

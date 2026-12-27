@@ -122,8 +122,8 @@ function AppShell() {
   const loadNotifications = useCallback(async () => {
     try {
       const res = await api.listNotifications();
-      setNotifications(res.notifications);
-      setUnreadCount(res.unreadCount);
+      setNotifications(Array.isArray(res.notifications) ? res.notifications : []);
+      setUnreadCount(typeof res.unreadCount === "number" ? res.unreadCount : 0);
     } catch {
       // ignore
     }

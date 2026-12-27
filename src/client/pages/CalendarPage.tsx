@@ -314,7 +314,7 @@ export function CalendarPage({
             return (
               <div
                 key={day.toISOString()}
-                className={`studio-card p-2.5 flex flex-col gap-2 ${
+                className={`studio-card p-2.5 flex flex-col gap-2 min-w-0 overflow-hidden ${
                   view === "month" ? "min-h-[118px]" : view === "week" ? "min-h-[200px]" : "min-h-[280px]"
                 } ${isOtherMonth ? "opacity-45" : ""}`}
               >
@@ -329,7 +329,7 @@ export function CalendarPage({
                   </span>
                 </div>
 
-                <div className="space-y-1.5 flex-1">
+                <div className="space-y-1.5 flex-1 min-w-0">
                   {dayPosts.length === 0 && view === "day" && (
                     <p className="text-xs text-ink-muted py-6 text-center">No posts scheduled for this day.</p>
                   )}
@@ -338,16 +338,21 @@ export function CalendarPage({
                       key={p.id}
                       type="button"
                       onClick={() => openPost(p)}
-                      className="w-full rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1"
+                      className="w-full min-w-0 overflow-hidden rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1.5"
                     >
-                      <div className="flex items-center justify-between gap-1">
-                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted">
+                      <div className="flex items-center justify-between gap-1 flex-wrap">
+                        <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted shrink-0">
                           <PlatformIcon platform={p.platform} className="h-3 w-3" />
                           {postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
                         </span>
-                        <StatusBadge status={p.status} compact />
+                        {view === "day" && <StatusBadge status={p.status} compact />}
                       </div>
                       <p className="truncate text-[11px] font-medium text-ink">{p.videoTitle}</p>
+                      {view !== "day" && (
+                        <div className="max-w-full overflow-hidden">
+                          <StatusBadge status={p.status} compact />
+                        </div>
+                      )}
                     </button>
                   ))}
                 </div>
