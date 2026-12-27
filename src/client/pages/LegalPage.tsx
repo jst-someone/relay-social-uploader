@@ -41,6 +41,7 @@ export function LegalPage({
   onToggleTheme?: () => void;
 }) {
   const [contactEmail, setContactEmail] = useState<string | null>(null);
+  const [contactLoaded, setContactLoaded] = useState(false);
 
   useEffect(() => {
     let active = true;
@@ -49,13 +50,19 @@ export function LegalPage({
       .then((d: { contactEmail?: string | null } | null) => {
         if (active && d?.contactEmail) setContactEmail(d.contactEmail);
       })
-      .catch(() => undefined);
+      .catch(() => undefined)
+      .finally(() => {
+        if (active) setContactLoaded(true);
+      });
     return () => {
       active = false;
     };
   }, []);
 
-  const doc = kind === "privacy" ? buildPrivacyDocument(contactEmail) : buildTermsDocument(contactEmail);
+  const doc =
+    kind === "privacy"
+      ? buildPrivacyDocument(contactEmail)
+      : buildTermsDocument(contactEmail);
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
@@ -139,7 +146,9 @@ export function LegalPage({
                 </h2>
                 {section.paragraphs.map((p, idx) => (
                   <p key={idx} className="text-sm leading-relaxed text-ink-secondary">
-                    {renderLinkedText(p)}
+                    {section.id === "changes-contact" && idx === section.paragraphs.length - 1 && !contactLoaded
+                      ? "Loading contact details…"
+                      : renderLinkedText(p)}
                   </p>
                 ))}
                 {section.bullets && section.bullets.length > 0 && (

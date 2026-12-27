@@ -141,19 +141,21 @@ export async function fetchFacebookPages(
     if (!res.ok) throw classifyHttpError(res.status, text, "FB_PAGES_FETCH_FAILED");
 
     const data = safeJsonParse<{
-      data?: Array<{
-        id: string;
-        name: string;
-        access_token: string;
-        category?: string;
-        picture?: { data?: { url?: string } };
-      }>;
+      data?: unknown;
       paging?: { next?: string };
-    }>(text, { code: "FB_PAGES_BAD_JSON", retryable: true });
+    } | null>(text, { code: "FB_PAGES_BAD_JSON", retryable: true });
 
-    for (const p of data.data ?? []) {
+    const items = data && typeof data === "object" && Array.isArray(data.data) ? data.data : [];
+    for (const rawItem of items) {
+      if (!rawItem || typeof rawItem !== "object") continue;
+      const p = rawItem as {
+        id?: unknown;
+        name?: unknown;
+        access_token?: unknown;
+        category?: unknown;
+        picture?: { data?: { url?: unknown } };
+      };
       if (
-        !p ||
         typeof p.id !== "string" ||
         !p.id ||
         typeof p.name !== "string" ||
@@ -167,11 +169,13 @@ export async function fetchFacebookPages(
         id: p.id,
         name: p.name,
         accessToken: p.access_token,
-        category: p.category,
-        pictureUrl: p.picture?.data?.url ?? null
+        category: typeof p.category === "string" ? p.category : undefined,
+        pictureUrl: typeof p.picture?.data?.url === "string" ? p.picture.data.url : null
       });
     }
-    const nextRaw = data.paging?.next ?? null;
+    const nextRaw = data && typeof data === "object" && typeof data.paging?.next === "string"
+      ? data.paging.next
+      : null;
     if (nextRaw) {
       try {
         const u = new URL(nextRaw);

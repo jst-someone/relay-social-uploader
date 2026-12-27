@@ -4,7 +4,6 @@ import { query, withTransaction } from "./db.js";
 import type { Platform } from "../shared/types.js";
 import { ProviderError } from "./providers/types.js";
 import { refreshGoogleToken } from "./providers/youtube.js";
-import { refreshInstagramLongLivedToken } from "./providers/instagram.js";
 import { refreshTikTokToken } from "./providers/tiktok.js";
 
 export interface SocialAccountRow {
@@ -26,10 +25,10 @@ export interface SocialAccountRow {
   updated_at: Date;
 }
 
-const REFRESH_BUFFER_MS: Record<Platform, number> = {
+export const REFRESH_BUFFER_MS: Record<Platform, number> = {
   youtube: 5 * 60 * 1000, // 5 min before expiry
   tiktok: 10 * 60 * 1000, // 10 min before expiry
-  instagram: 7 * 24 * 60 * 60 * 1000, // Refresh IG 60-day token within 7 days of expiry
+  instagram: 0, // Unified Login system-user access tokens do not use ig_refresh_token
   facebook: 0 // Page tokens obtained from long-lived user token don't rotate; reconnect on auth error
 };
 
@@ -54,10 +53,7 @@ export function classifyRefreshFailure(err: unknown): "reconnect" | "retryable" 
   if (err instanceof ProviderError) {
     if (err.needsReconnect) return "reconnect";
     if (err.retryable) return "retryable";
-    if (
-      err.code.endsWith("_REFRESH_BAD_JSON") ||
-      err.code.endsWith("_REFRESH_INVALID_SHAPE")
-    ) {
+    if (err.code.endsWith("_REFRESH_INVALID_SHAPE")) {
       return "reconnect";
     }
     if (err.httpStatus === 400 || err.httpStatus === 403) return "reconnect";
@@ -131,7 +127,10 @@ export async function getValidToken(
   const isNearExpiry =
     bufferMs > 0 && expiresAtMs !== null && expiresAtMs - Date.now() <= bufferMs;
   const shouldRefresh =
-    isNearExpiry || (Boolean(options.forceRefresh) && initialAccount.platform !== "facebook");
+    isNearExpiry ||
+    (Boolean(options.forceRefresh) &&
+      initialAccount.platform !== "facebook" &&
+      initialAccount.platform !== "instagram");
 
   if (!shouldRefresh) {
     try {
@@ -188,7 +187,7 @@ export async function getValidToken(
         Boolean(options.forceRefresh) ||
         (freshBuffer > 0 && freshExp !== null && freshExp - Date.now() <= freshBuffer);
 
-      if (!stillNeedsRefresh || account.platform === "facebook") {
+      if (!stillNeedsRefresh || account.platform === "facebook" || account.platform === "instagram") {
         return { account, accessToken: currentAccess };
       }
 
@@ -215,29 +214,6 @@ export async function getValidToken(
            WHERE id = $1
            RETURNING *`,
           [account.id, newAccessEnc, newRefreshEnc, newExpiresAt.toISOString()]
-        );
-        if (!updated.rows[0]) {
-          accountDeleted = true;
-          throw new Error(`Connected account ${account.id} was disconnected during token update.`);
-        }
-        return { account: updated.rows[0], accessToken: refreshed.accessToken };
-      }
-
-      if (account.platform === "instagram") {
-        const refreshed = await refreshInstagramLongLivedToken(currentAccess, fetch, options.signal);
-        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
-        const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 60 * 86_400));
-
-        const updated = await client.query<SocialAccountRow>(
-          `UPDATE social_accounts
-           SET access_token_enc = $2,
-               expires_at = $3,
-               status = 'connected',
-               last_error = NULL,
-               updated_at = NOW()
-           WHERE id = $1
-           RETURNING *`,
-          [account.id, newAccessEnc, newExpiresAt.toISOString()]
         );
         if (!updated.rows[0]) {
           accountDeleted = true;
@@ -324,25 +300,9 @@ export async function markAccountNeedsReconnect(accountId: string, reason: strin
 }
 
 /**
- * Proactively refreshes connected Instagram long-lived tokens expiring within 7 days
- * so idle accounts don't silently lose access after 60 days.
+ * Instagram API with Unified Login issues system-user access tokens configured
+ * with Expiration: Never — ig_refresh_token is never called for Unified tokens.
  */
 export async function refreshExpiringInstagramTokens(): Promise<number> {
-  const res = await query<{ id: string }>(
-    `SELECT id FROM social_accounts
-     WHERE platform = 'instagram'
-       AND status = 'connected'
-       AND expires_at IS NOT NULL
-       AND expires_at <= NOW() + interval '7 days'`
-  );
-  let refreshed = 0;
-  for (const row of res.rows) {
-    try {
-      await getValidToken(row.id);
-      refreshed++;
-    } catch {
-      // Permanent errors already persisted needs_reconnect; transient will retry next tick
-    }
-  }
-  return refreshed;
+  return 0;
 }

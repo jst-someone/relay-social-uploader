@@ -76,7 +76,7 @@ export function buildPrivacyDocument(contactEmail?: string | null): LegalDocumen
         id: "meta-instagram-facebook",
         heading: "5. Meta (Instagram & Facebook) Data & Deletion",
         paragraphs: [
-          "Relay Studio connects to Instagram via the Instagram API with Instagram Login and to Facebook Pages via the Meta Graph API solely to publish or schedule Reels, manage cover thumbnails, and read basic account/media insights for accounts you authorize.",
+          "Relay Studio connects to Instagram via the Instagram API with Unified Login (Facebook Login for Business) and to Facebook Pages via the Meta Graph API solely to publish or schedule Reels, manage cover thumbnails, and read basic account/media insights for accounts you authorize.",
           "To delete your Meta platform data from Relay Studio: open Connections in Relay Studio and click Disconnect on the relevant Instagram account or Facebook Page. This deletes the stored encrypted token, removes references from automation rules, and deletes associated post history rows for that account.",
           "You may also revoke Relay Studio's access directly in your Facebook or Instagram settings under Apps and Websites / Business Integrations."
         ]

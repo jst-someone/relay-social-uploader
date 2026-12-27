@@ -436,6 +436,41 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
 const MAX_COVER_BYTES = 10 * 1024 * 1024;
 const ALLOWED_COVER_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 
+export function isValidCoverKeyForVideo(videoId: string, key: string): boolean {
+  const escaped = videoId.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `^covers/${escaped}-[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\\.(jpg|png|webp)$`,
+    "i"
+  ).test(key);
+}
+
+export function detectImageMimeFromMagic(buf: Buffer): "image/jpeg" | "image/png" | "image/webp" | null {
+  if (buf.length >= 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) {
+    return "image/jpeg";
+  }
+  if (
+    buf.length >= 8 &&
+    buf[0] === 0x89 &&
+    buf[1] === 0x50 &&
+    buf[2] === 0x4e &&
+    buf[3] === 0x47 &&
+    buf[4] === 0x0d &&
+    buf[5] === 0x0a &&
+    buf[6] === 0x1a &&
+    buf[7] === 0x0a
+  ) {
+    return "image/png";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "WEBP"
+  ) {
+    return "image/webp";
+  }
+  return null;
+}
+
 const coverSchema = z.object({
   contentType: z.enum(["image/jpeg", "image/png", "image/webp"]).default("image/jpeg")
 });
@@ -458,9 +493,9 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
   }
 
   const ext = parsed.data.contentType === "image/png" ? "png" : parsed.data.contentType === "image/webp" ? "webp" : "jpg";
-  // Blocker #4 fix: Use a unique key per upload and do NOT delete the old cover or overwrite
+  // Use a unique UUID key per upload and do NOT delete the old cover or overwrite
   // videos.cover_key until the client confirms the PUT succeeded via POST /:id/cover/confirm.
-  const coverKey = `covers/${id}-${Date.now()}.${ext}`;
+  const coverKey = `covers/${id}-${crypto.randomUUID()}.${ext}`;
   const uploadUrl = await getPresignedPutUrl(coverKey, parsed.data.contentType, 900);
 
   res.json({ coverKey, uploadUrl });
@@ -473,7 +508,7 @@ const confirmCoverSchema = z.object({
 uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
   const id = String(req.params.id);
   const parsed = confirmCoverSchema.safeParse(req.body ?? {});
-  if (!parsed.success || !parsed.data.coverKey.startsWith(`covers/${id}`)) {
+  if (!parsed.success || !isValidCoverKeyForVideo(id, parsed.data.coverKey)) {
     res.status(400).json({ error: "Invalid coverKey for this video." });
     return;
   }
@@ -487,24 +522,59 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
     res.status(404).json({ error: "Video not found." });
     return;
   }
+  const currentKey = rowRes.rows[0].cover_key;
 
   const meta = await headObject(newKey).catch(() => null);
   if (!meta || meta.sizeBytes <= 0 || meta.sizeBytes > MAX_COVER_BYTES) {
-    if (meta && meta.sizeBytes > MAX_COVER_BYTES) {
+    if (meta && meta.sizeBytes > MAX_COVER_BYTES && newKey !== currentKey) {
       await deleteObject(newKey).catch(() => undefined);
     }
     res.status(400).json({ error: "Uploaded cover image is missing, empty, or exceeds 10 MB." });
     return;
   }
   const ct = (meta.contentType || "").toLowerCase().split(";")[0].trim();
-  if (ct && !ALLOWED_COVER_TYPES.has(ct)) {
-    await deleteObject(newKey).catch(() => undefined);
-    res.status(400).json({ error: `Unsupported cover image Content-Type "${ct}".` });
+  if (!ct || !ALLOWED_COVER_TYPES.has(ct)) {
+    if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
+    res.status(400).json({ error: `Unsupported or missing cover image Content-Type "${ct || "empty"}".` });
     return;
   }
 
-  const prevKey = rowRes.rows[0].cover_key;
-  await query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, newKey]);
+  // Verify actual image magic bytes from the first 16 bytes
+  try {
+    const { getObjectRangeStream } = await import("../storage.js");
+    const { stream } = await getObjectRangeStream(newKey, 0, Math.min(15, meta.sizeBytes - 1));
+    const chunks: Buffer[] = [];
+    for await (const ch of stream) {
+      chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+    }
+    const header = Buffer.concat(chunks);
+    const detected = detectImageMimeFromMagic(header);
+    if (!detected || detected !== ct) {
+      if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
+      res.status(400).json({
+        error: detected
+          ? `Cover image bytes (${detected}) do not match Content-Type (${ct}).`
+          : "Uploaded cover file is not a valid JPEG, PNG, or WebP image."
+      });
+      return;
+    }
+  } catch {
+    res.status(400).json({ error: "Could not verify uploaded cover image bytes." });
+    return;
+  }
+
+  // Serialize concurrent cover confirms so the loser is always cleaned up instead of orphaned
+  const { withTransaction } = await import("../db.js");
+  const prevKey = await withTransaction(async (client) => {
+    const locked = await client.query<{ cover_key: string | null }>(
+      `SELECT cover_key FROM videos WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    const old = locked.rows[0]?.cover_key ?? null;
+    await client.query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, newKey]);
+    return old;
+  });
+
   if (prevKey && prevKey !== newKey && isR2Configured()) {
     await deleteObject(prevKey).catch(() => undefined);
   }

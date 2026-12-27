@@ -78,6 +78,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ selectionId, pageId })
     }),
+  getPendingInstagramAccounts: (selectionId: string) =>
+    request<{ accounts: Array<{ id: string; name: string; username: string | null; avatarUrl: string | null }> }>(
+      `/api/oauth/instagram/pending/${selectionId}`
+    ),
+  selectInstagramAccount: (selectionId: string, accountId: string) =>
+    request<{ ok: boolean }>("/api/oauth/instagram/select-account", {
+      method: "POST",
+      body: JSON.stringify({ selectionId, accountId })
+    }),
 
   initUpload: (
     filename: string,

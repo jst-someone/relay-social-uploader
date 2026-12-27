@@ -101,7 +101,9 @@ async function fetchInstagramAccountMetrics(
   token: string,
   fetchFn: typeof fetch
 ): Promise<SnapshotMetrics> {
-  const url = `https://graph.instagram.com/${config.instagram.graphVersion}/${encodeURIComponent(
+  // Unified Login system-user tokens call graph.facebook.com.
+  // instagram_manage_insights is a separate permission; non-OK responses degrade gracefully.
+  const url = `https://graph.facebook.com/${config.facebook.graphVersion}/${encodeURIComponent(
     igId
   )}?fields=followers_count,media_count`;
   const result = await fetchJsonSafely<{ followers_count?: number; media_count?: number }>(url, token, fetchFn);
@@ -121,7 +123,7 @@ async function fetchInstagramMediaMetrics(
   token: string,
   fetchFn: typeof fetch
 ): Promise<SnapshotMetrics> {
-  const url = `https://graph.instagram.com/${config.instagram.graphVersion}/${encodeURIComponent(
+  const url = `https://graph.facebook.com/${config.facebook.graphVersion}/${encodeURIComponent(
     mediaId
   )}/insights?metric=views,likes,comments,shares`;
   const result = await fetchJsonSafely<{

@@ -10,7 +10,7 @@ import { collectDailyAnalytics } from "./analytics.js";
 import { runAutomationTick } from "./automation.js";
 import { wrapAsyncRouter } from "./http.js";
 import { startJobRunner, stopJobRunner, waitForRunnerIdle } from "./jobs/runner.js";
-import { runR2Cleanup } from "./jobs/cleanup.js";
+import { recoverStrandedDeletingVideos, runR2Cleanup } from "./jobs/cleanup.js";
 import { refreshExpiringInstagramTokens } from "./tokens.js";
 import { healthRouter } from "./routes/health.js";
 import { authRouter } from "./routes/auth.js";
@@ -50,6 +50,12 @@ async function main() {
   if (config.isProduction && (!config.appUrl.startsWith("https://") || config.appUrl.includes("localhost"))) {
     console.warn(`[startup] WARNING: APP_URL="${config.appUrl}" looks non-production; OAuth redirects may fail.`);
   }
+  const contactEmail = process.env.PUBLIC_CONTACT_EMAIL?.trim() || "";
+  if (config.isProduction && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(contactEmail)) {
+    console.warn(
+      "[startup] WARNING: PUBLIC_CONTACT_EMAIL is unset or invalid. Set it so /privacy and /terms list a contact email for OAuth review."
+    );
+  }
 
   process.on("unhandledRejection", (reason) => {
     console.error("[process] Unhandled promise rejection:", reason instanceof Error ? reason.message : reason);
@@ -59,6 +65,7 @@ async function main() {
   if (applied.length > 0) {
     console.log(`[db] Applied migrations: ${applied.join(", ")}`);
   }
+  await recoverStrandedDeletingVideos();
 
   const app = express();
   app.set("trust proxy", config.isProduction ? 1 : false);

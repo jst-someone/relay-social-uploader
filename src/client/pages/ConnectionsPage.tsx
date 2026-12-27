@@ -48,10 +48,10 @@ const CARDS: CardSpec[] = [
     platform: "instagram",
     provider: "instagram",
     title: "Instagram",
-    subtitle: "Instagram API with Instagram Login (no linked Page needed)",
-    tokenNote: "Long-lived token (~60 days), refreshed automatically before expiry. Business or Creator account required.",
-    envHint: "INSTAGRAM_APP_ID / INSTAGRAM_APP_SECRET",
-    scopes: ["instagram_business_basic", "instagram_business_content_publish", "instagram_business_manage_insights (optional)"]
+    subtitle: "Instagram API with Unified Login (Facebook Login for Business)",
+    tokenNote: "System-user token (Expiration: Never) via Unified Login config_id. Business portfolio + IG Creator/Business account required.",
+    envHint: "META_APP_ID / META_APP_SECRET / INSTAGRAM_CONFIG_ID",
+    scopes: ["instagram_basic", "instagram_content_publish", "instagram_manage_insights (optional)"]
   },
   {
     platform: "facebook",
@@ -74,7 +74,7 @@ const CARDS: CardSpec[] = [
 ];
 
 function formatExpiry(iso: string | null, autoRefreshable = false): string {
-  if (!iso) return autoRefreshable ? "Auto-refreshes" : "Page token (no fixed expiry)";
+  if (!iso) return autoRefreshable ? "Auto-refreshes" : "No fixed expiry";
   const ms = Date.parse(iso) - Date.now();
   if (Number.isNaN(ms)) return "Unknown";
   if (ms <= 0) return autoRefreshable ? "Auto-refreshes" : "Expired";
@@ -98,6 +98,10 @@ export function ConnectionsPage({
 
   const [fbSelectionId, setFbSelectionId] = useState<string | null>(null);
   const [fbPages, setFbPages] = useState<PendingFacebookPage[]>([]);
+  const [igSelectionId, setIgSelectionId] = useState<string | null>(null);
+  const [igAccounts, setIgAccounts] = useState<
+    Array<{ id: string; name: string; username: string | null; avatarUrl: string | null }>
+  >([]);
   const [selectingPage, setSelectingPage] = useState(false);
 
   useEffect(() => {
@@ -105,6 +109,7 @@ export function ConnectionsPage({
     const connected = params.get("connected");
     const err = params.get("error");
     const pickFb = params.get("pickFacebookPage");
+    const pickIg = params.get("pickInstagramAccount");
 
     if (connected) {
       notify(`Connected ${connected} successfully.`, "success");
@@ -120,17 +125,27 @@ export function ConnectionsPage({
         .then((res) => setFbPages(res.pages))
         .catch((e) => notify(e.message, "error"));
       window.history.replaceState({}, "", "/connections");
+    } else if (pickIg) {
+      setIgSelectionId(pickIg);
+      api
+        .getPendingInstagramAccounts(pickIg)
+        .then((res) => setIgAccounts(res.accounts))
+        .catch((e) => notify(e.message, "error"));
+      window.history.replaceState({}, "", "/connections");
     }
   }, [notify, onAccountsChanged]);
 
   useEffect(() => {
-    if (!fbSelectionId) return;
+    if (!fbSelectionId && !igSelectionId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape" && !selectingPage) setFbSelectionId(null);
+      if (e.key === "Escape" && !selectingPage) {
+        setFbSelectionId(null);
+        setIgSelectionId(null);
+      }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [fbSelectionId, selectingPage]);
+  }, [fbSelectionId, igSelectionId, selectingPage]);
 
   const handleDisconnect = async (acc: SocialAccountDTO) => {
     if (
@@ -182,6 +197,22 @@ export function ConnectionsPage({
       onAccountsChanged();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to select Facebook Page.", "error");
+    } finally {
+      setSelectingPage(false);
+    }
+  };
+
+  const handlePickIgAccount = async (accountId: string) => {
+    if (!igSelectionId) return;
+    setSelectingPage(true);
+    try {
+      await api.selectInstagramAccount(igSelectionId, accountId);
+      setIgSelectionId(null);
+      setIgAccounts([]);
+      notify("Instagram account connected.", "success");
+      onAccountsChanged();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to select Instagram account.", "error");
     } finally {
       setSelectingPage(false);
     }
@@ -285,8 +316,7 @@ export function ConnectionsPage({
                     {platformAccounts.map((account) => {
                       const autoRefreshable =
                         card.platform === "youtube" ||
-                        card.platform === "tiktok" ||
-                        card.platform === "instagram";
+                        card.platform === "tiktok";
                       const isExpired =
                         !autoRefreshable &&
                         account.expiresAt !== null &&
@@ -429,6 +459,7 @@ export function ConnectionsPage({
               </div>
               <button
                 type="button"
+                disabled={selectingPage}
                 onClick={() => setFbSelectionId(null)}
                 className="studio-btn-ghost p-2"
                 aria-label="Close"
@@ -456,6 +487,61 @@ export function ConnectionsPage({
                     <p className="truncate text-sm font-medium text-ink">{p.name}</p>
                     <p className="truncate text-xs text-ink-muted">
                       {p.category || "Page"} · ID {p.id}
+                    </p>
+                  </div>
+                </button>
+              ))}
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Instagram Unified Login Account Picker Modal */}
+      {igSelectionId && (
+        <div
+          className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/65 p-0 sm:p-4"
+          role="dialog"
+          aria-modal="true"
+          aria-label="Select Instagram account"
+        >
+          <div className="studio-card w-full max-w-md p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
+            <div className="flex items-start justify-between">
+              <div>
+                <h3 className="text-base font-semibold text-ink">Select Instagram account</h3>
+                <p className="text-xs text-ink-secondary">
+                  Choose which shared Instagram professional account to connect.
+                </p>
+              </div>
+              <button
+                type="button"
+                disabled={selectingPage}
+                onClick={() => setIgSelectionId(null)}
+                className="studio-btn-ghost p-2"
+                aria-label="Close"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+            <div className="space-y-2 max-h-72 overflow-y-auto">
+              {igAccounts.map((a) => (
+                <button
+                  key={a.id}
+                  type="button"
+                  disabled={selectingPage}
+                  onClick={() => handlePickIgAccount(a.id)}
+                  className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
+                >
+                  {a.avatarUrl ? (
+                    <img src={a.avatarUrl} alt="" className="h-9 w-9 rounded-full object-cover" />
+                  ) : (
+                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-muted">
+                      <PlatformIcon platform="instagram" className="h-5 w-5" />
+                    </div>
+                  )}
+                  <div className="min-w-0">
+                    <p className="truncate text-sm font-medium text-ink">{a.name}</p>
+                    <p className="truncate text-xs text-ink-muted">
+                      {a.username || "Instagram"} · ID {a.id}
                     </p>
                   </div>
                 </button>

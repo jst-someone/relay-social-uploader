@@ -80,6 +80,7 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
   const resetForm = () => {
     setEditingId(null);
     setName("");
+    setFolderId(folders[0]?.id ?? "");
     setAccountIds([]);
     setTemplateId("");
     setSlotIds([]);
@@ -155,6 +156,9 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
           <button
             type="button"
             onClick={() => {
+              if (editingId && !confirm("Discard unsaved changes to the rule you are editing?")) {
+                return;
+              }
               if (showCreate && !editingId) {
                 resetForm();
               } else {
@@ -296,7 +300,22 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                   </button>
                 );
               })}
-              {accounts.length === 0 && <p className="text-xs text-ink-muted">Connect an account first.</p>}
+              {accountIds
+                .filter((id) => !accounts.some((a) => a.id === id))
+                .map((orphanId) => (
+                  <button
+                    key={orphanId}
+                    type="button"
+                    title="This account was deleted — click to remove it from the rule"
+                    onClick={() => setAccountIds((prev) => prev.filter((id) => id !== orphanId))}
+                    className="inline-flex items-center gap-1.5 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-1.5 text-xs font-medium text-rose-300 hover:bg-rose-500/20"
+                  >
+                    Deleted account ({orphanId.slice(0, 6)}…) · Remove
+                  </button>
+                ))}
+              {accounts.length === 0 && accountIds.length === 0 && (
+                <p className="text-xs text-ink-muted">Connect an account first.</p>
+              )}
             </div>
           </div>
 

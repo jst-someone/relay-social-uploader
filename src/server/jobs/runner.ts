@@ -240,10 +240,20 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
   // if lock is lost OR if DB stays unreachable long enough to approach the 5-min stale-lock reclaim.
   const heartbeat = setInterval(() => {
     if (lockLost) return;
-    void query(
-      `UPDATE platform_posts SET locked_at = NOW() WHERE id = $1 AND lock_token = $2`,
-      [job.id, lockToken]
-    )
+    let hbTimer: NodeJS.Timeout | undefined;
+    void Promise.race([
+      query(
+        `UPDATE platform_posts SET locked_at = NOW() WHERE id = $1 AND lock_token = $2`,
+        [job.id, lockToken]
+      ),
+      new Promise<never>((_, reject) => {
+        hbTimer = setTimeout(() => reject(new Error("Heartbeat query timed out after 15000ms.")), 15_000);
+        hbTimer.unref?.();
+      })
+    ])
+      .finally(() => {
+        if (hbTimer) clearTimeout(hbTimer);
+      })
       .then((res) => {
         consecutiveHeartbeatFailures = 0;
         lastHeartbeatOkMs = Date.now();
@@ -491,6 +501,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         firstErr instanceof ProviderError &&
         (firstErr.httpStatus === 401 || firstErr.needsReconnect) &&
         job.platform !== "facebook" &&
+        job.platform !== "instagram" &&
         !lockAbort.signal.aborted
       ) {
         const stale = accessToken;

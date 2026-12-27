@@ -5,7 +5,7 @@ import { resolveDbSslConfig } from "../src/server/db.js";
 import { redactSecrets, sanitizeObject } from "../src/server/logger.js";
 import { BodySizeExceededError, fetchTextWithTimeout } from "../src/server/http.js";
 import { isValidAppUrl } from "../src/server/config.js";
-import { refreshInstagramLongLivedToken } from "../src/server/providers/instagram.js";
+import { REFRESH_BUFFER_MS, refreshExpiringInstagramTokens } from "../src/server/tokens.js";
 import { publishToFacebook } from "../src/server/providers/facebook.js";
 import { publishToTikTok } from "../src/server/providers/tiktok.js";
 import type { PostJobContext } from "../src/server/providers/types.js";
@@ -93,19 +93,9 @@ test("isValidAppUrl checks https, localhost, and trailing paths when requireHttp
   assert.equal(isValidAppUrl("https://relay.example.com/subpath", true), false);
 });
 
-test("refreshInstagramLongLivedToken uses documented GET query parameters", async () => {
-  let calledUrl = "";
-  const mockFetch: typeof fetch = async (input) => {
-    calledUrl = String(input);
-    return new Response(JSON.stringify({ access_token: "IG_NEW_TOKEN", expires_in: 5184000 }), {
-      status: 200,
-      headers: { "Content-Type": "application/json" }
-    });
-  };
-  const out = await refreshInstagramLongLivedToken("IG_OLD_TOKEN", mockFetch);
-  assert.equal(out.accessToken, "IG_NEW_TOKEN");
-  assert.ok(calledUrl.includes("grant_type=ig_refresh_token"));
-  assert.ok(calledUrl.includes("access_token=IG_OLD_TOKEN"));
+test("Instagram Unified Login tokens skip proactive refresh", async () => {
+  assert.equal(REFRESH_BUFFER_MS.instagram, 0);
+  assert.equal(await refreshExpiringInstagramTokens(), 0);
 });
 
 test("Facebook processing Reel stays processing even if publishing_phase is complete", async () => {

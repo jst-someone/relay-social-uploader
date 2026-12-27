@@ -13,7 +13,7 @@ import {
 import {
   buildInstagramAuthUrl,
   exchangeInstagramCode,
-  fetchInstagramProfile,
+  fetchInstagramAccounts,
   INSTAGRAM_SCOPES
 } from "../providers/instagram.js";
 import {
@@ -209,23 +209,60 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
     }
 
     if (provider === "instagram") {
-      // Instagram sometimes appends '#_' fragment (stripped by browsers) or trailing whitespace
+      // Instagram API with Unified Login (Facebook Login for Business + config_id)
       const cleanCode = code.replace(/#_$/, "").trim();
       const tokens = await exchangeInstagramCode(cleanCode);
-      const profile = await fetchInstagramProfile(tokens.accessToken);
-      await upsertAccount({
+      const igAccounts = await fetchInstagramAccounts(tokens.accessToken);
+      if (igAccounts.length === 0) {
+        redirectWithResult(res, {
+          error:
+            "No Instagram professional accounts were shared during Unified Login. Ensure the Instagram account is a Business/Creator account inside your Meta business portfolio and selected in the login dialog."
+        });
+        return;
+      }
+
+      const expiresAt = tokens.expiresIn ? safeFutureDate(tokens.expiresIn, 60 * 86_400) : null;
+      if (igAccounts.length === 1) {
+        const acct = igAccounts[0];
+        await upsertAccount({
+          platform: "instagram",
+          platformAccountId: acct.id,
+          name: acct.name,
+          username: acct.username,
+          avatarUrl: acct.avatarUrl,
+          accessToken: tokens.accessToken,
+          refreshToken: null,
+          expiresAt,
+          refreshExpiresAt: null,
+          scopes: INSTAGRAM_SCOPES.join(",")
+        });
+        redirectWithResult(res, { connected: "instagram" });
+        return;
+      }
+
+      // Multiple IG accounts granted: reuse pending_fb_selections (no DB schema migration needed)
+      // with a platform marker inside each JSON entry to isolate from Facebook Page selections.
+      const encAccounts = igAccounts.map((a) => ({
         platform: "instagram",
-        platformAccountId: profile.id,
-        name: profile.name,
-        username: profile.username,
-        avatarUrl: profile.avatarUrl,
-        accessToken: tokens.accessToken,
-        refreshToken: null,
-        expiresAt: safeFutureDate(tokens.expiresIn, 60 * 86_400),
-        refreshExpiresAt: null,
-        scopes: INSTAGRAM_SCOPES.join(",")
-      });
-      redirectWithResult(res, { connected: "instagram" });
+        id: a.id,
+        name: a.name,
+        username: a.username,
+        avatarUrl: a.avatarUrl,
+        accessTokenEnc: encryptToken(tokens.accessToken, config.tokenEncKey)
+      }));
+      const pickRes = await query<{ id: string }>(
+        `INSERT INTO pending_fb_selections (session_id_hash, user_token_enc, user_expires_at, pages_json, expires_at)
+         VALUES ($1, $2, $3, $4::jsonb, $5)
+         RETURNING id`,
+        [
+          stateRow.session_id_hash,
+          encryptToken(tokens.accessToken, config.tokenEncKey),
+          expiresAt ? expiresAt.toISOString() : null,
+          JSON.stringify(encAccounts),
+          new Date(Date.now() + STATE_TTL_MS).toISOString()
+        ]
+      );
+      redirectWithResult(res, { pickInstagramAccount: pickRes.rows[0].id });
       return;
     }
 
@@ -278,6 +315,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
 
     // Multiple pages: store encrypted page list briefly so user can pick one on Connections
     const encPages = pages.map((p) => ({
+      platform: "facebook",
       id: p.id,
       name: p.name,
       category: p.category,
@@ -310,19 +348,22 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
 // List pending Facebook Page choices (session required)
 oauthRouter.get("/facebook/pending/:id", requireAuth, async (req, res) => {
   const result = await query<{
-    pages_json: Array<Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string }>;
+    pages_json: Array<
+      Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string; platform?: string }
+    >;
   }>(
     `SELECT pages_json FROM pending_fb_selections
      WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()`,
     [String(req.params.id), req.session!.idHash]
   );
 
-  if (result.rowCount === 0) {
+  const rawList = result.rows[0]?.pages_json;
+  if (result.rowCount === 0 || !Array.isArray(rawList) || rawList.some((p) => p.platform === "instagram")) {
     res.status(404).json({ error: "Facebook Page selection expired. Please reconnect." });
     return;
   }
 
-  const pages: PendingFacebookPage[] = result.rows[0].pages_json.map((p) => ({
+  const pages: PendingFacebookPage[] = rawList.map((p) => ({
     id: p.id,
     name: p.name,
     category: p.category,
@@ -344,7 +385,9 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
   }
 
   const result = await query<{
-    pages_json: Array<Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string }>;
+    pages_json: Array<
+      Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string; platform?: string }
+    >;
   }>(
     `DELETE FROM pending_fb_selections
      WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
@@ -352,12 +395,13 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
     [parsed.data.selectionId, req.session!.idHash]
   );
 
-  if (result.rowCount === 0) {
+  const rawList = result.rows[0]?.pages_json;
+  if (result.rowCount === 0 || !Array.isArray(rawList) || rawList.some((p) => p.platform === "instagram")) {
     res.status(404).json({ error: "Facebook Page selection expired. Please reconnect." });
     return;
   }
 
-  const chosen = result.rows[0].pages_json.find((p) => p.id === parsed.data.pageId);
+  const chosen = rawList.find((p) => p.id === parsed.data.pageId);
   if (!chosen) {
     res.status(404).json({ error: "Selected Page not found." });
     return;
@@ -374,6 +418,96 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
     expiresAt: null,
     refreshExpiresAt: null,
     scopes: FACEBOOK_SCOPES.join(",")
+  });
+
+  res.json({ ok: true });
+});
+
+// List pending Instagram Unified Login account choices (session required)
+oauthRouter.get("/instagram/pending/:id", requireAuth, async (req, res) => {
+  const result = await query<{
+    pages_json: Array<{
+      platform?: string;
+      id: string;
+      name: string;
+      username: string | null;
+      avatarUrl: string | null;
+      accessTokenEnc: string;
+    }>;
+  }>(
+    `SELECT pages_json FROM pending_fb_selections
+     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()`,
+    [String(req.params.id), req.session!.idHash]
+  );
+
+  const rawList = result.rows[0]?.pages_json;
+  if (result.rowCount === 0 || !Array.isArray(rawList) || !rawList.every((p) => p.platform === "instagram")) {
+    res.status(404).json({ error: "Instagram account selection expired. Please reconnect." });
+    return;
+  }
+
+  res.json({
+    accounts: rawList.map((a) => ({
+      id: a.id,
+      name: a.name,
+      username: a.username,
+      avatarUrl: a.avatarUrl ?? null
+    }))
+  });
+});
+
+const selectIgAccountSchema = z.object({
+  selectionId: z.string().uuid(),
+  accountId: z.string().min(1)
+});
+
+oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
+  const parsed = selectIgAccountSchema.safeParse(req.body);
+  if (!parsed.success) {
+    res.status(400).json({ error: "Invalid Instagram account selection payload." });
+    return;
+  }
+
+  const result = await query<{
+    user_expires_at: Date | null;
+    pages_json: Array<{
+      platform?: string;
+      id: string;
+      name: string;
+      username: string | null;
+      avatarUrl: string | null;
+      accessTokenEnc: string;
+    }>;
+  }>(
+    `DELETE FROM pending_fb_selections
+     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
+     RETURNING user_expires_at, pages_json`,
+    [parsed.data.selectionId, req.session!.idHash]
+  );
+
+  const rawList = result.rows[0]?.pages_json;
+  if (result.rowCount === 0 || !Array.isArray(rawList) || !rawList.every((p) => p.platform === "instagram")) {
+    res.status(404).json({ error: "Instagram account selection expired. Please reconnect." });
+    return;
+  }
+
+  const chosen = rawList.find((a) => a.id === parsed.data.accountId);
+  if (!chosen) {
+    res.status(404).json({ error: "Selected Instagram account not found." });
+    return;
+  }
+
+  await upsertAccount({
+    platform: "instagram",
+    platformAccountId: chosen.id,
+    name: chosen.name,
+    username: chosen.username,
+    avatarUrl: chosen.avatarUrl ?? null,
+    accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
+    refreshToken: null,
+    expiresAt: result.rows[0].user_expires_at,
+    refreshExpiresAt: null,
+    scopes: INSTAGRAM_SCOPES.join(",")
   });
 
   res.json({ ok: true });

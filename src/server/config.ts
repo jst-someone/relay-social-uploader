@@ -31,8 +31,7 @@ export interface AppConfig {
     graphVersion: string;
   };
   instagram: {
-    appId: string;
-    appSecret: string;
+    configId: string;
     graphVersion: string;
   };
   tiktok: {
@@ -86,6 +85,7 @@ export function loadConfig(): AppConfig {
   const appUrl = cleanUrl(process.env.APP_URL || "http://localhost:3000");
   const b2Endpoint = normalizeB2Endpoint(process.env.B2_ENDPOINT || "");
   const b2Region = deriveB2Region(b2Endpoint, process.env.B2_REGION || "");
+  const metaGraphVersion = process.env.META_GRAPH_VERSION || "v26.0";
 
   return {
     appUrl,
@@ -113,12 +113,13 @@ export function loadConfig(): AppConfig {
     facebook: {
       appId: process.env.META_APP_ID || "",
       appSecret: process.env.META_APP_SECRET || "",
-      graphVersion: process.env.META_GRAPH_VERSION || "v26.0"
+      graphVersion: metaGraphVersion
     },
     instagram: {
-      appId: process.env.INSTAGRAM_APP_ID || "",
-      appSecret: process.env.INSTAGRAM_APP_SECRET || "",
-      graphVersion: process.env.INSTAGRAM_GRAPH_VERSION || "v26.0"
+      // Instagram API with Unified Login (Facebook Login for Business + config_id)
+      // Uses META_APP_ID / META_APP_SECRET and graph.facebook.com/{META_GRAPH_VERSION}
+      configId: (process.env.INSTAGRAM_CONFIG_ID || "").trim(),
+      graphVersion: metaGraphVersion
     },
     tiktok: {
       clientKey: process.env.TIKTOK_CLIENT_KEY || "",
@@ -148,7 +149,9 @@ export function isProviderConfigured(provider: "google" | "facebook" | "instagra
     case "facebook":
       return Boolean(config.facebook.appId && config.facebook.appSecret);
     case "instagram":
-      return Boolean(config.instagram.appId && config.instagram.appSecret);
+      return Boolean(
+        config.facebook.appId && config.facebook.appSecret && config.instagram.configId
+      );
     case "tiktok":
       return Boolean(config.tiktok.clientKey && config.tiktok.clientSecret);
   }
@@ -164,6 +167,7 @@ function isPlaceholder(val: string): boolean {
     lower.startsWith("replace-with-") ||
     lower.startsWith("your-") ||
     lower.startsWith("changeme") ||
+    lower.startsWith("change-me") ||
     lower.startsWith("todo") ||
     lower === "example" ||
     lower === "placeholder" ||
@@ -182,6 +186,7 @@ export function isValidAppUrl(raw: string, requireHttps = false): boolean {
     } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return false;
     }
+    if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
     if (parsed.pathname && parsed.pathname !== "/") return false;
     return true;
   } catch {
@@ -198,12 +203,17 @@ export function validateRequiredConfig(cfg: AppConfig): string[] {
   ) {
     missing.push("TOKEN_ENC_KEY");
   }
-  if (!cfg.sessionSecret || (cfg.isProduction && isPlaceholder(cfg.sessionSecret))) missing.push("SESSION_SECRET");
+  if (
+    !cfg.sessionSecret ||
+    (cfg.isProduction && (isPlaceholder(cfg.sessionSecret) || cfg.sessionSecret.trim().length < 16))
+  ) {
+    missing.push("SESSION_SECRET");
+  }
   if (!cfg.adminEmail || (cfg.isProduction && isPlaceholder(cfg.adminEmail))) missing.push("ADMIN_EMAIL");
   if (
     !cfg.adminPasswordHash ||
     (cfg.isProduction &&
-      (isPlaceholder(cfg.adminPasswordHash) || !cfg.adminPasswordHash.startsWith("$argon2")))
+      (isPlaceholder(cfg.adminPasswordHash) || !/^\$argon2(id|i|d)\$v=\d+\$/.test(cfg.adminPasswordHash)))
   ) {
     missing.push("ADMIN_PASSWORD_HASH");
   }
@@ -216,8 +226,8 @@ export function validateRequiredConfig(cfg: AppConfig): string[] {
   if (cfg.isProduction && cfg.facebook?.appSecret && isPlaceholder(cfg.facebook.appSecret)) {
     missing.push("META_APP_SECRET");
   }
-  if (cfg.isProduction && cfg.instagram?.appSecret && isPlaceholder(cfg.instagram.appSecret)) {
-    missing.push("INSTAGRAM_APP_SECRET");
+  if (cfg.isProduction && cfg.instagram?.configId && isPlaceholder(cfg.instagram.configId)) {
+    missing.push("INSTAGRAM_CONFIG_ID");
   }
   if (cfg.isProduction && cfg.tiktok?.clientSecret && isPlaceholder(cfg.tiktok.clientSecret)) {
     missing.push("TIKTOK_CLIENT_SECRET");

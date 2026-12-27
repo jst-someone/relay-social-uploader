@@ -366,11 +366,34 @@ export async function runAutomationTick(): Promise<number> {
               ? validateFacebookMetadata(metadata as unknown as FacebookMetadata)
               : validateTikTokMetadata(metadata as unknown as TikTokMetadata, false);
 
+          // Check slot availability BEFORE spending an LLM call or applying 1h invalid cooldown
+          const unmatchedPlatforms = new Set<Platform>();
+          const slotEligibleAccounts: typeof accRes.rows = [];
+          for (const acc of pendingAccounts) {
+            const slotForAcc = requiresReviewPause
+              ? null
+              : nextSlot ?? perPlatformSlot.get(acc.platform) ?? null;
+            if (!requiresReviewPause && slots.length > 0 && !slotForAcc) {
+              unmatchedPlatforms.add(acc.platform);
+              await logStallThrottled(
+                `no-slot:${rule.id}:${acc.platform}`,
+                `Rule "${rule.name}": skipping ${acc.platform} until an enabled slot with a valid timezone matches it.`
+              );
+              continue;
+            }
+            slotEligibleAccounts.push(acc);
+          }
+
+          if (slotEligibleAccounts.length === 0) {
+            // Waiting for slots is NOT invalid metadata — never put on 1h invalid cooldown
+            continue;
+          }
+
           // Pre-validate base template/video metadata BEFORE spending an LLM call
           // (skip pre-cooldown if AI is enabled so AI gets a chance to fix missing caption/text)
           const canTryAi = rule.use_ai && rule.allow_unreviewed_ai && isLlmConfigured() && llmCallsForRule < 1;
           const preCaption = composeCaptionWithHashtags(baseCaption, tags);
-          const preValidAccounts = pendingAccounts.filter((acc) =>
+          const preValidAccounts = slotEligibleAccounts.filter((acc) =>
             validateMeta(acc.platform, buildMetadata(acc, preCaption, tags)).valid
           );
           if (preValidAccounts.length === 0 && !canTryAi) {
@@ -406,21 +429,13 @@ export async function runAutomationTick(): Promise<number> {
           const finalCaption = composeCaptionWithHashtags(baseCaption, tags);
           let ruleCreated = 0;
           const createdSummaries: string[] = [];
+          const createdStatuses = new Set<string>();
+          let metadataInvalidCount = 0;
 
-          for (const acc of pendingAccounts) {
+          for (const acc of slotEligibleAccounts) {
             const slotForAcc = requiresReviewPause
               ? null
               : nextSlot ?? perPlatformSlot.get(acc.platform) ?? null;
-
-            // Blocker #3 fix: When slots are configured and this platform has NO matching slot,
-            // wait (log stall) instead of falling through to immediate 'queued'.
-            if (!requiresReviewPause && slots.length > 0 && !slotForAcc) {
-              await logStallThrottled(
-                `no-slot:${rule.id}:${acc.platform}`,
-                `Rule "${rule.name}": skipping ${acc.platform} until an enabled slot with a valid timezone matches it.`
-              );
-              continue;
-            }
 
             const statusForAcc = requiresReviewPause
               ? "paused"
@@ -432,6 +447,7 @@ export async function runAutomationTick(): Promise<number> {
             // Validate final metadata before inserting so invalid automation posts fail loudly into logs
             const check = validateMeta(acc.platform, metadata);
             if (!check.valid) {
+              metadataInvalidCount++;
               await recordLog(
                 "warn",
                 "automation",
@@ -457,6 +473,7 @@ export async function runAutomationTick(): Promise<number> {
             if (ins.rowCount && ins.rowCount > 0) {
               ruleCreated++;
               totalQueuedCount++;
+              createdStatuses.add(statusForAcc);
               createdSummaries.push(
                 slotForAcc
                   ? `${acc.platform} scheduled ${slotForAcc.toISOString()}`
@@ -469,14 +486,22 @@ export async function runAutomationTick(): Promise<number> {
             await query(`UPDATE automation_rules SET last_run_at = NOW(), updated_at = NOW() WHERE id = $1`, [
               rule.id
             ]);
+            const actionLabel =
+              createdStatuses.size === 1
+                ? Array.from(createdStatuses)[0]
+                : "processed";
+            const skipNote =
+              unmatchedPlatforms.size > 0
+                ? `; waiting for slot on ${Array.from(unmatchedPlatforms).join(", ")}`
+                : "";
             await createNotification({
               kind: "automation",
-              title: `Automation "${rule.name}" queued video`,
-              message: `"${baseTitle}": ${createdSummaries.join(", ")} (${ruleCreated} account${ruleCreated === 1 ? "" : "s"}).`,
+              title: `Automation "${rule.name}" ${actionLabel} video`,
+              message: `"${baseTitle}": ${createdSummaries.join(", ")} (${ruleCreated} account${ruleCreated === 1 ? "" : "s"}${skipNote}).`,
               videoId: video.id
             });
             break; // One new video per rule per tick
-          } else {
+          } else if (metadataInvalidCount > 0) {
             markInvalidCooldown(rule.id, video.id);
           }
         }

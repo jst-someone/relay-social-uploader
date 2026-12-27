@@ -116,15 +116,16 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 6. If your account manages multiple Pages, the Connections page opens a Page picker modal after OAuth.
 7. *Limit:* 30 API Reels per 24 hours per Page; Reels must be 3–90 seconds.
 
-### 4. Instagram (Instagram API with Instagram Login)
-1. Ensure your Instagram account is a **Creator** or **Business** account (no Facebook Page link needed).
-2. In your Meta App, add the **Instagram** product → **API setup with Instagram Login**.
-3. Add OAuth Redirect URI:
+### 4. Instagram (Instagram API with Unified Login)
+Meta no longer offers the standalone "API setup with Instagram login" for newer apps; Relay Studio uses **Instagram API with Unified Login** (built on **Facebook Login for Business** with `config_id`).
+1. Ensure your Meta App is **Business** type and owned by a **Meta Business Portfolio**, with your **Instagram professional account** (Creator or Business) added to that same portfolio and assigned to your user.
+2. In your Meta App Dashboard, go to **Use cases → Manage messaging & content on Instagram → Customize → API setup with Unified login → 1. Configure your app**.
+3. Create/select a configuration with the **Instagram Login Compatible** label, **System-user access token (SUAT)**, **Expiration: Never**, **Business assets: Instagram account (required)**, and permissions trimmed to `instagram_basic` and `instagram_content_publish` (add `instagram_manage_insights` only if you enable analytics).
+4. Save the Redirect URL inside that configuration:
    `{APP_URL}/api/oauth/instagram/callback`
-4. Add your Instagram account as an **Instagram Tester** and accept the invite in the Instagram app.
-5. Scopes requested: `instagram_business_basic`, `instagram_business_content_publish`.
-6. Set `INSTAGRAM_APP_ID`, `INSTAGRAM_APP_SECRET`, and optionally `INSTAGRAM_GRAPH_VERSION` (default `v26.0`).
-7. *Note:* Tokens last ~60 days and auto-refresh 7 days before expiry.
+5. While the app is in Development mode, add your Instagram professional account as an **Instagram Tester** and accept the invite inside the Instagram app.
+6. Set `INSTAGRAM_CONFIG_ID` (non-secret Configuration ID) alongside `META_APP_ID`, `META_APP_SECRET`, and optionally `META_GRAPH_VERSION` (default `v26.0`). Separate `INSTAGRAM_APP_ID` / `INSTAGRAM_APP_SECRET` are **not** used.
+7. *Note:* System-user tokens configured with **Expiration: Never** do not expire and are never passed to `ig_refresh_token`. Relay Studio only marks the account `needs_reconnect` on revocation or auth errors (e.g. HTTP 401 / Meta code 190). If multiple Instagram accounts are shared, the Connections page opens an account picker modal after OAuth.
 
 ### 5. TikTok (TikTok for Developers)
 1. Create an app in the TikTok Developer Portal and add **Login Kit** + **Content Posting API**.
@@ -158,7 +159,7 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 | YouTube `status.containsSyntheticMedia` | Supported on `videos.insert` and readable via `videos.list`. |
 | YouTube `paidProductPlacementDetails` | Supported via `part=snippet,status,paidProductPlacementDetails`. |
 | YouTube `videos.insert` quota | Dedicated **100 uploads/day** bucket since June 1, 2026. |
-| Instagram `is_ai_generated` | Supported since June 22, 2026 on both Instagram Login and Facebook Login (`POST /{ig-id}/media`). |
+| Instagram `is_ai_generated` | Supported on `graph.facebook.com/{version}/{ig-id}/media` (Unified Login SUAT). |
 | Instagram hashtag limit | App enforces **5 hashtags** since Dec 2025; API still mentions 30. UI warns above 5. |
 | Instagram paid promotion | Not exposed on Content Publishing API; UI displays a reminder when toggled on. |
 | Facebook `video_reels` `is_ai_generated` | Supported on `upload_phase=finish` for Page Reels. |

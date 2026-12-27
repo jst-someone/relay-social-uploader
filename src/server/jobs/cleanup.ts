@@ -44,28 +44,36 @@ async function withB2Abortable<T>(
 }
 
 /**
+ * Recovers rows stranded in upload_status='deleting' after a crash or DB blip:
+ * - If r2_deleted_at is already set, normalize upload_status to 'deleted'.
+ * - Otherwise restore to 'uploaded' so cleanup (or manual retry) can re-evaluate safely.
+ */
+export async function recoverStrandedDeletingVideos(): Promise<void> {
+  await query(
+    `UPDATE videos
+     SET upload_status = CASE WHEN r2_deleted_at IS NOT NULL THEN 'deleted' ELSE 'uploaded' END,
+         updated_at = NOW()
+     WHERE upload_status = 'deleting'
+       AND updated_at < NOW() - interval '15 minutes'`
+  ).catch(() => undefined);
+}
+
+/**
  * Optional Backblaze B2 cleanup respecting app_settings.autoCleanupEnabled and
  * app_settings.autoCleanupDays. NEVER deletes videos marked keep = TRUE or
  * videos with any pending, scheduled, paused, failed, or needs_check posts.
  *
  * Always recovers stranded 'deleting' rows (crash/DB blip recovery) and purges
  * expired temporary OAuth/FB selection records.
- * Deletes cover first (clearing cover_key so no dangling pointer remains if main fails),
- * then deletes main object (both outside DB row lock with AbortSignal timeout).
+ * Rechecks eligibility BEFORE cover delete and again BEFORE main delete,
+ * clears cover_key strictly (logging failures), and guards the final 'deleted' UPDATE.
  */
 export async function runR2Cleanup(): Promise<number> {
   // Always purge expired temporary OAuth/FB selection records regardless of B2 auto-cleanup setting
   await query(`DELETE FROM pending_fb_selections WHERE expires_at < NOW()`).catch(() => undefined);
   await query(`DELETE FROM oauth_states WHERE expires_at < NOW()`).catch(() => undefined);
 
-  // Blocker #2 fix: Recover any rows stranded in 'deleting' for >15 min after a crash or DB blip
-  await query(
-    `UPDATE videos
-     SET upload_status = 'uploaded', updated_at = NOW()
-     WHERE upload_status = 'deleting'
-       AND r2_deleted_at IS NULL
-       AND updated_at < NOW() - interval '15 minutes'`
-  ).catch(() => undefined);
+  await recoverStrandedDeletingVideos();
 
   if (!isR2Configured()) return 0;
 
@@ -178,6 +186,30 @@ export async function runR2Cleanup(): Promise<number> {
       if (claimed.rowCount === 0) continue;
       const row = claimed.rows[0];
 
+      const isStillEligible = async () => {
+        const check = await query(
+          `SELECT 1 FROM videos v
+           WHERE v.id = $1
+             AND v.keep = FALSE
+             AND v.upload_status = 'deleting'
+             AND NOT EXISTS (
+               SELECT 1 FROM platform_posts pp
+               WHERE pp.video_id = v.id AND pp.status NOT IN ('published', 'draft_sent')
+             )`,
+          [row.id]
+        );
+        return Boolean(check.rowCount);
+      };
+
+      // Recheck Keep / new-post race BEFORE deleting cover
+      if (!(await isStillEligible())) {
+        await query(
+          `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
+          [row.id]
+        );
+        continue;
+      }
+
       // Delete cover FIRST so a cover-delete error never leaves the main video deleted while row says 'uploaded'
       let coverFailed = false;
       if (row.cover_key) {
@@ -187,7 +219,9 @@ export async function runR2Cleanup(): Promise<number> {
             `deleteObject(cover ${row.id})`
           );
           await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [row.id]).catch(
-            () => undefined
+            (clearErr) => {
+              console.warn(`[cleanup] Failed to clear cover_key for ${row.id}:`, clearErr instanceof Error ? clearErr.message : clearErr);
+            }
           );
         } catch (err) {
           if (!isNotFoundError(err)) {
@@ -201,7 +235,9 @@ export async function runR2Cleanup(): Promise<number> {
             ).catch(() => undefined);
           } else {
             await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [row.id]).catch(
-              () => undefined
+              (clearErr) => {
+                console.warn(`[cleanup] Failed to clear missing cover_key for ${row.id}:`, clearErr instanceof Error ? clearErr.message : clearErr);
+              }
             );
           }
         }
@@ -215,18 +251,7 @@ export async function runR2Cleanup(): Promise<number> {
       }
 
       // Recheck Keep / new-post race right before deleting the main video object
-      const stillEligible = await query(
-        `SELECT 1 FROM videos v
-         WHERE v.id = $1
-           AND v.keep = FALSE
-           AND v.upload_status = 'deleting'
-           AND NOT EXISTS (
-             SELECT 1 FROM platform_posts pp
-             WHERE pp.video_id = v.id AND pp.status NOT IN ('published', 'draft_sent')
-           )`,
-        [row.id]
-      );
-      if (!stillEligible.rowCount) {
+      if (!(await isStillEligible())) {
         await query(
           `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
           [row.id]
@@ -249,16 +274,30 @@ export async function runR2Cleanup(): Promise<number> {
         }
       }
 
-      await query(
-        `UPDATE videos
+      const finalDel = await query(
+        `UPDATE videos v
          SET r2_deleted_at = NOW(), upload_status = 'deleted', cover_key = NULL, updated_at = NOW()
-         WHERE id = $1`,
+         WHERE v.id = $1
+           AND v.upload_status = 'deleting'
+           AND v.keep = FALSE
+           AND NOT EXISTS (
+             SELECT 1 FROM platform_posts pp
+             WHERE pp.video_id = v.id AND pp.status NOT IN ('published', 'draft_sent')
+           )`,
         [row.id]
       );
-      cleaned++;
-      await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${row.id}.`).catch(
-        () => undefined
-      );
+      if (finalDel.rowCount) {
+        cleaned++;
+        await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${row.id}.`).catch(
+          () => undefined
+        );
+      } else {
+        await recordLog(
+          "warn",
+          "cleanup",
+          `Video ${row.id} changed eligibility while deleting its object — left status unchanged for manual review.`
+        ).catch(() => undefined);
+      }
     } catch (err) {
       await query(
         `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,

@@ -200,8 +200,30 @@ export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): P
   if (!res.Body) {
     throw new Error(`Backblaze B2 returned empty body for key ${key}`);
   }
-  const bytes = await res.Body.transformToByteArray();
-  return Buffer.from(bytes);
+  if (!abortSignal) {
+    const bytes = await res.Body.transformToByteArray();
+    return Buffer.from(bytes);
+  }
+  if (abortSignal.aborted) {
+    (res.Body as { destroy?: () => void }).destroy?.();
+    throw abortSignal.reason ?? new Error("Storage buffer read aborted.");
+  }
+  let onAbort: (() => void) | undefined;
+  try {
+    const bytes = await Promise.race([
+      res.Body.transformToByteArray(),
+      new Promise<never>((_, reject) => {
+        onAbort = () => {
+          (res.Body as { destroy?: () => void }).destroy?.();
+          reject(abortSignal.reason ?? new Error("Storage buffer read aborted."));
+        };
+        abortSignal.addEventListener("abort", onAbort, { once: true });
+      })
+    ]);
+    return Buffer.from(bytes);
+  } finally {
+    if (onAbort) abortSignal.removeEventListener("abort", onAbort);
+  }
 }
 
 export async function getPresignedPutUrl(

@@ -128,8 +128,15 @@ function AppShell() {
     });
   }, []);
 
+  const lastNonLegalRouteRef = useRef<Route>({ page: "compose" });
+
   const navigate = useCallback((next: Route) => {
-    setRoute(next);
+    setRoute((prev) => {
+      if (prev.page !== "privacy" && prev.page !== "terms") {
+        lastNonLegalRouteRef.current = prev;
+      }
+      return next;
+    });
     setMobileNavOpen(false);
     setNotifOpen(false);
     const target = routePath(next);
@@ -139,7 +146,15 @@ function AppShell() {
   }, []);
 
   useEffect(() => {
-    const onPop = () => setRoute(parseRoute(window.location.pathname));
+    const onPop = () => {
+      const parsed = parseRoute(window.location.pathname);
+      setRoute((prev) => {
+        if (prev.page !== "privacy" && prev.page !== "terms") {
+          lastNonLegalRouteRef.current = prev;
+        }
+        return parsed;
+      });
+    };
     window.addEventListener("popstate", onPop);
     return () => window.removeEventListener("popstate", onPop);
   }, []);
@@ -168,11 +183,12 @@ function AppShell() {
       if (initialNotifsLoadedRef.current && browserNotifsEnabledRef.current) {
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
           const fresh = list.filter((n) => !n.readAt && !seenNotifIdsRef.current.has(n.id));
+          let notifiedOk = true;
           if (fresh.length === 1) {
             try {
               new Notification(fresh[0].title, { body: fresh[0].message, tag: fresh[0].id });
             } catch {
-              // ignore browser notification errors
+              notifiedOk = false;
             }
           } else if (fresh.length > 1) {
             try {
@@ -181,12 +197,12 @@ function AppShell() {
                 tag: "relay-batch-alert"
               });
             } catch {
-              // ignore browser notification errors
+              notifiedOk = false;
             }
           }
-          // Regression #12 fix: only mark seen once permission is granted so alerts arriving
-          // before the user grants permission still surface after they enable it.
-          for (const n of list) seenNotifIdsRef.current.add(n.id);
+          if (notifiedOk) {
+            for (const n of list) seenNotifIdsRef.current.add(n.id);
+          }
         }
       } else if (!initialNotifsLoadedRef.current) {
         for (const n of list) seenNotifIdsRef.current.add(n.id);
@@ -247,13 +263,7 @@ function AppShell() {
         dark={dark}
         onToggleTheme={toggleTheme}
         onNavigate={(kind) => navigate({ page: kind })}
-        onBack={() => {
-          if (window.history.length > 1) {
-            window.history.back();
-          } else {
-            navigate({ page: "compose" });
-          }
-        }}
+        onBack={() => navigate(lastNonLegalRouteRef.current)}
       />
     );
   }

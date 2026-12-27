@@ -132,18 +132,21 @@ export async function refreshTikTokToken(
     fetchFn
   );
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_REFRESH_FAILED");
-  const data = safeJsonParse<{
-    access_token?: unknown;
-    refresh_token?: unknown;
-    expires_in?: unknown;
-    refresh_expires_in?: unknown;
-    error?: string;
-    error_description?: string;
-  }>(text, { code: "TIKTOK_REFRESH_BAD_JSON", retryable: false });
-  if (data.error) {
+  const data = safeJsonParse<Record<string, unknown> | null>(text, {
+    code: "TIKTOK_REFRESH_BAD_JSON",
+    retryable: true
+  });
+  if (!data || typeof data !== "object") {
+    throw new ProviderError({
+      code: "TIKTOK_REFRESH_INVALID_SHAPE",
+      message: "TikTok token refresh returned empty or invalid response.",
+      retryable: false
+    });
+  }
+  if (typeof data.error === "string" && data.error) {
     throw new ProviderError({
       code: data.error,
-      message: data.error_description || data.error,
+      message: typeof data.error_description === "string" ? data.error_description : data.error,
       needsReconnect: true
     });
   }
@@ -260,30 +263,39 @@ export async function queryTikTokCreatorInfo(
 }
 
 const STREAM_IDLE_TIMEOUT_MS = 60_000;
+const STREAM_TOTAL_TIMEOUT_MS = 5 * 60_000;
 
 async function readStreamToBuffer(
   stream: NodeJS.ReadableStream,
-  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS
+  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+  totalTimeoutMs = STREAM_TOTAL_TIMEOUT_MS
 ): Promise<Buffer> {
-  let timer: NodeJS.Timeout | undefined;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let totalTimer: NodeJS.Timeout | undefined;
   let rejectTimeout: ((err: Error) => void) | null = null;
-  const resetTimer = () => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      const err = new Error(`Storage range stream stalled (no chunk for ${idleTimeoutMs}ms).`);
-      (stream as { destroy?: (err?: Error) => void }).destroy?.(err);
-      rejectTimeout?.(err);
+  const failStream = (err: Error) => {
+    (stream as { destroy?: (err?: Error) => void }).destroy?.(err);
+    rejectTimeout?.(err);
+  };
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      failStream(new Error(`Storage range stream stalled (no chunk for ${idleTimeoutMs}ms).`));
     }, idleTimeoutMs);
-    timer.unref?.();
+    idleTimer.unref?.();
   };
   const timeoutPromise = new Promise<never>((_, reject) => {
     rejectTimeout = reject;
   });
+  totalTimer = setTimeout(() => {
+    failStream(new Error(`Storage range stream exceeded total limit (${totalTimeoutMs}ms).`));
+  }, totalTimeoutMs);
+  totalTimer.unref?.();
   const readPromise = (async () => {
     const chunks: Buffer[] = [];
-    resetTimer();
+    resetIdle();
     for await (const chunk of stream) {
-      resetTimer();
+      resetIdle();
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
@@ -291,7 +303,8 @@ async function readStreamToBuffer(
   try {
     return await Promise.race([readPromise, timeoutPromise]);
   } finally {
-    if (timer) clearTimeout(timer);
+    if (idleTimer) clearTimeout(idleTimer);
+    if (totalTimer) clearTimeout(totalTimer);
   }
 }
 

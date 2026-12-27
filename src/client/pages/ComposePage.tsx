@@ -147,10 +147,21 @@ export function ComposePage({
       .catch(() => undefined);
   }, []);
 
-  // Pre-select connected accounts on first load
+  // Pre-select connected, non-expired accounts on first load
   useEffect(() => {
     if (accounts.length > 0 && selectedAccountIds.length === 0) {
-      setSelectedAccountIds(accounts.filter((a) => a.status === "connected").map((a) => a.id));
+      setSelectedAccountIds(
+        accounts
+          .filter((a) => {
+            if (a.status !== "connected") return false;
+            const fbExpired =
+              a.platform === "facebook" &&
+              a.expiresAt !== null &&
+              Date.parse(a.expiresAt) <= Date.now();
+            return !fbExpired;
+          })
+          .map((a) => a.id)
+      );
     }
   }, [accounts]);
 
@@ -543,6 +554,8 @@ export function ComposePage({
       notify("Custom cover uploaded and verified on Backblaze B2.", "success");
     } catch (err) {
       if (coverGenRef.current !== gen) return;
+      setCoverPreviewUrl(null);
+      setCoverKey(null);
       notify(err instanceof Error ? err.message : "Cover upload failed.", "error");
     } finally {
       if (coverGenRef.current === gen) setUploadingCover(false);
@@ -1043,8 +1056,12 @@ export function ComposePage({
                     onChangeTimestamp={setCoverTimestampSec}
                     onCaptureFrame={(blob, dataUrl) => void uploadCoverBlob(blob, dataUrl, "image/jpeg")}
                     onUploadImage={(file) => {
+                      const readerGen = coverGenRef.current;
                       const reader = new FileReader();
-                      reader.onload = () => void uploadCoverBlob(file, String(reader.result), file.type || "image/jpeg");
+                      reader.onload = () => {
+                        if (coverGenRef.current !== readerGen) return;
+                        void uploadCoverBlob(file, String(reader.result), file.type || "image/jpeg");
+                      };
                       reader.readAsDataURL(file);
                     }}
                     onClearCover={async () => {

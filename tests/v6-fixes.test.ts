@@ -59,17 +59,17 @@ test("resolveScheduledTimeMs extracts metadata publishAt/scheduledPublishTime or
   assert.ok(Number.isNaN(resolveScheduledTimeMs(null, {})));
 });
 
-test("classifyRefreshFailure marks non-retryable refresh bad JSON and invalid shape as reconnect", () => {
+test("classifyRefreshFailure keeps bad JSON retryable and marks invalid shape as reconnect", () => {
   assert.equal(
-    classifyRefreshFailure(new ProviderError({ code: "GOOGLE_REFRESH_BAD_JSON", message: "bad", retryable: false })),
-    "reconnect"
+    classifyRefreshFailure(new ProviderError({ code: "GOOGLE_REFRESH_BAD_JSON", message: "bad", retryable: true })),
+    "retryable"
   );
   assert.equal(
     classifyRefreshFailure(new ProviderError({ code: "TIKTOK_REFRESH_INVALID_SHAPE", message: "bad", retryable: false })),
     "reconnect"
   );
   assert.equal(
-    classifyRefreshFailure(new ProviderError({ code: "IG_REFRESH_BAD_JSON", message: "bad", retryable: false })),
+    classifyRefreshFailure(new ProviderError({ code: "GOOGLE_REFRESH_INVALID_SHAPE", message: "bad", retryable: false })),
     "reconnect"
   );
 });
@@ -104,9 +104,10 @@ test("provider profile and token exchange helpers validate shapes and numeric ex
     () =>
       fetchInstagramProfile(
         "tok",
+        "",
         async () => new Response(JSON.stringify({ username: "no_id" }), { status: 200 })
       ),
-    /IG_PROFILE_INVALID_SHAPE|missing user_id/i
+    /IG_PROFILE_INVALID_SHAPE|missing id/i
   );
 
   await assert.rejects(

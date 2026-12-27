@@ -102,12 +102,11 @@ export async function refreshGoogleToken(
     fetchFn
   );
   if (!res.ok) throw classifyHttpError(res.status, text, "GOOGLE_REFRESH_FAILED");
-  const data = safeJsonParse<{
-    access_token?: unknown;
-    refresh_token?: unknown;
-    expires_in?: unknown;
-  }>(text, { code: "GOOGLE_REFRESH_BAD_JSON", retryable: false });
-  if (typeof data.access_token !== "string" || !data.access_token) {
+  const data = safeJsonParse<Record<string, unknown> | null>(text, {
+    code: "GOOGLE_REFRESH_BAD_JSON",
+    retryable: true
+  });
+  if (!data || typeof data !== "object" || typeof data.access_token !== "string" || !data.access_token) {
     throw new ProviderError({
       code: "GOOGLE_REFRESH_INVALID_SHAPE",
       message: "Google token refresh returned missing access_token.",
@@ -181,30 +180,39 @@ export async function revokeGoogleToken(
 }
 
 const STREAM_IDLE_TIMEOUT_MS = 60_000;
+const STREAM_TOTAL_TIMEOUT_MS = 5 * 60_000;
 
 async function readStreamToBuffer(
   stream: NodeJS.ReadableStream,
-  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS
+  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS,
+  totalTimeoutMs = STREAM_TOTAL_TIMEOUT_MS
 ): Promise<Buffer> {
-  let timer: NodeJS.Timeout | undefined;
+  let idleTimer: NodeJS.Timeout | undefined;
+  let totalTimer: NodeJS.Timeout | undefined;
   let rejectTimeout: ((err: Error) => void) | null = null;
-  const resetTimer = () => {
-    if (timer) clearTimeout(timer);
-    timer = setTimeout(() => {
-      const err = new Error(`Storage range stream stalled (no chunk for ${idleTimeoutMs}ms).`);
-      (stream as { destroy?: (err?: Error) => void }).destroy?.(err);
-      rejectTimeout?.(err);
+  const failStream = (err: Error) => {
+    (stream as { destroy?: (err?: Error) => void }).destroy?.(err);
+    rejectTimeout?.(err);
+  };
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      failStream(new Error(`Storage range stream stalled (no chunk for ${idleTimeoutMs}ms).`));
     }, idleTimeoutMs);
-    timer.unref?.();
+    idleTimer.unref?.();
   };
   const timeoutPromise = new Promise<never>((_, reject) => {
     rejectTimeout = reject;
   });
+  totalTimer = setTimeout(() => {
+    failStream(new Error(`Storage range stream exceeded total limit (${totalTimeoutMs}ms).`));
+  }, totalTimeoutMs);
+  totalTimer.unref?.();
   const readPromise = (async () => {
     const chunks: Buffer[] = [];
-    resetTimer();
+    resetIdle();
     for await (const chunk of stream) {
-      resetTimer();
+      resetIdle();
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
@@ -212,7 +220,8 @@ async function readStreamToBuffer(
   try {
     return await Promise.race([readPromise, timeoutPromise]);
   } finally {
-    if (timer) clearTimeout(timer);
+    if (idleTimer) clearTimeout(idleTimer);
+    if (totalTimer) clearTimeout(totalTimer);
   }
 }
 
@@ -468,20 +477,26 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
           processingStatus?: string;
         };
       }>;
-    }>(checkText, { code: "YOUTUBE_READBACK_BAD_JSON", retryable: true });
-    const item = checkData.items?.[0];
+    } | null>(checkText, { code: "YOUTUBE_READBACK_BAD_JSON", retryable: true });
+    const item = checkData && typeof checkData === "object" && Array.isArray(checkData.items)
+      ? checkData.items[0]
+      : undefined;
     if (item) {
       const uploadStatus = item.status?.uploadStatus;
-      if (uploadStatus === "rejected" || uploadStatus === "failed") {
+      if (uploadStatus === "rejected" || uploadStatus === "failed" || uploadStatus === "deleted") {
         throw new ProviderError({
           code: `YOUTUBE_UPLOAD_${uploadStatus.toUpperCase()}`,
-          message: `YouTube ${uploadStatus} video: ${item.status?.rejectionReason || item.status?.failureReason || "unknown reason"}`,
+          message: `YouTube ${uploadStatus} video: ${item.status?.rejectionReason || item.status?.failureReason || "video unavailable"}`,
           retryable: false
         });
       }
-      actualPrivacy = item.status?.privacyStatus ?? null;
+      actualPrivacy = typeof item.status?.privacyStatus === "string" ? item.status.privacyStatus : null;
       actualProcessingStatus =
-        item.processingDetails?.processingStatus ?? uploadStatus ?? null;
+        typeof item.processingDetails?.processingStatus === "string"
+          ? item.processingDetails.processingStatus
+          : typeof uploadStatus === "string"
+          ? uploadStatus
+          : null;
       if (typeof item.status?.containsSyntheticMedia === "boolean") {
         aiLabelVerified = item.status.containsSyntheticMedia;
       }
@@ -512,9 +527,19 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   });
 
   // Provider-confirmed transition: when publishAt is set, only mark 'published' once YouTube
-  // confirms privacyStatus === 'public'. Never flip solely based on local clock.
+  // confirms privacyStatus === 'public' AND processing is not still underway.
   if (meta.publishAt) {
-    const finalStatus = actualPrivacy === "public" ? "published" : "scheduled";
+    if (actualProcessingStatus === "failed" || actualProcessingStatus === "terminated") {
+      throw new ProviderError({
+        code: `YOUTUBE_PROCESSING_${actualProcessingStatus.toUpperCase()}`,
+        message: `YouTube reported processing status "${actualProcessingStatus}" for scheduled video ${videoId}.`,
+        needsCheck: true
+      });
+    }
+    const finalStatus =
+      actualPrivacy === "public" && actualProcessingStatus !== "processing"
+        ? "published"
+        : "scheduled";
     return {
       status: finalStatus,
       remoteId: videoId,
@@ -526,12 +551,21 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     };
   }
 
-  // Immediate publish verification (#31): never falsely claim 'published' when read-back failed,
-  // processing is still underway, or YouTube locked the video to a different privacy status.
-  if (actualProcessingStatus === "unverified") {
+  // Immediate publish verification (#31): fail closed — never falsely claim 'published'
+  // when read-back failed, processing/privacy is missing or failed/terminated, or privacy mismatched.
+  if (
+    !actualProcessingStatus ||
+    actualProcessingStatus === "unverified" ||
+    actualProcessingStatus === "failed" ||
+    actualProcessingStatus === "terminated" ||
+    !actualPrivacy
+  ) {
     throw new ProviderError({
-      code: "YOUTUBE_READBACK_UNVERIFIED",
-      message: `Uploaded to YouTube (${videoId}), but status could not be verified yet. Check YouTube Studio before retrying.`,
+      code:
+        actualProcessingStatus === "failed" || actualProcessingStatus === "terminated"
+          ? `YOUTUBE_PROCESSING_${actualProcessingStatus.toUpperCase()}`
+          : "YOUTUBE_READBACK_UNVERIFIED",
+      message: `Uploaded to YouTube (${videoId}), but status could not be confirmed live (processing=${actualProcessingStatus ?? "unknown"}, privacy=${actualPrivacy ?? "unknown"}). Check YouTube Studio before retrying.`,
       needsCheck: true
     });
   }
@@ -546,7 +580,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       nextPollDelayMs: 15_000
     };
   }
-  if (meta.privacyStatus && actualPrivacy && actualPrivacy !== meta.privacyStatus) {
+  if (meta.privacyStatus && actualPrivacy !== meta.privacyStatus) {
     throw new ProviderError({
       code: "YOUTUBE_PRIVACY_MISMATCH",
       message: `YouTube saved video as "${actualPrivacy}" instead of "${meta.privacyStatus}" (common for unverified Google Cloud apps).`,
