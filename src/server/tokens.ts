@@ -54,6 +54,12 @@ export function classifyRefreshFailure(err: unknown): "reconnect" | "retryable" 
   if (err instanceof ProviderError) {
     if (err.needsReconnect) return "reconnect";
     if (err.retryable) return "retryable";
+    if (
+      err.code.endsWith("_REFRESH_BAD_JSON") ||
+      err.code.endsWith("_REFRESH_INVALID_SHAPE")
+    ) {
+      return "reconnect";
+    }
     if (err.httpStatus === 400 || err.httpStatus === 403) return "reconnect";
     return "retryable";
   }

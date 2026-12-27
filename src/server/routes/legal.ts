@@ -14,7 +14,17 @@ function escapeHtml(value: string): string {
 
 function getPublicContactEmail(): string | null {
   const raw = process.env.PUBLIC_CONTACT_EMAIL?.trim();
-  return raw || null;
+  if (!raw || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(raw)) return null;
+  return raw;
+}
+
+function linkifyHtml(value: string): string {
+  const escaped = escapeHtml(value);
+  return escaped.replace(/https?:\/\/[^\s<>")]+/g, (url) => {
+    const clean = url.replace(/[.,;:]$/, "");
+    const tail = url.slice(clean.length);
+    return `<a href="${clean}" target="_blank" rel="noreferrer noopener">${clean}</a>${tail}`;
+  });
 }
 
 export function renderLegalHtml(doc: LegalDocument): string {
@@ -23,10 +33,10 @@ export function renderLegalHtml(doc: LegalDocument): string {
 
   const sectionsHtml = doc.sections
     .map((section) => {
-      const paragraphs = section.paragraphs.map((p) => `<p>${escapeHtml(p)}</p>`).join("\n");
+      const paragraphs = section.paragraphs.map((p) => `<p>${linkifyHtml(p)}</p>`).join("\n");
       const bullets =
         section.bullets && section.bullets.length > 0
-          ? `<ul>${section.bullets.map((b) => `<li>${escapeHtml(b)}</li>`).join("")}</ul>`
+          ? `<ul>${section.bullets.map((b) => `<li>${linkifyHtml(b)}</li>`).join("")}</ul>`
           : "";
       return `<section id="${escapeHtml(section.id)}">
         <h2>${escapeHtml(section.heading)}</h2>
@@ -142,6 +152,7 @@ export function renderLegalHtml(doc: LegalDocument): string {
       color: var(--muted);
       font-size: 14.5px;
     }
+    p a, li a { color: var(--text); text-decoration: underline; }
     ul {
       margin: 6px 0 12px;
       padding-left: 20px;
@@ -185,6 +196,10 @@ export function renderLegalHtml(doc: LegalDocument): string {
 </body>
 </html>`;
 }
+
+legalRouter.get("/api/legal/contact", (_req, res) => {
+  res.json({ contactEmail: getPublicContactEmail() });
+});
 
 legalRouter.get(["/privacy", "/privacy-policy"], (_req, res) => {
   res.setHeader("Content-Type", "text/html; charset=utf-8");

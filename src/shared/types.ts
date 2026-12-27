@@ -14,7 +14,7 @@ export type PostStatus =
 
 export type AccountStatus = "connected" | "needs_reconnect";
 
-export type UploadStatus = "uploading" | "uploaded" | "failed" | "deleted";
+export type UploadStatus = "uploading" | "uploaded" | "deleting" | "failed" | "deleted";
 
 export interface SocialAccountDTO {
   id: string;

@@ -1,6 +1,31 @@
+import { useEffect, useState } from "react";
 import { ArrowLeft, Moon, Shield, Sun, FileText } from "lucide-react";
 import { buildPrivacyDocument, buildTermsDocument, LEGAL_APP_NAME } from "../../shared/legal";
 import { BrandMark } from "../components/Icons";
+
+function renderLinkedText(text: string) {
+  const parts = text.split(/(https?:\/\/[^\s")]+)/g);
+  return parts.map((part, idx) => {
+    if (/^https?:\/\//.test(part)) {
+      const clean = part.replace(/[.,;:]$/, "");
+      const tail = part.slice(clean.length);
+      return (
+        <span key={idx}>
+          <a
+            href={clean}
+            target="_blank"
+            rel="noreferrer noopener"
+            className="text-ink underline underline-offset-2 hover:text-accent"
+          >
+            {clean}
+          </a>
+          {tail}
+        </span>
+      );
+    }
+    return <span key={idx}>{part}</span>;
+  });
+}
 
 export function LegalPage({
   kind,
@@ -15,7 +40,22 @@ export function LegalPage({
   dark?: boolean;
   onToggleTheme?: () => void;
 }) {
-  const doc = kind === "privacy" ? buildPrivacyDocument() : buildTermsDocument();
+  const [contactEmail, setContactEmail] = useState<string | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    fetch("/api/legal/contact")
+      .then((r) => (r.ok ? r.json() : null))
+      .then((d: { contactEmail?: string | null } | null) => {
+        if (active && d?.contactEmail) setContactEmail(d.contactEmail);
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  const doc = kind === "privacy" ? buildPrivacyDocument(contactEmail) : buildTermsDocument(contactEmail);
 
   return (
     <div className="min-h-screen bg-canvas text-ink">
@@ -99,13 +139,13 @@ export function LegalPage({
                 </h2>
                 {section.paragraphs.map((p, idx) => (
                   <p key={idx} className="text-sm leading-relaxed text-ink-secondary">
-                    {p}
+                    {renderLinkedText(p)}
                   </p>
                 ))}
                 {section.bullets && section.bullets.length > 0 && (
                   <ul className="list-disc space-y-1.5 pl-5 text-sm leading-relaxed text-ink-secondary">
                     {section.bullets.map((b, idx) => (
-                      <li key={idx}>{b}</li>
+                      <li key={idx}>{renderLinkedText(b)}</li>
                     ))}
                   </ul>
                 )}

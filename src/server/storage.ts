@@ -98,7 +98,8 @@ export async function signMultipartPartUrls(
 export async function completeMultipartUpload(
   key: string,
   uploadId: string,
-  parts: Array<{ partNumber: number; etag: string }>
+  parts: Array<{ partNumber: number; etag: string }>,
+  abortSignal?: AbortSignal
 ): Promise<void> {
   const sorted = [...parts]
     .sort((a, b) => a.partNumber - b.partNumber)
@@ -113,28 +114,36 @@ export async function completeMultipartUpload(
       Key: key,
       UploadId: uploadId,
       MultipartUpload: { Parts: sorted }
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
 }
 
-export async function abortMultipartUpload(key: string, uploadId: string): Promise<void> {
+export async function abortMultipartUpload(
+  key: string,
+  uploadId: string,
+  abortSignal?: AbortSignal
+): Promise<void> {
   await getB2Client().send(
     new AbortMultipartUploadCommand({
       Bucket: config.b2.bucket,
       Key: key,
       UploadId: uploadId
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
 }
 
 export async function headObject(
-  key: string
+  key: string,
+  abortSignal?: AbortSignal
 ): Promise<{ sizeBytes: number; contentType: string | null }> {
   const res = await getB2Client().send(
     new HeadObjectCommand({
       Bucket: config.b2.bucket,
       Key: key
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
   return {
     sizeBytes: Number(res.ContentLength ?? 0),
@@ -160,14 +169,16 @@ export async function getPresignedGetUrl(
 export async function getObjectRangeStream(
   key: string,
   start: number,
-  endInclusive: number
+  endInclusive: number,
+  abortSignal?: AbortSignal
 ): Promise<{ stream: Readable; contentLength: number }> {
   const res = await getB2Client().send(
     new GetObjectCommand({
       Bucket: config.b2.bucket,
       Key: key,
       Range: `bytes=${start}-${endInclusive}`
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
   if (!res.Body) {
     throw new Error(`Backblaze B2 returned empty body for range ${start}-${endInclusive}`);
@@ -178,12 +189,13 @@ export async function getObjectRangeStream(
   };
 }
 
-export async function getObjectBuffer(key: string): Promise<Buffer> {
+export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): Promise<Buffer> {
   const res = await getB2Client().send(
     new GetObjectCommand({
       Bucket: config.b2.bucket,
       Key: key
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
   if (!res.Body) {
     throw new Error(`Backblaze B2 returned empty body for key ${key}`);
@@ -205,11 +217,12 @@ export async function getPresignedPutUrl(
   return getSignedUrl(getB2Client(), cmd, { expiresIn: expiresInSec });
 }
 
-export async function deleteObject(key: string): Promise<void> {
+export async function deleteObject(key: string, abortSignal?: AbortSignal): Promise<void> {
   await getB2Client().send(
     new DeleteObjectCommand({
       Bucket: config.b2.bucket,
       Key: key
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
 }

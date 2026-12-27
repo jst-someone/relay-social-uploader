@@ -60,16 +60,23 @@ export async function exchangeGoogleCode(
   if (!res.ok) throw classifyHttpError(res.status, text, "GOOGLE_TOKEN_EXCHANGE_FAILED");
 
   const data = safeJsonParse<{
-    access_token: string;
-    refresh_token?: string;
-    expires_in: number;
-    scope?: string;
+    access_token?: unknown;
+    refresh_token?: unknown;
+    expires_in?: unknown;
+    scope?: unknown;
   }>(text, { code: "GOOGLE_TOKEN_BAD_JSON", retryable: true });
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    throw new ProviderError({
+      code: "GOOGLE_TOKEN_INVALID_SHAPE",
+      message: "Google token exchange returned missing access_token."
+    });
+  }
+  const expNum = Number(data.expires_in);
   return {
     accessToken: data.access_token,
-    refreshToken: data.refresh_token ?? null,
-    expiresIn: data.expires_in ?? 3600,
-    scopes: data.scope ?? YOUTUBE_SCOPES.join(" ")
+    refreshToken: typeof data.refresh_token === "string" && data.refresh_token ? data.refresh_token : null,
+    expiresIn: Number.isFinite(expNum) && expNum > 0 ? expNum : 3600,
+    scopes: typeof data.scope === "string" && data.scope ? data.scope : YOUTUBE_SCOPES.join(" ")
   };
 }
 
@@ -131,7 +138,7 @@ export async function fetchYouTubeChannel(
 
   const data = safeJsonParse<{
     items?: Array<{
-      id: string;
+      id?: unknown;
       snippet?: {
         title?: string;
         customUrl?: string;
@@ -140,7 +147,7 @@ export async function fetchYouTubeChannel(
     }>;
   }>(text, { code: "YOUTUBE_CHANNEL_BAD_JSON", retryable: true });
   const channel = data.items?.[0];
-  if (!channel) {
+  if (!channel || typeof channel.id !== "string" || !channel.id) {
     throw new ProviderError({
       code: "NO_YOUTUBE_CHANNEL",
       message: "No YouTube channel found on this Google account."
@@ -158,7 +165,7 @@ export async function revokeGoogleToken(
   token: string,
   fetchFn: typeof fetch = fetch
 ): Promise<void> {
-  await fetchWithTimeout(
+  const res = await fetchWithTimeout(
     "https://oauth2.googleapis.com/revoke",
     {
       method: "POST",
@@ -167,36 +174,43 @@ export async function revokeGoogleToken(
     },
     15_000,
     fetchFn
-  ).catch(() => undefined);
+  );
+  if (!res.ok) {
+    throw new Error(`Google token revoke returned HTTP ${res.status}.`);
+  }
 }
 
-const STREAM_READ_TIMEOUT_MS = 120_000;
+const STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 async function readStreamToBuffer(
   stream: NodeJS.ReadableStream,
-  timeoutMs = STREAM_READ_TIMEOUT_MS
+  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS
 ): Promise<Buffer> {
   let timer: NodeJS.Timeout | undefined;
+  let rejectTimeout: ((err: Error) => void) | null = null;
+  const resetTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      const err = new Error(`Storage range stream stalled (no chunk for ${idleTimeoutMs}ms).`);
+      (stream as { destroy?: (err?: Error) => void }).destroy?.(err);
+      rejectTimeout?.(err);
+    }, idleTimeoutMs);
+    timer.unref?.();
+  };
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
   const readPromise = (async () => {
     const chunks: Buffer[] = [];
+    resetTimer();
     for await (const chunk of stream) {
+      resetTimer();
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
   })();
   try {
-    return await Promise.race([
-      readPromise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          (stream as { destroy?: (err?: Error) => void }).destroy?.(
-            new Error("Storage range stream timed out.")
-          );
-          reject(new Error("Storage range stream timed out."));
-        }, timeoutMs);
-        timer.unref?.();
-      })
-    ]);
+    return await Promise.race([readPromise, timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
   }
@@ -488,21 +502,64 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     console.warn(`[youtube] Read-back returned HTTP ${checkRes.status} for video ${videoId}`);
   }
 
-  // Provider-confirmed transition: when publishAt is set, only mark 'published' once YouTube
-  // confirms privacyStatus === 'public'. Never flip solely based on local clock.
-  const finalStatus = meta.publishAt
-    ? actualPrivacy === "public"
-      ? "published"
-      : "scheduled"
-    : "published";
-
-  return {
-    status: finalStatus,
+  // Persist observed read-back metadata before returning or raising needs_check
+  await ctx.saveProgress({
     remoteId: videoId,
     publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
     actualPrivacy,
     actualProcessingStatus,
-    aiLabelVerified,
-    ...(finalStatus === "scheduled" ? { nextPollDelayMs: 120_000 } : {})
+    aiLabelVerified
+  });
+
+  // Provider-confirmed transition: when publishAt is set, only mark 'published' once YouTube
+  // confirms privacyStatus === 'public'. Never flip solely based on local clock.
+  if (meta.publishAt) {
+    const finalStatus = actualPrivacy === "public" ? "published" : "scheduled";
+    return {
+      status: finalStatus,
+      remoteId: videoId,
+      publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      actualPrivacy,
+      actualProcessingStatus,
+      aiLabelVerified,
+      ...(finalStatus === "scheduled" ? { nextPollDelayMs: 120_000 } : {})
+    };
+  }
+
+  // Immediate publish verification (#31): never falsely claim 'published' when read-back failed,
+  // processing is still underway, or YouTube locked the video to a different privacy status.
+  if (actualProcessingStatus === "unverified") {
+    throw new ProviderError({
+      code: "YOUTUBE_READBACK_UNVERIFIED",
+      message: `Uploaded to YouTube (${videoId}), but status could not be verified yet. Check YouTube Studio before retrying.`,
+      needsCheck: true
+    });
+  }
+  if (actualProcessingStatus === "processing") {
+    return {
+      status: "processing",
+      remoteId: videoId,
+      publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      actualPrivacy,
+      actualProcessingStatus,
+      aiLabelVerified,
+      nextPollDelayMs: 15_000
+    };
+  }
+  if (meta.privacyStatus && actualPrivacy && actualPrivacy !== meta.privacyStatus) {
+    throw new ProviderError({
+      code: "YOUTUBE_PRIVACY_MISMATCH",
+      message: `YouTube saved video as "${actualPrivacy}" instead of "${meta.privacyStatus}" (common for unverified Google Cloud apps).`,
+      needsCheck: true
+    });
+  }
+
+  return {
+    status: "published",
+    remoteId: videoId,
+    publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
+    actualPrivacy,
+    actualProcessingStatus,
+    aiLabelVerified
   };
 }

@@ -48,7 +48,10 @@ export function LibraryPage({
   const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string }>>([]);
   const [loading, setLoading] = useState(true);
 
+  const loadSeqRef = useRef(0);
+
   const load = useCallback(async (targetLimit = limit) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const [fRes, vRes, sRes] = await Promise.all([
@@ -56,14 +59,16 @@ export function LibraryPage({
         api.listVideos(targetLimit),
         api.getStorageStats()
       ]);
+      if (loadSeqRef.current !== seq) return;
       setFolders(fRes.folders);
       setVideos(vRes.videos);
       setHasMore(Boolean(vRes.hasMore));
       setStorage(sRes);
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       notify(err instanceof Error ? err.message : "Failed to load media library.", "error");
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [notify, limit]);
 
@@ -482,13 +487,17 @@ export function LibraryPage({
                 onClick={() => {
                   const next = Math.min(500, limit + 100);
                   setLimit(next);
-                  void load(next);
                 }}
                 className="studio-btn-secondary text-xs"
               >
                 Load more ({videos.length} loaded)
               </button>
             </div>
+          )}
+          {!loading && hasMore && limit >= 500 && (
+            <p className="pt-2 text-center text-xs text-ink-muted">
+              Showing the latest 500 videos. Filter by folder to find older uploads.
+            </p>
           )}
         </div>
       </div>

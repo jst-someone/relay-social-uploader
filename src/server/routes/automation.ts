@@ -100,14 +100,24 @@ async function validateRuleReferences(input: {
   }
   if (input.accountIds && input.accountIds.length > 0) {
     const uniqueIds = Array.from(new Set(input.accountIds));
-    const accRes = await query<{ id: string; status: string; name: string }>(
-      `SELECT id, status, name FROM social_accounts WHERE id = ANY($1::uuid[])`,
+    const accRes = await query<{
+      id: string;
+      status: string;
+      name: string;
+      platform: string;
+      expires_at: Date | null;
+    }>(
+      `SELECT id, status, name, platform, expires_at FROM social_accounts WHERE id = ANY($1::uuid[])`,
       [uniqueIds]
     );
     if (accRes.rows.length !== uniqueIds.length) {
       return "One or more selected social accounts do not exist.";
     }
-    const needsRecon = accRes.rows.find((a) => a.status !== "connected");
+    const needsRecon = accRes.rows.find(
+      (a) =>
+        a.status !== "connected" ||
+        (a.platform === "facebook" && a.expires_at !== null && a.expires_at.getTime() <= Date.now())
+    );
     if (needsRecon) {
       return `Account "${needsRecon.name}" needs reconnection before it can be used in automation.`;
     }

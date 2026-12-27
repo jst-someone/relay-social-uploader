@@ -52,10 +52,16 @@ export async function exchangeFacebookCode(
   );
   if (!shortRes.ok) throw classifyHttpError(shortRes.status, shortText, "FB_TOKEN_EXCHANGE_FAILED");
 
-  const shortData = safeJsonParse<{ access_token: string }>(shortText, {
+  const shortData = safeJsonParse<{ access_token?: unknown }>(shortText, {
     code: "FB_TOKEN_BAD_JSON",
     retryable: true
   });
+  if (typeof shortData.access_token !== "string" || !shortData.access_token) {
+    throw new ProviderError({
+      code: "FB_TOKEN_INVALID_SHAPE",
+      message: "Facebook token exchange returned missing access_token."
+    });
+  }
 
   // Exchange for long-lived user token (~60 days); Page tokens minted from it do not expire automatically
   const { res: longRes, text: longText } = await fetchTextWithTimeout(
@@ -75,13 +81,20 @@ export async function exchangeFacebookCode(
   );
   if (!longRes.ok) throw classifyHttpError(longRes.status, longText, "FB_LONG_LIVED_FAILED");
 
-  const longData = safeJsonParse<{ access_token: string; expires_in?: number }>(longText, {
+  const longData = safeJsonParse<{ access_token?: unknown; expires_in?: unknown }>(longText, {
     code: "FB_LONG_LIVED_BAD_JSON",
     retryable: true
   });
+  if (typeof longData.access_token !== "string" || !longData.access_token) {
+    throw new ProviderError({
+      code: "FB_LONG_LIVED_INVALID_SHAPE",
+      message: "Facebook long-lived token exchange returned missing access_token."
+    });
+  }
+  const expNum = Number(longData.expires_in);
   return {
     userAccessToken: longData.access_token,
-    expiresIn: longData.expires_in ?? null
+    expiresIn: Number.isFinite(expNum) && expNum > 0 ? expNum : null
   };
 }
 
@@ -139,6 +152,17 @@ export async function fetchFacebookPages(
     }>(text, { code: "FB_PAGES_BAD_JSON", retryable: true });
 
     for (const p of data.data ?? []) {
+      if (
+        !p ||
+        typeof p.id !== "string" ||
+        !p.id ||
+        typeof p.name !== "string" ||
+        !p.name ||
+        typeof p.access_token !== "string" ||
+        !p.access_token
+      ) {
+        continue;
+      }
       pages.push({
         id: p.id,
         name: p.name,

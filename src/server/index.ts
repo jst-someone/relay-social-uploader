@@ -166,7 +166,10 @@ async function main() {
         new Promise<void>((resolve) => setTimeout(resolve, 10_000))
       ]);
     }
-    await closePool();
+    await Promise.race([
+      closePool().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+    ]);
     process.exit(0);
   };
 

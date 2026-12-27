@@ -17,17 +17,30 @@ function isNotFoundError(err: unknown): boolean {
   );
 }
 
-function withB2Timeout<T>(promise: Promise<T>, label: string, ms = 30_000): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
-  return Promise.race([
-    promise,
-    new Promise<never>((_, reject) => {
-      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms.`)), ms);
-      timer.unref?.();
-    })
-  ]).finally(() => {
-    if (timer) clearTimeout(timer);
-  });
+async function withB2Abortable<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  label: string,
+  ms = 30_000
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`${label} timed out after ${ms}ms.`));
+  }, ms);
+  timer.unref?.();
+  try {
+    return await Promise.race([
+      fn(controller.signal),
+      new Promise<never>((_, reject) => {
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(controller.signal.reason ?? new Error(`${label} timed out after ${ms}ms.`)),
+          { once: true }
+        );
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 /**
@@ -35,13 +48,24 @@ function withB2Timeout<T>(promise: Promise<T>, label: string, ms = 30_000): Prom
  * app_settings.autoCleanupDays. NEVER deletes videos marked keep = TRUE or
  * videos with any pending, scheduled, paused, failed, or needs_check posts.
  *
- * Deletes cover first, then main object (both outside DB row lock with timeout),
- * and rechecks eligibility atomically before marking deleted.
+ * Always recovers stranded 'deleting' rows (crash/DB blip recovery) and purges
+ * expired temporary OAuth/FB selection records.
+ * Deletes cover first (clearing cover_key so no dangling pointer remains if main fails),
+ * then deletes main object (both outside DB row lock with AbortSignal timeout).
  */
 export async function runR2Cleanup(): Promise<number> {
   // Always purge expired temporary OAuth/FB selection records regardless of B2 auto-cleanup setting
   await query(`DELETE FROM pending_fb_selections WHERE expires_at < NOW()`).catch(() => undefined);
   await query(`DELETE FROM oauth_states WHERE expires_at < NOW()`).catch(() => undefined);
+
+  // Blocker #2 fix: Recover any rows stranded in 'deleting' for >15 min after a crash or DB blip
+  await query(
+    `UPDATE videos
+     SET upload_status = 'uploaded', updated_at = NOW()
+     WHERE upload_status = 'deleting'
+       AND r2_deleted_at IS NULL
+       AND updated_at < NOW() - interval '15 minutes'`
+  ).catch(() => undefined);
 
   if (!isR2Configured()) return 0;
 
@@ -69,8 +93,8 @@ export async function runR2Cleanup(): Promise<number> {
     try {
       const { abortMultipartUpload } = await import("../storage.js");
       try {
-        await withB2Timeout(
-          abortMultipartUpload(row.storage_key, row.multipart_upload_id),
+        await withB2Abortable(
+          (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id, signal),
           `abortMultipartUpload(${row.id})`
         );
       } catch (err) {
@@ -158,7 +182,13 @@ export async function runR2Cleanup(): Promise<number> {
       let coverFailed = false;
       if (row.cover_key) {
         try {
-          await withB2Timeout(deleteObject(row.cover_key), `deleteObject(cover ${row.id})`);
+          await withB2Abortable(
+            (signal) => deleteObject(row.cover_key!, signal),
+            `deleteObject(cover ${row.id})`
+          );
+          await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [row.id]).catch(
+            () => undefined
+          );
         } catch (err) {
           if (!isNotFoundError(err)) {
             coverFailed = true;
@@ -169,6 +199,10 @@ export async function runR2Cleanup(): Promise<number> {
                 err instanceof Error ? err.message : err
               }`
             ).catch(() => undefined);
+          } else {
+            await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [row.id]).catch(
+              () => undefined
+            );
           }
         }
       }
@@ -180,8 +214,31 @@ export async function runR2Cleanup(): Promise<number> {
         continue;
       }
 
+      // Recheck Keep / new-post race right before deleting the main video object
+      const stillEligible = await query(
+        `SELECT 1 FROM videos v
+         WHERE v.id = $1
+           AND v.keep = FALSE
+           AND v.upload_status = 'deleting'
+           AND NOT EXISTS (
+             SELECT 1 FROM platform_posts pp
+             WHERE pp.video_id = v.id AND pp.status NOT IN ('published', 'draft_sent')
+           )`,
+        [row.id]
+      );
+      if (!stillEligible.rowCount) {
+        await query(
+          `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
+          [row.id]
+        );
+        continue;
+      }
+
       try {
-        await withB2Timeout(deleteObject(row.storage_key), `deleteObject(video ${row.id})`);
+        await withB2Abortable(
+          (signal) => deleteObject(row.storage_key, signal),
+          `deleteObject(video ${row.id})`
+        );
       } catch (err) {
         if (!isNotFoundError(err)) {
           await query(
@@ -194,7 +251,7 @@ export async function runR2Cleanup(): Promise<number> {
 
       await query(
         `UPDATE videos
-         SET r2_deleted_at = NOW(), upload_status = 'deleted', updated_at = NOW()
+         SET r2_deleted_at = NOW(), upload_status = 'deleted', cover_key = NULL, updated_at = NOW()
          WHERE id = $1`,
         [row.id]
       );
@@ -203,6 +260,10 @@ export async function runR2Cleanup(): Promise<number> {
         () => undefined
       );
     } catch (err) {
+      await query(
+        `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
+        [candidate.id]
+      ).catch(() => undefined);
       await recordLog(
         "error",
         "cleanup",

@@ -28,11 +28,11 @@ function stripSslModeOnly(rawUrl: string): string {
 export function resolveDbSslConfig(
   databaseUrl: string,
   env: NodeJS.ProcessEnv = process.env
-): { connectionString: string; ssl?: { rejectUnauthorized: boolean } } {
+): { connectionString: string; ssl?: { rejectUnauthorized: boolean; checkServerIdentity?: () => undefined } } {
   const modeMatch = databaseUrl.match(/[?&]sslmode=([^&]+)/i);
   const explicitMode = modeMatch?.[1]?.toLowerCase();
 
-  // Explicit sslmode=disable or sslmode=prefer should NOT be forced into strict TLS
+  // Explicit sslmode=disable should NOT be forced into TLS
   if (explicitMode === "disable") {
     return { connectionString: databaseUrl };
   }
@@ -52,9 +52,16 @@ export function resolveDbSslConfig(
   const rejectUnauthorized = env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
   // pg parses sslmode= from connectionString and overrides explicit ssl options,
   // which would silently ignore DB_SSL_REJECT_UNAUTHORIZED=false. Strip only sslmode.
+  // For verify-ca, verify the CA chain without rejecting hostname mismatch.
+  const ssl: { rejectUnauthorized: boolean; checkServerIdentity?: () => undefined } = {
+    rejectUnauthorized,
+    ...(rejectUnauthorized && explicitMode === "verify-ca"
+      ? { checkServerIdentity: () => undefined }
+      : {})
+  };
   return {
     connectionString: stripSslModeOnly(databaseUrl),
-    ssl: { rejectUnauthorized }
+    ssl
   };
 }
 

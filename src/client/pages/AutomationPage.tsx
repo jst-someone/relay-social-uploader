@@ -152,7 +152,18 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
             <Zap className="h-3.5 w-3.5" />
             Run now
           </button>
-          <button type="button" onClick={() => setShowCreate((s) => !s)} className="studio-btn-primary text-xs">
+          <button
+            type="button"
+            onClick={() => {
+              if (showCreate && !editingId) {
+                resetForm();
+              } else {
+                resetForm();
+                setShowCreate(true);
+              }
+            }}
+            className="studio-btn-primary text-xs"
+          >
             <Plus className="h-3.5 w-3.5" />
             New rule
           </button>
@@ -252,8 +263,14 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                   <button
                     key={acc.id}
                     type="button"
-                    disabled={unavailable}
-                    title={unavailable ? "Reconnect this account in Connections before automating it" : undefined}
+                    disabled={unavailable && !active}
+                    title={
+                      unavailable
+                        ? active
+                          ? "Click to remove this unavailable account from the rule"
+                          : "Reconnect this account in Connections before automating it"
+                        : undefined
+                    }
                     onClick={() =>
                       setAccountIds((prev) =>
                         active ? prev.filter((id) => id !== acc.id) : [...prev, acc.id]
@@ -261,7 +278,9 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                     }
                     className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
                       unavailable
-                        ? "border-amber-500/30 bg-amber-500/5 text-amber-400/80 opacity-70 cursor-not-allowed"
+                        ? active
+                          ? "border-amber-500/60 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
+                          : "border-amber-500/30 bg-amber-500/5 text-amber-400/80 opacity-70 cursor-not-allowed"
                         : active
                         ? "border-accent bg-accent text-accent-ink"
                         : "border-border bg-surface-elevated text-ink-secondary hover:border-border-strong"
@@ -269,7 +288,11 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                   >
                     <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5" />
                     {acc.name}
-                    {unavailable && <span className="text-[10px]">(Reconnect)</span>}
+                    {unavailable && (
+                      <span className="text-[10px]">
+                        {active ? "(Remove — Reconnect)" : "(Reconnect)"}
+                      </span>
+                    )}
                   </button>
                 );
               })}

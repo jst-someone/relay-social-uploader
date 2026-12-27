@@ -42,6 +42,12 @@ function redirectWithResult(
   res.redirect(`/connections?${qs}`);
 }
 
+function safeFutureDate(rawSeconds: unknown, fallbackSeconds: number): Date {
+  const n = Number(rawSeconds);
+  const secs = Number.isFinite(n) && n > 0 ? Math.min(n, 365 * 86_400 * 5) : fallbackSeconds;
+  return new Date(Date.now() + secs * 1000);
+}
+
 async function upsertAccount(input: {
   platform: "youtube" | "instagram" | "facebook" | "tiktok";
   platformAccountId: string;
@@ -194,7 +200,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
         avatarUrl: channel.avatarUrl,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
-        expiresAt: new Date(Date.now() + tokens.expiresIn * 1000),
+        expiresAt: safeFutureDate(tokens.expiresIn, 3600),
         refreshExpiresAt: null,
         scopes: tokens.scopes
       });
@@ -215,7 +221,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
         avatarUrl: profile.avatarUrl,
         accessToken: tokens.accessToken,
         refreshToken: null,
-        expiresAt: new Date(Date.now() + tokens.expiresIn * 1000),
+        expiresAt: safeFutureDate(tokens.expiresIn, 60 * 86_400),
         refreshExpiresAt: null,
         scopes: INSTAGRAM_SCOPES.join(",")
       });
@@ -234,8 +240,8 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
         avatarUrl: user.avatarUrl,
         accessToken: tokens.accessToken,
         refreshToken: tokens.refreshToken,
-        expiresAt: new Date(Date.now() + tokens.expiresIn * 1000),
-        refreshExpiresAt: new Date(Date.now() + tokens.refreshExpiresIn * 1000),
+        expiresAt: safeFutureDate(tokens.expiresIn, 86_400),
+        refreshExpiresAt: safeFutureDate(tokens.refreshExpiresIn, 365 * 86_400),
         scopes: tokens.scopes
       });
       redirectWithResult(res, { connected: "tiktok" });

@@ -65,12 +65,12 @@ export async function exchangeTikTokCode(
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_TOKEN_EXCHANGE_FAILED");
 
   const data = safeJsonParse<{
-    access_token: string;
-    refresh_token: string;
-    expires_in: number;
-    refresh_expires_in: number;
-    open_id: string;
-    scope: string;
+    access_token?: unknown;
+    refresh_token?: unknown;
+    expires_in?: unknown;
+    refresh_expires_in?: unknown;
+    open_id?: unknown;
+    scope?: unknown;
     error?: string;
     error_description?: string;
   }>(text, { code: "TIKTOK_TOKEN_BAD_JSON", retryable: true });
@@ -80,13 +80,28 @@ export async function exchangeTikTokCode(
       message: data.error_description || data.error
     });
   }
+  if (
+    typeof data.access_token !== "string" ||
+    !data.access_token ||
+    typeof data.refresh_token !== "string" ||
+    !data.refresh_token ||
+    typeof data.open_id !== "string" ||
+    !data.open_id
+  ) {
+    throw new ProviderError({
+      code: "TIKTOK_TOKEN_INVALID_SHAPE",
+      message: "TikTok token exchange returned missing access_token, refresh_token, or open_id."
+    });
+  }
+  const expNum = Number(data.expires_in);
+  const refExpNum = Number(data.refresh_expires_in);
   return {
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
-    expiresIn: data.expires_in ?? 86_400,
-    refreshExpiresIn: data.refresh_expires_in ?? 365 * 86_400,
+    expiresIn: Number.isFinite(expNum) && expNum > 0 ? expNum : 86_400,
+    refreshExpiresIn: Number.isFinite(refExpNum) && refExpNum > 0 ? refExpNum : 365 * 86_400,
     openId: data.open_id,
-    scopes: data.scope ?? getTikTokScopes().join(",")
+    scopes: typeof data.scope === "string" && data.scope ? data.scope : getTikTokScopes().join(",")
   };
 }
 
@@ -244,33 +259,37 @@ export async function queryTikTokCreatorInfo(
   };
 }
 
-const STREAM_READ_TIMEOUT_MS = 120_000;
+const STREAM_IDLE_TIMEOUT_MS = 60_000;
 
 async function readStreamToBuffer(
   stream: NodeJS.ReadableStream,
-  timeoutMs = STREAM_READ_TIMEOUT_MS
+  idleTimeoutMs = STREAM_IDLE_TIMEOUT_MS
 ): Promise<Buffer> {
   let timer: NodeJS.Timeout | undefined;
+  let rejectTimeout: ((err: Error) => void) | null = null;
+  const resetTimer = () => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      const err = new Error(`Storage range stream stalled (no chunk for ${idleTimeoutMs}ms).`);
+      (stream as { destroy?: (err?: Error) => void }).destroy?.(err);
+      rejectTimeout?.(err);
+    }, idleTimeoutMs);
+    timer.unref?.();
+  };
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    rejectTimeout = reject;
+  });
   const readPromise = (async () => {
     const chunks: Buffer[] = [];
+    resetTimer();
     for await (const chunk of stream) {
+      resetTimer();
       chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
     }
     return Buffer.concat(chunks);
   })();
   try {
-    return await Promise.race([
-      readPromise,
-      new Promise<never>((_, reject) => {
-        timer = setTimeout(() => {
-          (stream as { destroy?: (err?: Error) => void }).destroy?.(
-            new Error("Storage range stream timed out.")
-          );
-          reject(new Error("Storage range stream timed out."));
-        }, timeoutMs);
-        timer.unref?.();
-      })
-    ]);
+    return await Promise.race([readPromise, timeoutPromise]);
   } finally {
     if (timer) clearTimeout(timer);
   }

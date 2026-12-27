@@ -126,20 +126,28 @@ export function ConnectionsPage({
   useEffect(() => {
     if (!fbSelectionId) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setFbSelectionId(null);
+      if (e.key === "Escape" && !selectingPage) setFbSelectionId(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [fbSelectionId]);
+  }, [fbSelectionId, selectingPage]);
 
   const handleDisconnect = async (acc: SocialAccountDTO) => {
-    if (!confirm(`Disconnect ${acc.name} (${acc.platform})? Tokens will be revoked where supported and deleted.`)) {
+    if (
+      !confirm(
+        `Disconnect ${acc.name} (${acc.platform})? Tokens will be revoked where supported and deleted along with associated post history rows.`
+      )
+    ) {
       return;
     }
     setDisconnectingId(acc.id);
     try {
-      await api.disconnectAccount(acc.id);
-      notify(`Disconnected ${acc.name}.`, "info");
+      const res = await api.disconnectAccount(acc.id);
+      if (res?.warning) {
+        notify(`Disconnected ${acc.name}. ${res.warning}`, "info");
+      } else {
+        notify(`Disconnected ${acc.name}.`, "info");
+      }
       onAccountsChanged();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to disconnect.", "error");

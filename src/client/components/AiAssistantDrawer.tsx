@@ -46,6 +46,15 @@ export function AiAssistantModal({
     api.listTemplates().then((r) => setTemplates(r.templates)).catch(() => undefined);
   }, [open, defaultTopic]);
 
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && !generating) onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [open, generating, onClose]);
+
   if (!open) return null;
 
   const handleGenerate = async () => {
@@ -94,7 +103,12 @@ export function AiAssistantModal({
   };
 
   return (
-    <div className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4">
+    <div
+      className="fixed inset-0 z-50 flex items-end sm:items-center justify-center bg-black/70 p-0 sm:p-4"
+      role="dialog"
+      aria-modal="true"
+      aria-label="AI content assistant and templates"
+    >
       <div className="studio-card flex max-h-[92dvh] sm:max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl rounded-b-none sm:rounded-xl">
         <div className="flex items-center justify-between border-b border-border px-4 sm:px-5 py-3.5 sm:py-4">
           <div className="flex items-center gap-2 min-w-0">

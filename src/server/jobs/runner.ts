@@ -27,19 +27,51 @@ export const LOCK_HEARTBEAT_MS = 60_000;
 const STORAGE_OP_TIMEOUT_MS = 30_000;
 const MAX_HEARTBEAT_FAILURES = 3;
 
-async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: NodeJS.Timeout | undefined;
+async function withAbortableTimeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  timeoutMs: number,
+  label: string,
+  parentSignal?: AbortSignal
+): Promise<T> {
+  const controller = new AbortController();
+  const onParentAbort = () => controller.abort(parentSignal?.reason ?? new Error(`${label} aborted.`));
+  if (parentSignal?.aborted) {
+    throw new ProviderError({ code: "LOCK_LOST", message: `${label} aborted before start.`, retryable: false });
+  }
+  parentSignal?.addEventListener("abort", onParentAbort, { once: true });
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`${label} timed out after ${timeoutMs}ms.`));
+  }, timeoutMs);
+  timer.unref?.();
   try {
     return await Promise.race([
-      promise,
+      fn(controller.signal),
       new Promise<never>((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms.`)), timeoutMs);
-        timer.unref?.();
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(controller.signal.reason ?? new Error(`${label} timed out after ${timeoutMs}ms.`)),
+          { once: true }
+        );
       })
     ]);
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
+    parentSignal?.removeEventListener("abort", onParentAbort);
   }
+}
+
+export function resolveScheduledTimeMs(
+  scheduledFor: Date | null,
+  metadata: Record<string, unknown>
+): number {
+  if (scheduledFor) return scheduledFor.getTime();
+  const metaPublishIso =
+    typeof metadata.publishAt === "string" && metadata.publishAt
+      ? metadata.publishAt
+      : typeof metadata.scheduledPublishTime === "string" && metadata.scheduledPublishTime
+      ? metadata.scheduledPublishTime
+      : null;
+  return metaPublishIso ? Date.parse(metaPublishIso) : NaN;
 }
 
 export function computeBackoffMs(attempts: number): number {
@@ -201,10 +233,11 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
   const lockToken = job.lock_token;
   let lockLost = false;
   let consecutiveHeartbeatFailures = 0;
+  let lastHeartbeatOkMs = Date.now();
   const lockAbort = new AbortController();
 
   // Heartbeat refreshes locked_at while long uploads are active; stops itself & aborts in-flight work
-  // if lock is lost OR if DB stays unreachable long enough to risk a 5-min stale-lock reclaim.
+  // if lock is lost OR if DB stays unreachable long enough to approach the 5-min stale-lock reclaim.
   const heartbeat = setInterval(() => {
     if (lockLost) return;
     void query(
@@ -213,6 +246,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
     )
       .then((res) => {
         consecutiveHeartbeatFailures = 0;
+        lastHeartbeatOkMs = Date.now();
         if (res.rowCount === 0) {
           lockLost = true;
           lockAbort.abort(new Error("Job lock was lost to another worker."));
@@ -220,13 +254,15 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       })
       .catch((err) => {
         consecutiveHeartbeatFailures++;
+        const staleRiskMs = (STALE_LOCK_MINUTES - 1) * 60_000;
+        const msSinceOk = Date.now() - lastHeartbeatOkMs;
         console.warn(
-          `[runner] Heartbeat error (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}) for post ${job.id}:`,
+          `[runner] Heartbeat error (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}, ${Math.round(msSinceOk / 1000)}s since last ok) for post ${job.id}:`,
           err instanceof Error ? err.message : err
         );
-        if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES) {
+        if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES && msSinceOk >= staleRiskMs) {
           lockLost = true;
-          lockAbort.abort(new Error("Job lock heartbeat failed repeatedly; aborting to prevent duplicate publish."));
+          lockAbort.abort(new Error("Job lock heartbeat failed repeatedly near stale window; aborting to prevent duplicate publish."));
         }
       });
   }, LOCK_HEARTBEAT_MS);
@@ -294,6 +330,78 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
   };
 
   try {
+    // Blocker #1 fix: Guard scheduled jobs with scheduled_for = NULL BEFORE any provider dispatch
+    // so IG/TikTok/YT/FB can never publish or upload immediately when schedule time is missing.
+    if (job.status === "scheduled" && !job.scheduled_for) {
+      const recoveredMs = resolveScheduledTimeMs(null, job.metadata_json);
+      if (!Number.isFinite(recoveredMs)) {
+        const res = await query(
+          `UPDATE platform_posts
+           SET status = 'needs_check',
+               error_code = 'MISSING_SCHEDULE_TIME',
+               error_message = $3,
+               next_attempt_at = NULL,
+               locked_at = NULL,
+               lock_token = NULL,
+               updated_at = NOW()
+           WHERE id = $1 AND lock_token = $2`,
+          [
+            job.id,
+            lockToken,
+            `Post is marked scheduled on ${job.platform}, but no scheduled publish time is saved locally. Verify before retrying.`
+          ]
+        );
+        if (res.rowCount) {
+          await safeNotify({
+            kind: "needs_check",
+            title: `Missing schedule time on ${job.platform}`,
+            message: `"${job.video_title}" was paused before dispatch because its scheduled time is missing.`,
+            videoId: job.video_id
+          });
+        }
+        return;
+      }
+
+      const recoveredIso = new Date(recoveredMs).toISOString();
+      const isNativePreUpload =
+        !job.remote_id &&
+        ((job.platform === "youtube" &&
+          typeof job.metadata_json.publishAt === "string" &&
+          job.metadata_json.publishAt.length > 0) ||
+          (job.platform === "facebook" &&
+            job.metadata_json.videoState === "SCHEDULED" &&
+            typeof job.metadata_json.scheduledPublishTime === "string" &&
+            job.metadata_json.scheduledPublishTime.length > 0));
+      const tooEarlyForPreUpload = recoveredMs > Date.now() + 24 * 60 * 60_000;
+      const shouldPark = recoveredMs > Date.now() && (!isNativePreUpload || tooEarlyForPreUpload);
+
+      const repairRes = await query(
+        shouldPark
+          ? `UPDATE platform_posts
+             SET scheduled_for = $3,
+                 next_attempt_at = $4,
+                 locked_at = NULL,
+                 lock_token = NULL,
+                 updated_at = NOW()
+             WHERE id = $1 AND lock_token = $2`
+          : `UPDATE platform_posts
+             SET scheduled_for = $3,
+                 updated_at = NOW()
+             WHERE id = $1 AND lock_token = $2`,
+        shouldPark
+          ? [job.id, lockToken, recoveredIso, isNativePreUpload ? new Date(recoveredMs - 24 * 60 * 60_000).toISOString() : recoveredIso]
+          : [job.id, lockToken, recoveredIso]
+      );
+      if (!repairRes.rowCount) {
+        lockLost = true;
+        return;
+      }
+      if (shouldPark) {
+        return;
+      }
+      job.scheduled_for = new Date(recoveredMs);
+    }
+
     let { account, accessToken } = await getValidToken(job.social_account_id, {
       signal: lockAbort.signal
     });
@@ -316,10 +424,11 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       signal: lockAbort.signal,
       saveProgress,
       getRangeStream: async (start, endInclusive) => {
-        const { stream } = await withTimeout(
-          getObjectRangeStream(job.storage_key, start, endInclusive),
+        const { stream } = await withAbortableTimeout(
+          (signal) => getObjectRangeStream(job.storage_key, start, endInclusive, signal),
           STORAGE_OP_TIMEOUT_MS,
-          "Backblaze B2 range stream open"
+          "Backblaze B2 range stream open",
+          lockAbort.signal
         );
         const onAbort = () => {
           (stream as { destroy?: (err?: Error) => void }).destroy?.(new Error("Job lock lost; aborting range stream."));
@@ -339,7 +448,12 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         if (!job.cover_key) return null;
         try {
           const { headObject } = await import("../storage.js");
-          await withTimeout(headObject(job.cover_key), STORAGE_OP_TIMEOUT_MS, "Cover headObject");
+          await withAbortableTimeout(
+            (signal) => headObject(job.cover_key!, signal),
+            STORAGE_OP_TIMEOUT_MS,
+            "Cover headObject",
+            lockAbort.signal
+          );
           return getPresignedGetUrl(job.cover_key, expiresInSec);
         } catch (err) {
           const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
@@ -352,10 +466,11 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       getCoverBuffer: async () => {
         if (!job.cover_key) return null;
         try {
-          return await withTimeout(
-            getObjectBuffer(job.cover_key),
+          return await withAbortableTimeout(
+            (signal) => getObjectBuffer(job.cover_key!, signal),
             STORAGE_OP_TIMEOUT_MS,
-            "Cover download"
+            "Cover download",
+            lockAbort.signal
           );
         } catch (err) {
           const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };

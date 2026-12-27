@@ -99,7 +99,7 @@ test("YouTube resumable upload resumes from saved session offset and reads back 
   });
 
   const outcome = await publishToYouTube(ctx);
-  assert.equal(outcome.status, "published");
+  assert.equal(outcome.status, "processing");
   assert.equal(outcome.remoteId, "yt-vid-999");
   assert.equal(outcome.actualPrivacy, "private"); // Returned honestly
   assert.equal(outcome.aiLabelVerified, true);

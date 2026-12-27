@@ -433,6 +433,9 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
   res.json({ ok: true });
 });
 
+const MAX_COVER_BYTES = 10 * 1024 * 1024;
+const ALLOWED_COVER_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
 const coverSchema = z.object({
   contentType: z.enum(["image/jpeg", "image/png", "image/webp"]).default("image/jpeg")
 });
@@ -445,8 +448,8 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
     return;
   }
 
-  const rowRes = await query<{ id: string; cover_key: string | null }>(
-    `SELECT id, cover_key FROM videos WHERE id = $1`,
+  const rowRes = await query<{ id: string }>(
+    `SELECT id FROM videos WHERE id = $1`,
     [id]
   );
   if (rowRes.rowCount === 0) {
@@ -455,15 +458,57 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
   }
 
   const ext = parsed.data.contentType === "image/png" ? "png" : parsed.data.contentType === "image/webp" ? "webp" : "jpg";
-  const coverKey = `covers/${id}.${ext}`;
-  const prevKey = rowRes.rows[0].cover_key;
-  if (prevKey && prevKey !== coverKey && isR2Configured()) {
-    await deleteObject(prevKey).catch(() => undefined);
-  }
+  // Blocker #4 fix: Use a unique key per upload and do NOT delete the old cover or overwrite
+  // videos.cover_key until the client confirms the PUT succeeded via POST /:id/cover/confirm.
+  const coverKey = `covers/${id}-${Date.now()}.${ext}`;
   const uploadUrl = await getPresignedPutUrl(coverKey, parsed.data.contentType, 900);
 
-  await query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, coverKey]);
   res.json({ coverKey, uploadUrl });
+});
+
+const confirmCoverSchema = z.object({
+  coverKey: z.string().min(1).max(300)
+});
+
+uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
+  const id = String(req.params.id);
+  const parsed = confirmCoverSchema.safeParse(req.body ?? {});
+  if (!parsed.success || !parsed.data.coverKey.startsWith(`covers/${id}`)) {
+    res.status(400).json({ error: "Invalid coverKey for this video." });
+    return;
+  }
+
+  const newKey = parsed.data.coverKey;
+  const rowRes = await query<{ cover_key: string | null }>(
+    `SELECT cover_key FROM videos WHERE id = $1`,
+    [id]
+  );
+  if (rowRes.rowCount === 0) {
+    res.status(404).json({ error: "Video not found." });
+    return;
+  }
+
+  const meta = await headObject(newKey).catch(() => null);
+  if (!meta || meta.sizeBytes <= 0 || meta.sizeBytes > MAX_COVER_BYTES) {
+    if (meta && meta.sizeBytes > MAX_COVER_BYTES) {
+      await deleteObject(newKey).catch(() => undefined);
+    }
+    res.status(400).json({ error: "Uploaded cover image is missing, empty, or exceeds 10 MB." });
+    return;
+  }
+  const ct = (meta.contentType || "").toLowerCase().split(";")[0].trim();
+  if (ct && !ALLOWED_COVER_TYPES.has(ct)) {
+    await deleteObject(newKey).catch(() => undefined);
+    res.status(400).json({ error: `Unsupported cover image Content-Type "${ct}".` });
+    return;
+  }
+
+  const prevKey = rowRes.rows[0].cover_key;
+  await query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, newKey]);
+  if (prevKey && prevKey !== newKey && isR2Configured()) {
+    await deleteObject(prevKey).catch(() => undefined);
+  }
+  res.json({ ok: true, coverKey: newKey, sizeBytes: meta.sizeBytes });
 });
 
 uploadsRouter.delete("/:id/cover", async (req, res) => {

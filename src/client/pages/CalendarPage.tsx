@@ -63,6 +63,7 @@ export function CalendarPage({
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   const loadSeqRef = useRef(0);
+  const warnedWindowRef = useRef<string | null>(null);
 
   const load = useCallback(async () => {
     const seq = ++loadSeqRef.current;
@@ -72,6 +73,7 @@ export function CalendarPage({
       from.setDate(from.getDate() - 7);
       const to = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0);
       to.setDate(to.getDate() + 8);
+      const windowKey = `${from.toISOString().slice(0, 10)}_${to.toISOString().slice(0, 10)}`;
       const [calRes, slotRes] = await Promise.all([
         api.listCalendarPosts(from.toISOString(), to.toISOString()),
         api.listSlots()
@@ -79,7 +81,8 @@ export function CalendarPage({
       if (loadSeqRef.current !== seq) return;
       setPosts(calRes.posts);
       setSlots(slotRes.slots);
-      if (calRes.posts.length >= 500) {
+      if (calRes.posts.length >= 500 && warnedWindowRef.current !== windowKey) {
+        warnedWindowRef.current = windowKey;
         notify("Showing the first 500 posts in this window — narrow your view to inspect later entries.", "info");
       }
     } catch (err) {

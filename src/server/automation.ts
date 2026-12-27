@@ -148,7 +148,13 @@ export async function runAutomationTick(): Promise<number> {
            WHERE id = ANY($1::uuid[]) AND status = 'connected'`,
           [rule.account_ids]
         );
-        if (accRes.rows.length === 0) continue;
+        if (accRes.rows.length === 0) {
+          await logStallThrottled(
+            `no-accounts:${rule.id}`,
+            `Rule "${rule.name}" paused: none of its target accounts are connected.`
+          );
+          continue;
+        }
 
         let templateBody = "";
         let templateTags: string[] = [];
@@ -160,6 +166,11 @@ export async function runAutomationTick(): Promise<number> {
           if (tplRes.rows[0]) {
             templateBody = tplRes.rows[0].body;
             templateTags = tplRes.rows[0].hashtags ?? [];
+          } else {
+            await logStallThrottled(
+              `missing-template:${rule.id}`,
+              `Rule "${rule.name}": configured caption template is missing; falling back to video caption.`
+            );
           }
         }
 
@@ -394,11 +405,23 @@ export async function runAutomationTick(): Promise<number> {
 
           const finalCaption = composeCaptionWithHashtags(baseCaption, tags);
           let ruleCreated = 0;
+          const createdSummaries: string[] = [];
 
           for (const acc of pendingAccounts) {
             const slotForAcc = requiresReviewPause
               ? null
               : nextSlot ?? perPlatformSlot.get(acc.platform) ?? null;
+
+            // Blocker #3 fix: When slots are configured and this platform has NO matching slot,
+            // wait (log stall) instead of falling through to immediate 'queued'.
+            if (!requiresReviewPause && slots.length > 0 && !slotForAcc) {
+              await logStallThrottled(
+                `no-slot:${rule.id}:${acc.platform}`,
+                `Rule "${rule.name}": skipping ${acc.platform} until an enabled slot with a valid timezone matches it.`
+              );
+              continue;
+            }
+
             const statusForAcc = requiresReviewPause
               ? "paused"
               : slotForAcc
@@ -434,6 +457,11 @@ export async function runAutomationTick(): Promise<number> {
             if (ins.rowCount && ins.rowCount > 0) {
               ruleCreated++;
               totalQueuedCount++;
+              createdSummaries.push(
+                slotForAcc
+                  ? `${acc.platform} scheduled ${slotForAcc.toISOString()}`
+                  : `${acc.platform} ${statusForAcc}`
+              );
             }
           }
 
@@ -444,7 +472,7 @@ export async function runAutomationTick(): Promise<number> {
             await createNotification({
               kind: "automation",
               title: `Automation "${rule.name}" queued video`,
-              message: `"${baseTitle}" was ${initialStatus}${nextSlot ? ` for ${nextSlot.toISOString()}` : ""} (${ruleCreated} account${ruleCreated === 1 ? "" : "s"}).`,
+              message: `"${baseTitle}": ${createdSummaries.join(", ")} (${ruleCreated} account${ruleCreated === 1 ? "" : "s"}).`,
               videoId: video.id
             });
             break; // One new video per rule per tick

@@ -164,7 +164,9 @@ function isPlaceholder(val: string): boolean {
     lower.startsWith("replace-with-") ||
     lower.startsWith("your-") ||
     lower.startsWith("changeme") ||
+    lower.startsWith("todo") ||
     lower === "example" ||
+    lower === "placeholder" ||
     lower.includes("user:password@host") ||
     lower.includes("example.com") ||
     lower.endsWith("$...")
@@ -190,10 +192,39 @@ export function isValidAppUrl(raw: string, requireHttps = false): boolean {
 export function validateRequiredConfig(cfg: AppConfig): string[] {
   const missing: string[] = [];
   if (!cfg.databaseUrl || (cfg.isProduction && isPlaceholder(cfg.databaseUrl))) missing.push("DATABASE_URL");
-  if (!cfg.tokenEncKey || (cfg.isProduction && isPlaceholder(cfg.tokenEncKey))) missing.push("TOKEN_ENC_KEY");
+  if (
+    !cfg.tokenEncKey ||
+    (cfg.isProduction && (isPlaceholder(cfg.tokenEncKey) || cfg.tokenEncKey.trim().length < 32))
+  ) {
+    missing.push("TOKEN_ENC_KEY");
+  }
   if (!cfg.sessionSecret || (cfg.isProduction && isPlaceholder(cfg.sessionSecret))) missing.push("SESSION_SECRET");
   if (!cfg.adminEmail || (cfg.isProduction && isPlaceholder(cfg.adminEmail))) missing.push("ADMIN_EMAIL");
-  if (!cfg.adminPasswordHash || (cfg.isProduction && isPlaceholder(cfg.adminPasswordHash))) missing.push("ADMIN_PASSWORD_HASH");
-  if (cfg.isProduction && cfg.appUrl && !isValidAppUrl(cfg.appUrl, false)) missing.push("APP_URL");
+  if (
+    !cfg.adminPasswordHash ||
+    (cfg.isProduction &&
+      (isPlaceholder(cfg.adminPasswordHash) || !cfg.adminPasswordHash.startsWith("$argon2")))
+  ) {
+    missing.push("ADMIN_PASSWORD_HASH");
+  }
+  if (cfg.isProduction && cfg.cronSecret && isPlaceholder(cfg.cronSecret)) missing.push("CRON_SECRET");
+  if (cfg.isProduction && cfg.b2?.keyId && isPlaceholder(cfg.b2.keyId)) missing.push("B2_KEY_ID");
+  if (cfg.isProduction && cfg.b2?.appKey && isPlaceholder(cfg.b2.appKey)) missing.push("B2_APP_KEY");
+  if (cfg.isProduction && cfg.google?.clientSecret && isPlaceholder(cfg.google.clientSecret)) {
+    missing.push("GOOGLE_CLIENT_SECRET");
+  }
+  if (cfg.isProduction && cfg.facebook?.appSecret && isPlaceholder(cfg.facebook.appSecret)) {
+    missing.push("META_APP_SECRET");
+  }
+  if (cfg.isProduction && cfg.instagram?.appSecret && isPlaceholder(cfg.instagram.appSecret)) {
+    missing.push("INSTAGRAM_APP_SECRET");
+  }
+  if (cfg.isProduction && cfg.tiktok?.clientSecret && isPlaceholder(cfg.tiktok.clientSecret)) {
+    missing.push("TIKTOK_CLIENT_SECRET");
+  }
+  if (cfg.isProduction && cfg.appUrl) {
+    const requireHttps = process.env.ALLOW_INSECURE_APP_URL !== "true";
+    if (!isValidAppUrl(cfg.appUrl, requireHttps)) missing.push("APP_URL");
+  }
   return missing;
 }

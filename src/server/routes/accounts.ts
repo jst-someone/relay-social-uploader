@@ -158,6 +158,25 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       if (!revRes.ok) {
         revokeWarning = `TikTok revoke returned HTTP ${revRes.status}.`;
         console.warn(`[accounts] TikTok revoke returned ${revRes.status}: ${revText.slice(0, 200)}`);
+      } else if (revText.trim()) {
+        try {
+          const parsed = JSON.parse(revText) as {
+            error?: string | { code?: string; message?: string };
+            error_description?: string;
+          };
+          const errCode =
+            typeof parsed.error === "string"
+              ? parsed.error
+              : parsed.error?.code && parsed.error.code !== "ok"
+              ? parsed.error.code
+              : null;
+          if (errCode) {
+            revokeWarning = `TikTok revoke reported "${errCode}" — revoke access in TikTok Security settings if needed.`;
+            console.warn(`[accounts] TikTok revoke error body: ${errCode}`);
+          }
+        } catch {
+          // empty or non-JSON 200 response is fine
+        }
       }
     } catch (err) {
       revokeWarning = "TikTok token revocation failed — revoke access in TikTok Security settings if needed.";

@@ -144,17 +144,26 @@ export async function fetchInstagramProfile(
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_PROFILE_FETCH_FAILED");
 
   const data = safeJsonParse<{
-    user_id?: string;
-    id?: string;
-    username?: string;
-    name?: string;
-    profile_picture_url?: string;
+    user_id?: unknown;
+    id?: unknown;
+    username?: unknown;
+    name?: unknown;
+    profile_picture_url?: unknown;
   }>(text, { code: "IG_PROFILE_BAD_JSON", retryable: true });
+  const rawId = data.user_id ?? data.id;
+  if (rawId == null || (typeof rawId !== "string" && typeof rawId !== "number") || !String(rawId).trim()) {
+    throw new ProviderError({
+      code: "IG_PROFILE_INVALID_SHAPE",
+      message: "Instagram profile response is missing user_id and id."
+    });
+  }
+  const username = typeof data.username === "string" && data.username ? data.username : null;
+  const name = typeof data.name === "string" && data.name ? data.name : username ?? "Instagram Account";
   return {
-    id: String(data.user_id ?? data.id),
-    name: data.name ?? data.username ?? "Instagram Account",
-    username: data.username ? `@${data.username.replace(/^@/, "")}` : null,
-    avatarUrl: data.profile_picture_url ?? null
+    id: String(rawId),
+    name,
+    username: username ? `@${username.replace(/^@/, "")}` : null,
+    avatarUrl: typeof data.profile_picture_url === "string" ? data.profile_picture_url : null
   };
 }
 

@@ -341,6 +341,11 @@ export function ComposePage({
     return accounts.filter((acc) => {
       if (!selectedAccountIds.includes(acc.id)) return false;
       if (acc.status !== "connected") return false;
+      const fbExpired =
+        acc.platform === "facebook" &&
+        acc.expiresAt !== null &&
+        Date.parse(acc.expiresAt) <= Date.now();
+      if (fbExpired) return false;
       if (validation && !validation[acc.platform].compatible) return false;
       if (!metaChecks[acc.platform].valid) return false;
       return true;
@@ -386,6 +391,7 @@ export function ComposePage({
     setLocalVideoUrl(objectUrl);
     coverGenRef.current++;
     pendingCoverRef.current = null;
+    setUploadingCover(false);
     setAiAccountOverrides({});
     setCoverPreviewUrl(null);
     setCoverKey(null);
@@ -531,8 +537,10 @@ export function ComposePage({
       });
       if (!putRes.ok) throw new Error(`Cover upload failed (${putRes.status})`);
       if (coverGenRef.current !== gen) return;
+      await api.confirmCoverUpload(targetVideoId, key);
+      if (coverGenRef.current !== gen) return;
       setCoverKey(key);
-      notify("Custom cover uploaded to Backblaze B2.", "success");
+      notify("Custom cover uploaded and verified on Backblaze B2.", "success");
     } catch (err) {
       if (coverGenRef.current !== gen) return;
       notify(err instanceof Error ? err.message : "Cover upload failed.", "error");
@@ -1306,8 +1314,9 @@ export function ComposePage({
                       {ttMeta.mode === "direct" && (
                         <div className="space-y-2.5 pt-2 border-t border-border">
                           <div className="space-y-1">
-                            <label className="studio-label">Privacy level</label>
+                            <label htmlFor="tiktok-privacy-select" className="studio-label">Privacy level</label>
                             <select
+                              id="tiktok-privacy-select"
                               value={ttMeta.privacyLevel}
                               onChange={(e) =>
                                 setTtOverride((p) => ({
@@ -1538,7 +1547,13 @@ export function ComposePage({
                     : "Confirm titles, captions, AI labels, and privacy settings — API labels often can't be edited later."}
                 </p>
               </div>
-              <button type="button" onClick={() => setShowReview(false)} className="studio-btn-ghost p-2 shrink-0" aria-label="Close review">
+              <button
+                type="button"
+                disabled={publishing}
+                onClick={() => setShowReview(false)}
+                className="studio-btn-ghost p-2 shrink-0"
+                aria-label="Close review"
+              >
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -1594,7 +1609,12 @@ export function ComposePage({
             </div>
 
             <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 border-t border-border px-4 sm:px-5 py-3.5 bg-surface-elevated safe-pb">
-              <button type="button" onClick={() => setShowReview(false)} className="studio-btn-secondary text-xs">
+              <button
+                type="button"
+                disabled={publishing}
+                onClick={() => setShowReview(false)}
+                className="studio-btn-secondary text-xs"
+              >
                 Back to edit
               </button>
               <button

@@ -184,8 +184,10 @@ function AppShell() {
               // ignore browser notification errors
             }
           }
+          // Regression #12 fix: only mark seen once permission is granted so alerts arriving
+          // before the user grants permission still surface after they enable it.
+          for (const n of list) seenNotifIdsRef.current.add(n.id);
         }
-        for (const n of list) seenNotifIdsRef.current.add(n.id);
       } else if (!initialNotifsLoadedRef.current) {
         for (const n of list) seenNotifIdsRef.current.add(n.id);
         initialNotifsLoadedRef.current = true;
@@ -245,7 +247,13 @@ function AppShell() {
         dark={dark}
         onToggleTheme={toggleTheme}
         onNavigate={(kind) => navigate({ page: kind })}
-        onBack={() => navigate({ page: "compose" })}
+        onBack={() => {
+          if (window.history.length > 1) {
+            window.history.back();
+          } else {
+            navigate({ page: "compose" });
+          }
+        }}
       />
     );
   }

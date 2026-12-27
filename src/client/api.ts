@@ -70,7 +70,7 @@ export const api = {
       body: JSON.stringify({ defaultAiGenerated })
     }),
   disconnectAccount: (id: string) =>
-    request<{ ok: boolean }>(`/api/accounts/${id}/disconnect`, { method: "POST" }),
+    request<{ ok: boolean; warning?: string }>(`/api/accounts/${id}/disconnect`, { method: "POST" }),
   getPendingFacebookPages: (selectionId: string) =>
     request<{ pages: PendingFacebookPage[] }>(`/api/oauth/facebook/pending/${selectionId}`),
   selectFacebookPage: (selectionId: string, pageId: string) =>
@@ -118,6 +118,11 @@ export const api = {
     request<{ coverKey: string; uploadUrl: string }>(`/api/uploads/${videoId}/cover`, {
       method: "POST",
       body: JSON.stringify({ contentType })
+    }),
+  confirmCoverUpload: (videoId: string, coverKey: string) =>
+    request<{ ok: boolean; coverKey: string; sizeBytes: number }>(`/api/uploads/${videoId}/cover/confirm`, {
+      method: "POST",
+      body: JSON.stringify({ coverKey })
     }),
   clearCover: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/cover`, { method: "DELETE" }),

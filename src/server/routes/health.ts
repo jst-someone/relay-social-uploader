@@ -1,5 +1,5 @@
 import { Router } from "express";
-import { query } from "../db.js";
+import { getPool } from "../db.js";
 import { isB2Configured } from "../storage.js";
 
 export const healthRouter = Router();
@@ -17,7 +17,10 @@ async function checkDbHealthy(): Promise<boolean> {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        query("SELECT 1"),
+        getPool().query({
+          text: "SELECT 1",
+          query_timeout: HEALTH_QUERY_TIMEOUT_MS
+        } as unknown as string),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("Health DB timeout")), HEALTH_QUERY_TIMEOUT_MS);
           timer.unref?.();
