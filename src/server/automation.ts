@@ -21,26 +21,48 @@ import {
 
 const AUTOMATION_ADVISORY_LOCK_ID = 742_918_555;
 const INVALID_METADATA_COOLDOWN_MS = 60 * 60_000; // 1 hour
+const MAX_COOLDOWN_ENTRIES = 2000;
 const invalidVideoCooldown = new Map<string, number>();
+const stallLogCooldown = new Map<string, number>();
 
-function isOnInvalidCooldown(ruleId: string, videoId: string, nowMs = Date.now()): boolean {
-  const key = `${ruleId}:${videoId}`;
-  const until = invalidVideoCooldown.get(key);
-  if (!until) return false;
-  if (nowMs >= until) {
-    invalidVideoCooldown.delete(key);
-    return false;
+function pruneCooldownMap(map: Map<string, number>, nowMs: number): void {
+  for (const [k, exp] of map.entries()) {
+    if (nowMs >= exp) map.delete(k);
   }
-  return true;
+  while (map.size > MAX_COOLDOWN_ENTRIES) {
+    const oldestKey = map.keys().next().value;
+    if (!oldestKey) break;
+    map.delete(oldestKey);
+  }
+}
+
+function getCooledDownVideoIdsForRule(ruleId: string, nowMs = Date.now()): string[] {
+  const prefix = `${ruleId}:`;
+  const ids: string[] = [];
+  for (const [key, until] of invalidVideoCooldown.entries()) {
+    if (nowMs >= until) {
+      invalidVideoCooldown.delete(key);
+      continue;
+    }
+    if (key.startsWith(prefix)) {
+      ids.push(key.slice(prefix.length));
+    }
+  }
+  return ids;
 }
 
 function markInvalidCooldown(ruleId: string, videoId: string, nowMs = Date.now()): void {
-  if (invalidVideoCooldown.size > 5000) {
-    for (const [k, exp] of invalidVideoCooldown.entries()) {
-      if (nowMs >= exp) invalidVideoCooldown.delete(k);
-    }
-  }
+  pruneCooldownMap(invalidVideoCooldown, nowMs);
   invalidVideoCooldown.set(`${ruleId}:${videoId}`, nowMs + INVALID_METADATA_COOLDOWN_MS);
+}
+
+async function logStallThrottled(key: string, message: string): Promise<void> {
+  const nowMs = Date.now();
+  const until = stallLogCooldown.get(key) ?? 0;
+  if (nowMs < until) return;
+  pruneCooldownMap(stallLogCooldown, nowMs);
+  stallLogCooldown.set(key, nowMs + INVALID_METADATA_COOLDOWN_MS);
+  await recordLog("warn", "automation", message).catch(() => undefined);
 }
 
 /**
@@ -141,19 +163,22 @@ export async function runAutomationTick(): Promise<number> {
           }
         }
 
-        // Filter out already-posted AND hash-duplicate videos directly in SQL (zero head-of-line blocking)
+        // Filter out already-posted, hash-duplicate, AND cooled-down invalid videos directly in SQL
+        const cooledIds = getCooledDownVideoIdsForRule(rule.id);
         const vidRes = await query<{
           id: string;
           title: string | null;
           default_caption: string | null;
           original_filename: string;
           file_hash: string | null;
+          validation_json: Record<string, { compatible?: boolean; blockers?: string[] }> | null;
         }>(
-          `SELECT v.id, v.title, v.default_caption, v.original_filename, v.file_hash
+          `SELECT v.id, v.title, v.default_caption, v.original_filename, v.file_hash, v.validation_json
            FROM videos v
            WHERE v.folder_id = $1
              AND v.upload_status = 'uploaded'
              AND v.r2_deleted_at IS NULL
+             AND ($3::uuid[] = '{}' OR NOT (v.id = ANY($3::uuid[])))
              AND EXISTS (
                SELECT 1 FROM unnest($2::uuid[]) AS acc_id
                WHERE NOT EXISTS (
@@ -173,7 +198,7 @@ export async function runAutomationTick(): Promise<number> {
              )
            ORDER BY v.created_at ASC
            LIMIT 100`,
-          [rule.folder_id, accRes.rows.map((a) => a.id)]
+          [rule.folder_id, accRes.rows.map((a) => a.id), cooledIds]
         );
         if (vidRes.rows.length === 0) continue;
 
@@ -181,42 +206,59 @@ export async function runAutomationTick(): Promise<number> {
         const requiresReviewPause = rule.use_ai && !rule.allow_unreviewed_ai;
 
         let nextSlot: Date | null = null;
+        const perPlatformSlot = new Map<Platform, Date | null>();
         if (!requiresReviewPause) {
-          // If user explicitly picked specific slots that are all disabled now, wait instead of blasting immediately
+          // If user explicitly picked specific slots that are all disabled/missing now, log & wait
           if (rule.slot_ids.length > 0 && slots.length === 0) {
+            await logStallThrottled(
+              `slot-disabled:${rule.id}`,
+              `Rule "${rule.name}" paused: all selected schedule slots are disabled or missing.`
+            );
             continue;
           }
           const existingOccupiedRes = await query<{ scheduled_for: Date }>(
             `SELECT scheduled_for FROM platform_posts
              WHERE status IN ('scheduled', 'queued') AND scheduled_for IS NOT NULL`
           );
+          const occupiedIsos = existingOccupiedRes.rows.map((r) => r.scheduled_for.toISOString());
           const rulePlatforms = Array.from(new Set(accRes.rows.map((a) => a.platform)));
-          nextSlot = findNextFreeSlotUtc(
-            slots,
-            existingOccupiedRes.rows.map((r) => r.scheduled_for.toISOString()),
-            new Date(),
-            rulePlatforms,
-            { requireAllPlatforms: true }
-          );
+          nextSlot = findNextFreeSlotUtc(slots, occupiedIsos, new Date(), rulePlatforms, {
+            requireAllPlatforms: true
+          });
           if (slots.length > 0 && !nextSlot) {
-            continue;
+            // Fall back to per-platform slots when no single slot covers all rule platforms
+            let anyPlatformMatched = false;
+            for (const p of rulePlatforms) {
+              const pSlot = findNextFreeSlotUtc(slots, occupiedIsos, new Date(), [p]);
+              perPlatformSlot.set(p, pSlot);
+              if (pSlot) anyPlatformMatched = true;
+            }
+            if (!anyPlatformMatched) {
+              await logStallThrottled(
+                `no-slot:${rule.id}`,
+                `Rule "${rule.name}" stalled: no enabled slot with a valid timezone matches platforms (${rulePlatforms.join(", ")}).`
+              );
+              continue;
+            }
           }
         }
 
         const initialStatus = requiresReviewPause
           ? "paused"
-          : nextSlot
+          : nextSlot || perPlatformSlot.size > 0
           ? "scheduled"
           : "queued";
 
         let llmCallsForRule = 0;
 
         for (const video of vidRes.rows) {
-          if (isOnInvalidCooldown(rule.id, video.id)) continue;
-
-          // Determine which target accounts actually need this video (skip existing rows & hash duplicates)
+          // Determine which target accounts actually need this video (skip existing rows, hash dups, & incompatible media)
           const pendingAccounts: typeof accRes.rows = [];
           for (const acc of accRes.rows) {
+            const pVal = video.validation_json?.[acc.platform];
+            if (pVal && pVal.compatible === false) {
+              continue;
+            }
             const existingPost = await query(
               `SELECT 1 FROM platform_posts WHERE video_id = $1 AND social_account_id = $2 LIMIT 1`,
               [video.id, acc.id]
@@ -238,8 +280,11 @@ export async function runAutomationTick(): Promise<number> {
             pendingAccounts.push(acc);
           }
 
-          // All target accounts already have this video or a duplicate hash — advance to next candidate
-          if (pendingAccounts.length === 0) continue;
+          // All target accounts already have this video, duplicate hash, or incompatible media
+          if (pendingAccounts.length === 0) {
+            markInvalidCooldown(rule.id, video.id);
+            continue;
+          }
 
           let baseCaption = video.default_caption || templateBody;
           const baseTitle = (video.title || video.original_filename.replace(/\.[^.]+$/, "")).slice(0, 95);
@@ -311,11 +356,13 @@ export async function runAutomationTick(): Promise<number> {
               : validateTikTokMetadata(metadata as unknown as TikTokMetadata, false);
 
           // Pre-validate base template/video metadata BEFORE spending an LLM call
+          // (skip pre-cooldown if AI is enabled so AI gets a chance to fix missing caption/text)
+          const canTryAi = rule.use_ai && rule.allow_unreviewed_ai && isLlmConfigured() && llmCallsForRule < 1;
           const preCaption = composeCaptionWithHashtags(baseCaption, tags);
           const preValidAccounts = pendingAccounts.filter((acc) =>
             validateMeta(acc.platform, buildMetadata(acc, preCaption, tags)).valid
           );
-          if (preValidAccounts.length === 0) {
+          if (preValidAccounts.length === 0 && !canTryAi) {
             markInvalidCooldown(rule.id, video.id);
             await recordLog(
               "warn",
@@ -325,7 +372,7 @@ export async function runAutomationTick(): Promise<number> {
             continue;
           }
 
-          if (rule.use_ai && rule.allow_unreviewed_ai && isLlmConfigured() && llmCallsForRule < 1) {
+          if (canTryAi) {
             llmCallsForRule++;
             try {
               const gen = await generateWithLlm({
@@ -349,6 +396,14 @@ export async function runAutomationTick(): Promise<number> {
           let ruleCreated = 0;
 
           for (const acc of pendingAccounts) {
+            const slotForAcc = requiresReviewPause
+              ? null
+              : nextSlot ?? perPlatformSlot.get(acc.platform) ?? null;
+            const statusForAcc = requiresReviewPause
+              ? "paused"
+              : slotForAcc
+              ? "scheduled"
+              : "queued";
             const metadata = buildMetadata(acc, finalCaption, tags);
 
             // Validate final metadata before inserting so invalid automation posts fail loudly into logs
@@ -372,8 +427,8 @@ export async function runAutomationTick(): Promise<number> {
                 acc.id,
                 acc.platform,
                 JSON.stringify(metadata),
-                initialStatus,
-                nextSlot ? nextSlot.toISOString() : null
+                statusForAcc,
+                slotForAcc ? slotForAcc.toISOString() : null
               ]
             );
             if (ins.rowCount && ins.rowCount > 0) {

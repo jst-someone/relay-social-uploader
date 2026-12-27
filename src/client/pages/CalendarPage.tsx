@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ChevronLeft,
   ChevronRight,
@@ -62,7 +62,10 @@ export function CalendarPage({
   const [slotTime, setSlotTime] = useState("18:00");
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
+  const loadSeqRef = useRef(0);
+
   const load = useCallback(async () => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const from = new Date(anchor.getFullYear(), anchor.getMonth(), 1);
@@ -73,12 +76,17 @@ export function CalendarPage({
         api.listCalendarPosts(from.toISOString(), to.toISOString()),
         api.listSlots()
       ]);
+      if (loadSeqRef.current !== seq) return;
       setPosts(calRes.posts);
       setSlots(slotRes.slots);
+      if (calRes.posts.length >= 500) {
+        notify("Showing the first 500 posts in this window — narrow your view to inspect later entries.", "info");
+      }
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       notify(err instanceof Error ? err.message : "Failed to load calendar.", "error");
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   }, [anchor, notify]);
 

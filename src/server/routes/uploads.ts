@@ -86,8 +86,12 @@ uploadsRouter.post("/", async (req, res) => {
     return;
   }
   const rawExt = path.extname(filename).toLowerCase().replace(/[^a-z0-9.]/g, "");
+  if (rawExt && !ALLOWED_EXTS.has(rawExt)) {
+    res.status(400).json({ error: `Unsupported file extension "${rawExt}". Use MP4, MOV, or WebM.` });
+    return;
+  }
   const allowedForMime = MIME_TO_EXTS[normalizedMime];
-  if (rawExt && ALLOWED_EXTS.has(rawExt) && allowedForMime && !allowedForMime.includes(rawExt)) {
+  if (rawExt && allowedForMime && !allowedForMime.includes(rawExt)) {
     res.status(400).json({ error: `File extension "${rawExt}" does not match MIME type "${normalizedMime}".` });
     return;
   }
@@ -304,7 +308,9 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
       [id, msg]
     );
     if (failRes.rowCount && failRes.rowCount > 0) {
-      await deleteObject(row.storage_key).catch(() => undefined);
+      await deleteObject(row.storage_key).catch((delErr) => {
+        console.warn(`[uploads] Failed to delete size-mismatched object ${row.storage_key}:`, delErr instanceof Error ? delErr.message : delErr);
+      });
     }
     res.status(400).json({ error: msg });
     return;
@@ -367,7 +373,13 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
   );
 
   if (!updRes.rowCount) {
-    // Another concurrent /complete request already finalized this video
+    const latest = await query<{ upload_status: string }>(`SELECT upload_status FROM videos WHERE id = $1`, [id]);
+    if (latest.rows[0]?.upload_status !== "uploaded") {
+      res.status(409).json({
+        error: "Upload was aborted or expired before completion could be recorded."
+      });
+      return;
+    }
     res.json({
       ok: true,
       videoId: id,
@@ -408,7 +420,9 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
     return;
   }
   if (row.multipart_upload_id) {
-    await abortMultipartUpload(row.storage_key, row.multipart_upload_id).catch(() => undefined);
+    await abortMultipartUpload(row.storage_key, row.multipart_upload_id).catch((err) => {
+      console.warn(`[uploads] Abort multipart warning for ${id}:`, err instanceof Error ? err.message : err);
+    });
   }
   await query(
     `UPDATE videos
@@ -431,7 +445,10 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
     return;
   }
 
-  const rowRes = await query<{ id: string }>(`SELECT id FROM videos WHERE id = $1`, [id]);
+  const rowRes = await query<{ id: string; cover_key: string | null }>(
+    `SELECT id, cover_key FROM videos WHERE id = $1`,
+    [id]
+  );
   if (rowRes.rowCount === 0) {
     res.status(404).json({ error: "Video not found." });
     return;
@@ -439,6 +456,10 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
 
   const ext = parsed.data.contentType === "image/png" ? "png" : parsed.data.contentType === "image/webp" ? "webp" : "jpg";
   const coverKey = `covers/${id}.${ext}`;
+  const prevKey = rowRes.rows[0].cover_key;
+  if (prevKey && prevKey !== coverKey && isR2Configured()) {
+    await deleteObject(prevKey).catch(() => undefined);
+  }
   const uploadUrl = await getPresignedPutUrl(coverKey, parsed.data.contentType, 900);
 
   await query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, coverKey]);

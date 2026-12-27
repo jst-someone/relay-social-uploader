@@ -130,22 +130,20 @@ async function main() {
 
   startJobRunner(4000);
 
+  // Track active background tasks so shutdown drains them cleanly
+  const activeBgTasks = new Set<Promise<unknown>>();
+  const trackBg = (fn: () => Promise<unknown>) => {
+    const p = fn()
+      .catch(() => undefined)
+      .finally(() => activeBgTasks.delete(p));
+    activeBgTasks.add(p);
+  };
+
   // Periodic background timers (optional cleanup, automation, IG token refresh, daily analytics)
-  const cleanupTimer = setInterval(() => {
-    void runR2Cleanup().catch(() => undefined);
-  }, 6 * 60 * 60 * 1000);
-
-  const automationTimer = setInterval(() => {
-    void runAutomationTick().catch(() => undefined);
-  }, 10 * 60 * 1000);
-
-  const tokenRefreshTimer = setInterval(() => {
-    void refreshExpiringInstagramTokens().catch(() => undefined);
-  }, 12 * 60 * 60 * 1000);
-
-  const analyticsTimer = setInterval(() => {
-    void collectDailyAnalytics().catch(() => undefined);
-  }, 24 * 60 * 60 * 1000);
+  const cleanupTimer = setInterval(() => trackBg(runR2Cleanup), 6 * 60 * 60 * 1000);
+  const automationTimer = setInterval(() => trackBg(runAutomationTick), 10 * 60 * 1000);
+  const tokenRefreshTimer = setInterval(() => trackBg(refreshExpiringInstagramTokens), 12 * 60 * 60 * 1000);
+  const analyticsTimer = setInterval(() => trackBg(collectDailyAnalytics), 24 * 60 * 60 * 1000);
 
   let shuttingDown = false;
   const shutdown = async () => {
@@ -162,9 +160,16 @@ async function main() {
       new Promise<void>((resolve) => setTimeout(resolve, 5_000))
     ]);
     await waitForRunnerIdle(10_000);
+    if (activeBgTasks.size > 0) {
+      await Promise.race([
+        Promise.allSettled(Array.from(activeBgTasks)),
+        new Promise<void>((resolve) => setTimeout(resolve, 10_000))
+      ]);
+    }
     await closePool();
     process.exit(0);
   };
+
   process.on("SIGTERM", () => void shutdown());
   process.on("SIGINT", () => void shutdown());
 }

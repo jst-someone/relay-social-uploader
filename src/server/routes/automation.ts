@@ -88,6 +88,44 @@ const ruleSchema = z.object({
   paused: z.boolean().default(false)
 });
 
+async function validateRuleReferences(input: {
+  folderId?: string;
+  accountIds?: string[];
+  templateId?: string | null;
+  slotIds?: string[];
+}): Promise<string | null> {
+  if (input.folderId) {
+    const f = await query(`SELECT 1 FROM folders WHERE id = $1`, [input.folderId]);
+    if (!f.rowCount) return "Selected library folder does not exist.";
+  }
+  if (input.accountIds && input.accountIds.length > 0) {
+    const uniqueIds = Array.from(new Set(input.accountIds));
+    const accRes = await query<{ id: string; status: string; name: string }>(
+      `SELECT id, status, name FROM social_accounts WHERE id = ANY($1::uuid[])`,
+      [uniqueIds]
+    );
+    if (accRes.rows.length !== uniqueIds.length) {
+      return "One or more selected social accounts do not exist.";
+    }
+    const needsRecon = accRes.rows.find((a) => a.status !== "connected");
+    if (needsRecon) {
+      return `Account "${needsRecon.name}" needs reconnection before it can be used in automation.`;
+    }
+  }
+  if (input.templateId) {
+    const t = await query(`SELECT 1 FROM templates WHERE id = $1`, [input.templateId]);
+    if (!t.rowCount) return "Selected template does not exist.";
+  }
+  if (input.slotIds && input.slotIds.length > 0) {
+    const uniqueSlots = Array.from(new Set(input.slotIds));
+    const s = await query(`SELECT id FROM schedule_slots WHERE id = ANY($1::uuid[])`, [uniqueSlots]);
+    if (s.rows.length !== uniqueSlots.length) {
+      return "One or more selected schedule slots do not exist.";
+    }
+  }
+  return null;
+}
+
 automationRouter.post("/", async (req, res) => {
   const parsed = ruleSchema.safeParse(req.body);
   if (!parsed.success) {
@@ -95,6 +133,11 @@ automationRouter.post("/", async (req, res) => {
     return;
   }
   const d = parsed.data;
+  const refErr = await validateRuleReferences(d);
+  if (refErr) {
+    res.status(400).json({ error: refErr });
+    return;
+  }
   const ins = await query<{
     id: string;
     name: string;
@@ -118,29 +161,92 @@ automationRouter.post("/", async (req, res) => {
     [
       d.name,
       d.folderId,
-      d.accountIds,
+      Array.from(new Set(d.accountIds)),
       d.templateId ?? null,
       d.useAi,
       d.allowUnreviewedAi,
       d.defaultAiGenerated,
-      d.slotIds,
+      Array.from(new Set(d.slotIds)),
       d.paused
     ]
   );
   res.status(201).json({ rule: toDto(ins.rows[0]) });
 });
 
+const patchRuleSchema = z.object({
+  name: z.string().min(1).max(120).optional(),
+  folderId: z.string().uuid().optional(),
+  accountIds: z.array(z.string().uuid()).min(1).optional(),
+  templateId: z.string().uuid().nullable().optional(),
+  useAi: z.boolean().optional(),
+  allowUnreviewedAi: z.boolean().optional(),
+  defaultAiGenerated: z.boolean().optional(),
+  slotIds: z.array(z.string().uuid()).optional(),
+  paused: z.boolean().optional()
+});
+
 automationRouter.patch("/:id", async (req, res) => {
   const id = String(req.params.id);
-  const paused = typeof req.body?.paused === "boolean" ? req.body.paused : undefined;
-  if (paused === undefined) {
-    res.status(400).json({ error: "Provide paused boolean." });
+  const parsed = patchRuleSchema.safeParse(req.body ?? {});
+  if (!parsed.success || Object.keys(parsed.data).length === 0) {
+    res.status(400).json({ error: "Provide at least one valid field to update." });
     return;
   }
-  await query(`UPDATE automation_rules SET paused = $2, updated_at = NOW() WHERE id = $1`, [
-    id,
-    paused
-  ]);
+  const d = parsed.data;
+  const refErr = await validateRuleReferences(d);
+  if (refErr) {
+    res.status(400).json({ error: refErr });
+    return;
+  }
+
+  const sets: string[] = ["updated_at = NOW()"];
+  const vals: unknown[] = [id];
+  let idx = 2;
+  if (d.name !== undefined) {
+    sets.push(`name = $${idx++}`);
+    vals.push(d.name);
+  }
+  if (d.folderId !== undefined) {
+    sets.push(`folder_id = $${idx++}`);
+    vals.push(d.folderId);
+  }
+  if (d.accountIds !== undefined) {
+    sets.push(`account_ids = $${idx++}::uuid[]`);
+    vals.push(Array.from(new Set(d.accountIds)));
+  }
+  if (d.templateId !== undefined) {
+    sets.push(`template_id = $${idx++}`);
+    vals.push(d.templateId);
+  }
+  if (d.useAi !== undefined) {
+    sets.push(`use_ai = $${idx++}`);
+    vals.push(d.useAi);
+  }
+  if (d.allowUnreviewedAi !== undefined) {
+    sets.push(`allow_unreviewed_ai = $${idx++}`);
+    vals.push(d.allowUnreviewedAi);
+  }
+  if (d.defaultAiGenerated !== undefined) {
+    sets.push(`default_ai_generated = $${idx++}`);
+    vals.push(d.defaultAiGenerated);
+  }
+  if (d.slotIds !== undefined) {
+    sets.push(`slot_ids = $${idx++}::uuid[]`);
+    vals.push(Array.from(new Set(d.slotIds)));
+  }
+  if (d.paused !== undefined) {
+    sets.push(`paused = $${idx++}`);
+    vals.push(d.paused);
+  }
+
+  const updated = await query(
+    `UPDATE automation_rules SET ${sets.join(", ")} WHERE id = $1 RETURNING id`,
+    vals
+  );
+  if (!updated.rowCount) {
+    res.status(404).json({ error: "Automation rule not found." });
+    return;
+  }
   res.json({ ok: true });
 });
 

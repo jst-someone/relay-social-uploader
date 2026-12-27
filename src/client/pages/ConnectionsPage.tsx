@@ -74,12 +74,12 @@ const CARDS: CardSpec[] = [
 ];
 
 function formatExpiry(iso: string | null, autoRefreshable = false): string {
-  if (!iso) return "No fixed expiry";
+  if (!iso) return autoRefreshable ? "Auto-refreshes" : "Page token (no fixed expiry)";
   const ms = Date.parse(iso) - Date.now();
   if (Number.isNaN(ms)) return "Unknown";
   if (ms <= 0) return autoRefreshable ? "Auto-refreshes" : "Expired";
   const hours = Math.floor(ms / 3_600_000);
-  if (hours < 48) return `Refreshes in ${Math.max(1, hours)}h`;
+  if (hours < 48) return autoRefreshable ? `Refreshes in ${Math.max(1, hours)}h` : `Expires in ${Math.max(1, hours)}h`;
   return `${Math.round(hours / 24)}d remaining`;
 }
 

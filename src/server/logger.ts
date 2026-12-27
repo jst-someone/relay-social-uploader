@@ -12,7 +12,9 @@ const SECRET_PATTERNS = [
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /OAuth\s+[A-Za-z0-9._~+/-]+=*/gi,
   /(postgres(?:ql)?:\/\/[^:\s/]+:)([^@\s]+)(@)/gi,
-  /\b(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s]+)/gi
+  /\b(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|apiKey|accessToken|refreshToken|clientSecret|appSecret|b2AppKey|secretAccessKey|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s]+)/gi,
+  /"(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|apiKey|accessToken|refreshToken|clientSecret|appSecret|authorization|cookie|password|secret)"\s*:\s*"([^"]+)"/gi,
+  /\b(authorization|x-cron-secret|cookie|api_key|apiKey|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken)\s*:\s*([^\s,}"']+)/gi
 ];
 
 export function redactSecrets(input: string): string {
@@ -20,7 +22,9 @@ export function redactSecrets(input: string): string {
   for (const re of SECRET_PATTERNS) {
     out = out.replace(re, (match, g1, g2, g3) => {
       if (g3 === "@" && g1 && g2) return `${g1}[REDACTED]${g3}`;
+      if (g1 && match.startsWith('"')) return `"${g1}":"[REDACTED]"`;
       if (g1 && match.includes("=")) return `${g1}=[REDACTED]`;
+      if (g1 && match.includes(":")) return `${g1}: [REDACTED]`;
       return "[REDACTED]";
     });
   }
@@ -41,7 +45,7 @@ export function sanitizeObject(obj: Record<string, unknown>, depth = 0): Record<
   if (depth > 5) return { _: "[TRUNCATED]" };
   const out: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(obj)) {
-    if (/token|secret|password|cookie|authorization|api_key|app_key|access_key/i.test(k)) {
+    if (/token|secret|password|cookie|authorization|api_?key|app_?key|access_?key/i.test(k)) {
       out[k] = "[REDACTED]";
     } else {
       out[k] = sanitizeValue(v, depth);

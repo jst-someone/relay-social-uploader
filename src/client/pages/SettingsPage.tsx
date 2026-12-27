@@ -69,11 +69,18 @@ export function SettingsPage({
 
   const handleTogglePush = async () => {
     if (!loaded) return;
-    if (settings.browserNotificationsEnabled) {
+    const prev = settings.browserNotificationsEnabled;
+    if (prev) {
       setSettings((s) => ({ ...s, browserNotificationsEnabled: false }));
       onBrowserNotifsChanged?.(false);
-      await api.updateSettings({ browserNotificationsEnabled: false });
-      notify("Browser notifications disabled.", "info");
+      try {
+        await api.updateSettings({ browserNotificationsEnabled: false });
+        notify("Browser notifications disabled.", "info");
+      } catch (err) {
+        setSettings((s) => ({ ...s, browserNotificationsEnabled: prev }));
+        onBrowserNotifsChanged?.(prev);
+        notify(err instanceof Error ? err.message : "Failed to update notification setting.", "error");
+      }
       return;
     }
     if (!("Notification" in window)) {
@@ -84,8 +91,14 @@ export function SettingsPage({
     const granted = perm === "granted";
     setSettings((s) => ({ ...s, browserNotificationsEnabled: granted }));
     onBrowserNotifsChanged?.(granted);
-    await api.updateSettings({ browserNotificationsEnabled: granted });
-    notify(granted ? "Browser notifications enabled." : "Permission declined.", granted ? "success" : "info");
+    try {
+      await api.updateSettings({ browserNotificationsEnabled: granted });
+      notify(granted ? "Browser notifications enabled." : "Permission declined.", granted ? "success" : "info");
+    } catch (err) {
+      setSettings((s) => ({ ...s, browserNotificationsEnabled: prev }));
+      onBrowserNotifsChanged?.(prev);
+      notify(err instanceof Error ? err.message : "Failed to save notification setting.", "error");
+    }
   };
 
   const handleRestoreFile = async (file: File) => {

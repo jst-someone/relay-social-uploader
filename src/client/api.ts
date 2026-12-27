@@ -123,7 +123,7 @@ export const api = {
     request<{ ok: boolean }>(`/api/uploads/${videoId}/cover`, { method: "DELETE" }),
 
   listVideos: (limit = 100, folderId?: string) =>
-    request<{ videos: VideoDTO[] }>(
+    request<{ videos: VideoDTO[]; hasMore?: boolean }>(
       `/api/videos?limit=${limit}${folderId ? `&folderId=${encodeURIComponent(folderId)}` : ""}`
     ),
   getVideo: (videoId: string) => request<{ video: VideoDTO }>(`/api/videos/${videoId}`),
@@ -270,6 +270,24 @@ export const api = {
     request<{ ok: boolean }>(`/api/automation/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ paused })
+    }),
+  updateAutomationRule: (
+    id: string,
+    patch: {
+      name?: string;
+      folderId?: string;
+      accountIds?: string[];
+      templateId?: string | null;
+      useAi?: boolean;
+      allowUnreviewedAi?: boolean;
+      defaultAiGenerated?: boolean;
+      slotIds?: string[];
+      paused?: boolean;
+    }
+  ) =>
+    request<{ ok: boolean }>(`/api/automation/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(patch)
     }),
   deleteAutomationRule: (id: string) =>
     request<{ ok: boolean }>(`/api/automation/${id}`, { method: "DELETE" }),

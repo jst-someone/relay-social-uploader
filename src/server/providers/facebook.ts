@@ -147,7 +147,18 @@ export async function fetchFacebookPages(
         pictureUrl: p.picture?.data?.url ?? null
       });
     }
-    nextUrl = data.paging?.next ?? null;
+    const nextRaw = data.paging?.next ?? null;
+    if (nextRaw) {
+      try {
+        const u = new URL(nextRaw);
+        u.searchParams.delete("access_token");
+        nextUrl = u.toString();
+      } catch {
+        nextUrl = null;
+      }
+    } else {
+      nextUrl = null;
+    }
   }
 
   return pages;
@@ -173,7 +184,8 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         body: JSON.stringify({
           upload_phase: "start",
           access_token: ctx.accessToken
-        })
+        }),
+        signal: ctx.signal
       },
       undefined,
       fetchFn
@@ -216,7 +228,8 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         headers: {
           Authorization: `OAuth ${ctx.accessToken}`,
           file_url: signedUrl
-        }
+        },
+        signal: ctx.signal
       },
       UPLOAD_FETCH_TIMEOUT_MS,
       fetchFn
@@ -253,7 +266,8 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(finishBody)
+          body: JSON.stringify(finishBody),
+          signal: ctx.signal
         },
         undefined,
         fetchFn
@@ -261,6 +275,13 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
       finRes = result.res;
       finText = result.text;
     } catch (err) {
+      if (ctx.signal?.aborted) {
+        throw new ProviderError({
+          code: "LOCK_LOST",
+          message: "Job lock lost during Facebook finish phase.",
+          retryable: false
+        });
+      }
       throw new ProviderError({
         code: "FB_FINISH_TIMEOUT",
         message: `Facebook finish request timed out: ${err instanceof Error ? err.message : "network error"}. Check Page before retrying.`,
@@ -306,7 +327,8 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         `${graphBase()}/${encodeURIComponent(videoId)}/thumbnails`,
         {
           method: "POST",
-          body: form
+          body: form,
+          signal: ctx.signal
         },
         undefined,
         fetchFn
@@ -346,13 +368,14 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     });
   }
 
+  // Never trust publishing_phase=complete while video_status is still processing/uploading/upload_complete
   const stillWorking =
     videoStatus === "processing" ||
     videoStatus === "uploading" ||
     videoStatus === "upload_complete" ||
     (videoStatus !== "ready" && pubPhase !== "complete");
 
-  if (stillWorking && pubPhase !== "complete") {
+  if (stillWorking) {
     return {
       status: "processing",
       remoteId: videoId,

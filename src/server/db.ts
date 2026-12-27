@@ -15,17 +15,47 @@ const MIGRATION_ADVISORY_LOCK_ID = 742_918_304;
 
 let poolInstance: pg.Pool | null = null;
 
-function stripSslModeFromUrl(rawUrl: string): string {
+function stripSslModeOnly(rawUrl: string): string {
   try {
     const parsed = new URL(rawUrl);
     parsed.searchParams.delete("sslmode");
-    parsed.searchParams.delete("sslcert");
-    parsed.searchParams.delete("sslkey");
-    parsed.searchParams.delete("sslrootcert");
     return parsed.toString();
   } catch {
-    return rawUrl;
+    return rawUrl.replace(/([?&])sslmode=[^&]*&?/i, "$1").replace(/[?&]$/, "");
   }
+}
+
+export function resolveDbSslConfig(
+  databaseUrl: string,
+  env: NodeJS.ProcessEnv = process.env
+): { connectionString: string; ssl?: { rejectUnauthorized: boolean } } {
+  const modeMatch = databaseUrl.match(/[?&]sslmode=([^&]+)/i);
+  const explicitMode = modeMatch?.[1]?.toLowerCase();
+
+  // Explicit sslmode=disable or sslmode=prefer should NOT be forced into strict TLS
+  if (explicitMode === "disable") {
+    return { connectionString: databaseUrl };
+  }
+  const hasCertParams = /[?&](sslcert|sslkey|sslrootcert)=/i.test(databaseUrl);
+  const useSsl =
+    env.DB_SSL === "true" ||
+    (explicitMode !== undefined && ["require", "verify-full", "verify-ca"].includes(explicitMode)) ||
+    (!explicitMode && (databaseUrl.includes("supabase") || databaseUrl.includes("neon.tech")));
+
+  if (!useSsl) {
+    return { connectionString: databaseUrl };
+  }
+  // If client-cert / private-CA params are present, let pg honor them directly
+  if (hasCertParams && env.DB_SSL_REJECT_UNAUTHORIZED !== "false") {
+    return { connectionString: databaseUrl };
+  }
+  const rejectUnauthorized = env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
+  // pg parses sslmode= from connectionString and overrides explicit ssl options,
+  // which would silently ignore DB_SSL_REJECT_UNAUTHORIZED=false. Strip only sslmode.
+  return {
+    connectionString: stripSslModeOnly(databaseUrl),
+    ssl: { rejectUnauthorized }
+  };
 }
 
 export function getPool(): pg.Pool {
@@ -33,22 +63,13 @@ export function getPool(): pg.Pool {
     if (!config.databaseUrl) {
       throw new Error("DATABASE_URL is not configured.");
     }
-    const useSsl =
-      process.env.DB_SSL === "true" ||
-      /sslmode=(require|verify-full|verify-ca|prefer)/i.test(config.databaseUrl) ||
-      config.databaseUrl.includes("supabase") ||
-      config.databaseUrl.includes("neon.tech");
-    const rejectUnauthorized = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
-    // pg parses sslmode= from connectionString and overrides explicit ssl options,
-    // which would silently ignore DB_SSL_REJECT_UNAUTHORIZED=false. Strip sslmode
-    // when we configure the ssl object explicitly.
-    const connectionString = useSsl ? stripSslModeFromUrl(config.databaseUrl) : config.databaseUrl;
+    const { connectionString, ssl } = resolveDbSslConfig(config.databaseUrl);
     poolInstance = new Pool({
       connectionString,
       max: 10,
       idleTimeoutMillis: 30_000,
       connectionTimeoutMillis: 10_000,
-      ...(useSsl ? { ssl: { rejectUnauthorized } } : {})
+      ...(ssl ? { ssl } : {})
     });
     poolInstance.on("error", (err) => {
       console.error("[db] Unexpected idle client error:", err.message);

@@ -1,5 +1,5 @@
 import { config } from "../config.js";
-import { query, withTransaction } from "../db.js";
+import { query } from "../db.js";
 import { recordLog } from "../logger.js";
 import { deleteObject, isR2Configured } from "../storage.js";
 
@@ -17,16 +17,26 @@ function isNotFoundError(err: unknown): boolean {
   );
 }
 
+function withB2Timeout<T>(promise: Promise<T>, label: string, ms = 30_000): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  return Promise.race([
+    promise,
+    new Promise<never>((_, reject) => {
+      timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms.`)), ms);
+      timer.unref?.();
+    })
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
 /**
  * Optional Backblaze B2 cleanup respecting app_settings.autoCleanupEnabled and
  * app_settings.autoCleanupDays. NEVER deletes videos marked keep = TRUE or
  * videos with any pending, scheduled, paused, failed, or needs_check posts.
  *
- * Uses DELETE-THEN-MARK while holding a row lock (FOR UPDATE SKIP LOCKED) inside
- * the transaction so:
- *  - A concurrent Keep toggle or new post cannot race cleanup.
- *  - A failed B2 delete rolls back cleanly, leaving the row eligible to retry
- *    instead of permanently orphaning the object in Backblaze B2.
+ * Deletes cover first, then main object (both outside DB row lock with timeout),
+ * and rechecks eligibility atomically before marking deleted.
  */
 export async function runR2Cleanup(): Promise<number> {
   // Always purge expired temporary OAuth/FB selection records regardless of B2 auto-cleanup setting
@@ -45,63 +55,47 @@ export async function runR2Cleanup(): Promise<number> {
     return 0;
   }
 
-  // Reap abandoned multipart uploads inactive for >24 hours (only when auto-cleanup is enabled)
-  const abandoned = await query<{ id: string }>(
-    `SELECT id
+  // Reap abandoned multipart uploads inactive for >24 hours (without holding DB lock during B2 HTTP)
+  const abandoned = await query<{ id: string; storage_key: string; multipart_upload_id: string }>(
+    `SELECT id, storage_key, multipart_upload_id
      FROM videos
      WHERE upload_status = 'uploading'
        AND multipart_upload_id IS NOT NULL
        AND updated_at < NOW() - interval '24 hours'
      LIMIT 20`
-  ).catch(() => ({ rows: [] as Array<{ id: string }> }));
+  ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string; multipart_upload_id: string }> }));
 
-  for (const candidate of abandoned.rows) {
+  for (const row of abandoned.rows) {
     try {
-      await withTransaction(async (client) => {
-        const lockRes = await client.query<{
-          id: string;
-          storage_key: string;
-          multipart_upload_id: string;
-        }>(
-          `SELECT id, storage_key, multipart_upload_id
-           FROM videos
-           WHERE id = $1
-             AND upload_status = 'uploading'
-             AND multipart_upload_id IS NOT NULL
-             AND updated_at < NOW() - interval '24 hours'
-           FOR UPDATE SKIP LOCKED`,
-          [candidate.id]
+      const { abortMultipartUpload } = await import("../storage.js");
+      try {
+        await withB2Timeout(
+          abortMultipartUpload(row.storage_key, row.multipart_upload_id),
+          `abortMultipartUpload(${row.id})`
         );
-        if (lockRes.rowCount === 0) return;
-        const row = lockRes.rows[0];
+      } catch (err) {
+        const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+        const alreadyGone =
+          e?.name === "NoSuchUpload" ||
+          e?.Code === "NoSuchUpload" ||
+          e?.$metadata?.httpStatusCode === 404;
+        if (!alreadyGone) throw err;
+      }
 
-        const { abortMultipartUpload } = await import("../storage.js");
-        try {
-          await abortMultipartUpload(row.storage_key, row.multipart_upload_id);
-        } catch (err) {
-          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
-          const alreadyGone =
-            e?.name === "NoSuchUpload" ||
-            e?.Code === "NoSuchUpload" ||
-            e?.$metadata?.httpStatusCode === 404;
-          if (!alreadyGone) {
-            throw err;
-          }
-        }
-
-        await client.query(
-          `UPDATE videos
-           SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
-           WHERE id = $1 AND upload_status = 'uploading'`,
-          [row.id]
-        );
-      });
-      await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${candidate.id}.`).catch(() => undefined);
+      const upd = await query(
+        `UPDATE videos
+         SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
+         WHERE id = $1 AND upload_status = 'uploading' AND multipart_upload_id = $2`,
+        [row.id, row.multipart_upload_id]
+      );
+      if (upd.rowCount) {
+        await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
+      }
     } catch (err) {
       await recordLog(
         "warn",
         "cleanup",
-        `Failed to reap abandoned multipart upload for video ${candidate.id} (will retry next cycle): ${
+        `Failed to reap abandoned multipart upload for video ${row.id} (will retry next cycle): ${
           err instanceof Error ? err.message : err
         }`
       ).catch(() => undefined);
@@ -111,8 +105,8 @@ export async function runR2Cleanup(): Promise<number> {
   const rawDays = Number(settings.autoCleanupDays || config.r2CleanupDays);
   const days = Number.isFinite(rawDays) && rawDays >= 1 ? Math.floor(rawDays) : 7;
 
-  const eligible = await query<{ id: string }>(
-    `SELECT v.id
+  const eligible = await query<{ id: string; storage_key: string; cover_key: string | null }>(
+    `SELECT v.id, v.storage_key, v.cover_key
      FROM videos v
      WHERE v.r2_deleted_at IS NULL
        AND v.keep = FALSE
@@ -135,61 +129,77 @@ export async function runR2Cleanup(): Promise<number> {
   let cleaned = 0;
   for (const candidate of eligible.rows) {
     try {
-      const deleted = await withTransaction(async (client) => {
-        const lockRes = await client.query<{
-          id: string;
-          storage_key: string;
-          cover_key: string | null;
-        }>(
-          `SELECT v.id, v.storage_key, v.cover_key
-           FROM videos v
-           WHERE v.id = $1
-             AND v.r2_deleted_at IS NULL
-             AND v.keep = FALSE
-             AND v.upload_status = 'uploaded'
-             AND EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = v.id)
-             AND NOT EXISTS (
-               SELECT 1 FROM platform_posts pp
-               WHERE pp.video_id = v.id
-                 AND pp.status NOT IN ('published', 'draft_sent')
-             )
-             AND (
-               SELECT MAX(COALESCE(pp.published_at, pp.updated_at))
-               FROM platform_posts pp
-               WHERE pp.video_id = v.id
-             ) <= NOW() - ($2::text || ' days')::interval
-           FOR UPDATE SKIP LOCKED`,
-          [candidate.id, String(days)]
-        );
-        if (lockRes.rowCount === 0) return false;
-        const row = lockRes.rows[0];
+      // Atomically claim eligibility by transitioning upload_status='uploaded' -> 'deleting'
+      const claimed = await query<{ id: string; storage_key: string; cover_key: string | null }>(
+        `UPDATE videos v
+         SET upload_status = 'deleting', updated_at = NOW()
+         WHERE v.id = $1
+           AND v.r2_deleted_at IS NULL
+           AND v.keep = FALSE
+           AND v.upload_status = 'uploaded'
+           AND EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = v.id)
+           AND NOT EXISTS (
+             SELECT 1 FROM platform_posts pp
+             WHERE pp.video_id = v.id
+               AND pp.status NOT IN ('published', 'draft_sent')
+           )
+           AND (
+             SELECT MAX(COALESCE(pp.published_at, pp.updated_at))
+             FROM platform_posts pp
+             WHERE pp.video_id = v.id
+           ) <= NOW() - ($2::text || ' days')::interval
+         RETURNING v.id, v.storage_key, v.cover_key`,
+        [candidate.id, String(days)]
+      );
+      if (claimed.rowCount === 0) continue;
+      const row = claimed.rows[0];
 
-        // Delete from Backblaze B2 FIRST; if this throws, transaction rolls back and retries next cycle
+      // Delete cover FIRST so a cover-delete error never leaves the main video deleted while row says 'uploaded'
+      let coverFailed = false;
+      if (row.cover_key) {
         try {
-          await deleteObject(row.storage_key);
+          await withB2Timeout(deleteObject(row.cover_key), `deleteObject(cover ${row.id})`);
         } catch (err) {
-          if (!isNotFoundError(err)) throw err;
-        }
-        if (row.cover_key) {
-          try {
-            await deleteObject(row.cover_key);
-          } catch (err) {
-            if (!isNotFoundError(err)) throw err;
+          if (!isNotFoundError(err)) {
+            coverFailed = true;
+            await recordLog(
+              "warn",
+              "cleanup",
+              `Cover delete failed for ${row.id}; restoring video status to retry next cycle: ${
+                err instanceof Error ? err.message : err
+              }`
+            ).catch(() => undefined);
           }
         }
-
-        await client.query(
-          `UPDATE videos
-           SET r2_deleted_at = NOW(), upload_status = 'deleted', updated_at = NOW()
-           WHERE id = $1`,
+      }
+      if (coverFailed) {
+        await query(
+          `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
           [row.id]
         );
-        return true;
-      });
+        continue;
+      }
 
-      if (!deleted) continue;
+      try {
+        await withB2Timeout(deleteObject(row.storage_key), `deleteObject(video ${row.id})`);
+      } catch (err) {
+        if (!isNotFoundError(err)) {
+          await query(
+            `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
+            [row.id]
+          );
+          throw err;
+        }
+      }
+
+      await query(
+        `UPDATE videos
+         SET r2_deleted_at = NOW(), upload_status = 'deleted', updated_at = NOW()
+         WHERE id = $1`,
+        [row.id]
+      );
       cleaned++;
-      await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${candidate.id}.`).catch(
+      await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${row.id}.`).catch(
         () => undefined
       );
     } catch (err) {

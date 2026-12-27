@@ -176,6 +176,13 @@ export function ComposePage({
         if (v.defaultCaption) setCommonCaption(v.defaultCaption);
         setFolderId(v.folderId ?? "");
         setKeepVideo(v.keep);
+        setAiAccountOverrides({});
+        if (v.coverUrl) {
+          setCoverPreviewUrl(v.coverUrl);
+        } else {
+          setCoverPreviewUrl(null);
+        }
+        setCoverKey(null);
         setProbe({
           durationSec: v.durationSec,
           width: v.width,
@@ -235,15 +242,16 @@ export function ComposePage({
 
   const [showReview, setShowReview] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const coverGenRef = useRef(0);
 
   useEffect(() => {
     if (!showReview) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setShowReview(false);
+      if (e.key === "Escape" && !publishing) setShowReview(false);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [showReview]);
+  }, [showReview, publishing]);
 
   const directPostAllowed = configStatus?.features.tiktokDirectPost ?? false;
 
@@ -376,7 +384,9 @@ export function ComposePage({
     if (localVideoUrl) URL.revokeObjectURL(localVideoUrl);
     const objectUrl = URL.createObjectURL(file);
     setLocalVideoUrl(objectUrl);
+    coverGenRef.current++;
     pendingCoverRef.current = null;
+    setAiAccountOverrides({});
     setCoverPreviewUrl(null);
     setCoverKey(null);
     setProbe(null);
@@ -508,22 +518,26 @@ export function ComposePage({
     previewUrl: string,
     contentType: string
   ) => {
+    const gen = ++coverGenRef.current;
     setCoverPreviewUrl(previewUrl);
     setUploadingCover(true);
     try {
       const { coverKey: key, uploadUrl } = await api.requestCoverUpload(targetVideoId, contentType);
+      if (coverGenRef.current !== gen) return;
       const putRes = await fetch(uploadUrl, {
         method: "PUT",
         headers: { "Content-Type": contentType },
         body: blob
       });
       if (!putRes.ok) throw new Error(`Cover upload failed (${putRes.status})`);
+      if (coverGenRef.current !== gen) return;
       setCoverKey(key);
       notify("Custom cover uploaded to Backblaze B2.", "success");
     } catch (err) {
+      if (coverGenRef.current !== gen) return;
       notify(err instanceof Error ? err.message : "Cover upload failed.", "error");
     } finally {
-      setUploadingCover(false);
+      if (coverGenRef.current === gen) setUploadingCover(false);
     }
   };
 
@@ -580,7 +594,9 @@ export function ComposePage({
     setPublishing(true);
     try {
       const targets: PublishTargetItem[] = readyAccounts.map((acc) => {
-        const effectiveAi = acc.defaultAiGenerated || aiGenerated;
+        const effectiveAi = Object.prototype.hasOwnProperty.call(aiAccountOverrides, acc.id)
+          ? aiAccountOverrides[acc.id]
+          : acc.defaultAiGenerated || aiGenerated;
         if (acc.platform === "youtube") {
           return {
             platform: "youtube",
@@ -666,6 +682,12 @@ export function ComposePage({
     instagram: selectedAccounts.some((a) => a.platform === "instagram"),
     facebook: selectedAccounts.some((a) => a.platform === "facebook"),
     tiktok: selectedAccounts.some((a) => a.platform === "tiktok")
+  };
+  const validEnabledMap: Record<Platform, boolean> = {
+    youtube: readyAccounts.some((a) => a.platform === "youtube"),
+    instagram: readyAccounts.some((a) => a.platform === "instagram"),
+    facebook: readyAccounts.some((a) => a.platform === "facebook"),
+    tiktok: readyAccounts.some((a) => a.platform === "tiktok")
   };
 
   return (
@@ -1017,17 +1039,22 @@ export function ComposePage({
                       reader.onload = () => void uploadCoverBlob(file, String(reader.result), file.type || "image/jpeg");
                       reader.readAsDataURL(file);
                     }}
-                    onClearCover={() => {
+                    onClearCover={async () => {
+                      if (uploadingCover || publishing) return;
+                      coverGenRef.current++;
                       pendingCoverRef.current = null;
+                      if (upload.videoId) {
+                        try {
+                          await api.clearCover(upload.videoId);
+                        } catch (err) {
+                          notify(err instanceof Error ? err.message : "Failed to remove saved cover.", "error");
+                          return;
+                        }
+                      }
                       setCoverPreviewUrl(null);
                       setCoverKey(null);
-                      if (upload.videoId) {
-                        void api.clearCover(upload.videoId).catch((err) => {
-                          notify(err instanceof Error ? err.message : "Failed to remove saved cover.", "error");
-                        });
-                      }
                     }}
-                    uploading={uploadingCover}
+                    uploading={uploadingCover || publishing}
                   />
 
                   <div className="grid gap-3 sm:grid-cols-2">
@@ -1258,15 +1285,99 @@ export function ComposePage({
 
               {activeTab === "tiktok" && (
                 <div className="space-y-4">
-                  <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3.5">
-                    <Inbox className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
-                    <div className="text-xs text-ink-secondary leading-relaxed">
-                      <strong className="text-ink">Draft Mode (default).</strong> Sends the video straight to your TikTok inbox using{" "}
-                      <code className="font-mono">video.upload</code>. When scheduled, the draft arrives at the set time and notifies you.
+                  {directPostAllowed ? (
+                    <div className="space-y-3 rounded-xl border border-border bg-surface-elevated p-3.5 text-xs">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="font-semibold text-ink">Publish mode</span>
+                        <select
+                          value={ttMeta.mode}
+                          onChange={(e) =>
+                            setTtOverride((p) => ({
+                              ...p,
+                              mode: e.target.value as TikTokMetadata["mode"]
+                            }))
+                          }
+                          className="studio-input py-1 px-2 text-xs w-44"
+                        >
+                          <option value="draft">Draft inbox (recommended)</option>
+                          <option value="direct">Direct Post</option>
+                        </select>
+                      </div>
+                      {ttMeta.mode === "direct" && (
+                        <div className="space-y-2.5 pt-2 border-t border-border">
+                          <div className="space-y-1">
+                            <label className="studio-label">Privacy level</label>
+                            <select
+                              value={ttMeta.privacyLevel}
+                              onChange={(e) =>
+                                setTtOverride((p) => ({
+                                  ...p,
+                                  privacyLevel: e.target.value as TikTokMetadata["privacyLevel"]
+                                }))
+                              }
+                              className="studio-input text-xs"
+                            >
+                              <option value="">Select privacy...</option>
+                              <option value="PUBLIC_TO_EVERYONE">Public to everyone</option>
+                              <option value="MUTUAL_FOLLOW_FRIENDS">Friends (mutual followers)</option>
+                              <option value="FOLLOWER_OF_CREATOR">Followers only</option>
+                              <option value="SELF_ONLY">Only me (private)</option>
+                            </select>
+                          </div>
+                          <div className="flex flex-wrap gap-4">
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(ttMeta.allowComment)}
+                                onChange={(e) => setTtOverride((p) => ({ ...p, allowComment: e.target.checked }))}
+                                className="accent-accent"
+                              />
+                              <span>Allow comments</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(ttMeta.allowDuet)}
+                                onChange={(e) => setTtOverride((p) => ({ ...p, allowDuet: e.target.checked }))}
+                                className="accent-accent"
+                              />
+                              <span>Allow duet</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(ttMeta.allowStitch)}
+                                onChange={(e) => setTtOverride((p) => ({ ...p, allowStitch: e.target.checked }))}
+                                className="accent-accent"
+                              />
+                              <span>Allow stitch</span>
+                            </label>
+                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                              <input
+                                type="checkbox"
+                                checked={Boolean(ttMeta.musicUsageConsent)}
+                                onChange={(e) => setTtOverride((p) => ({ ...p, musicUsageConsent: e.target.checked }))}
+                                className="accent-accent"
+                              />
+                              <span>Music usage confirmation</span>
+                            </label>
+                          </div>
+                        </div>
+                      )}
                     </div>
-                  </div>
+                  ) : (
+                    <div className="flex items-start gap-2.5 rounded-xl border border-sky-500/20 bg-sky-500/5 p-3.5">
+                      <Inbox className="mt-0.5 h-4 w-4 shrink-0 text-sky-400" />
+                      <div className="text-xs text-ink-secondary leading-relaxed">
+                        <strong className="text-ink">Draft Mode (default).</strong> Sends the video straight to your TikTok inbox using{" "}
+                        <code className="font-mono">video.upload</code>. When scheduled, the draft arrives at the set time and notifies you.
+                      </div>
+                    </div>
+                  )}
                   <div className="space-y-1.5">
-                    <label className="studio-label">Saved caption (for Copy Caption button)</label>
+                    <label className="studio-label">
+                      {ttMeta.mode === "direct" ? "Post caption" : "Saved caption (for Copy Caption button)"}
+                    </label>
                     <textarea
                       rows={3}
                       value={ttOverride.caption ?? composedCommonCaption}
@@ -1300,7 +1411,7 @@ export function ComposePage({
             }
             aiGenerated={aiGenerated}
             paidPromotion={paidPromotion}
-            enabledMap={enabledMap}
+            enabledMap={validEnabledMap}
             accountNames={accountNames}
           />
 
@@ -1325,8 +1436,13 @@ export function ComposePage({
               <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
                 {accounts.map((acc) => {
                   const checked = selectedAccountIds.includes(acc.id);
+                  const fbExpired =
+                    acc.platform === "facebook" &&
+                    acc.expiresAt !== null &&
+                    Date.parse(acc.expiresAt) <= Date.now();
+                  const acctReady = acc.status === "connected" && !fbExpired;
                   const isOk =
-                    acc.status === "connected" &&
+                    acctReady &&
                     (!validation || validation[acc.platform].compatible) &&
                     metaChecks[acc.platform].valid;
                   return (
@@ -1344,8 +1460,8 @@ export function ComposePage({
                         <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5 shrink-0" />
                         <span className="truncate font-medium text-ink">{acc.name}</span>
                       </span>
-                      <span className={`text-[10px] shrink-0 ${acc.status !== "connected" ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
-                        {acc.status !== "connected" ? "Reconnect" : isOk ? (acc.defaultAiGenerated ? "AI ON" : "Ready") : "Check"}
+                      <span className={`text-[10px] shrink-0 ${!acctReady ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
+                        {!acctReady ? "Reconnect" : isOk ? (acc.defaultAiGenerated ? "AI ON" : "Ready") : "Check"}
                       </span>
                     </label>
                   );
@@ -1462,7 +1578,9 @@ export function ComposePage({
                           <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">{ytMeta.privacyStatus}</span>
                         )}
                         {p === "tiktok" && (
-                          <span className="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-sky-400">DRAFT INBOX</span>
+                          <span className="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-sky-400">
+                            {ttMeta.mode === "direct" && directPostAllowed ? "DIRECT POST" : "DRAFT INBOX"}
+                          </span>
                         )}
                       </div>
                     </div>

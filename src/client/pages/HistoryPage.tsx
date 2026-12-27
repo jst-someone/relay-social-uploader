@@ -26,16 +26,19 @@ export function HistoryPage({
 }) {
   const { notify } = useToast();
   const [videos, setVideos] = useState<VideoDTO[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [limit, setLimit] = useState(100);
   const [loading, setLoading] = useState(true);
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [deletingId, setDeletingId] = useState<string | null>(null);
 
-  const load = async () => {
+  const load = async (targetLimit = limit) => {
     setLoading(true);
     try {
-      const res = await api.listVideos(100);
+      const res = await api.listVideos(targetLimit);
       setVideos(res.videos);
+      setHasMore(Boolean(res.hasMore));
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to load history.", "error");
     } finally {
@@ -44,7 +47,7 @@ export function HistoryPage({
   };
 
   useEffect(() => {
-    void load();
+    void load(100);
   }, []);
 
   const filtered = useMemo(() => {
@@ -103,7 +106,7 @@ export function HistoryPage({
           </p>
         </div>
         <div className="flex items-center gap-2">
-          <button type="button" onClick={load} className="studio-btn-secondary text-xs">
+          <button type="button" onClick={() => void load()} className="studio-btn-secondary text-xs">
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? "animate-spin" : ""}`} />
             Refresh
           </button>
@@ -256,6 +259,27 @@ export function HistoryPage({
               </div>
             </div>
           ))}
+          {hasMore && limit < 500 && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                disabled={loading}
+                onClick={() => {
+                  const next = Math.min(500, limit + 100);
+                  setLimit(next);
+                  void load(next);
+                }}
+                className="studio-btn-secondary text-xs"
+              >
+                Load more ({videos.length} shown)
+              </button>
+            </div>
+          )}
+          {hasMore && limit >= 500 && (
+            <p className="text-center text-xs text-ink-muted pt-1">
+              Showing the latest 500 videos.
+            </p>
+          )}
         </div>
       )}
     </div>

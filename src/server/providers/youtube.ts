@@ -75,7 +75,8 @@ export async function exchangeGoogleCode(
 
 export async function refreshGoogleToken(
   refreshToken: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal
 ): Promise<{ accessToken: string; refreshToken: string | null; expiresIn: number }> {
   const { res, text } = await fetchTextWithTimeout(
     "https://oauth2.googleapis.com/token",
@@ -87,21 +88,30 @@ export async function refreshGoogleToken(
         client_id: config.google.clientId,
         client_secret: config.google.clientSecret,
         grant_type: "refresh_token"
-      })
+      }),
+      signal
     },
     TOKEN_REFRESH_TIMEOUT_MS,
     fetchFn
   );
   if (!res.ok) throw classifyHttpError(res.status, text, "GOOGLE_REFRESH_FAILED");
   const data = safeJsonParse<{
-    access_token: string;
-    refresh_token?: string;
-    expires_in: number;
-  }>(text, { code: "GOOGLE_REFRESH_BAD_JSON", retryable: true });
+    access_token?: unknown;
+    refresh_token?: unknown;
+    expires_in?: unknown;
+  }>(text, { code: "GOOGLE_REFRESH_BAD_JSON", retryable: false });
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    throw new ProviderError({
+      code: "GOOGLE_REFRESH_INVALID_SHAPE",
+      message: "Google token refresh returned missing access_token.",
+      retryable: false
+    });
+  }
+  const expiresInNum = Number(data.expires_in);
   return {
     accessToken: data.access_token,
-    refreshToken: data.refresh_token ?? null,
-    expiresIn: data.expires_in ?? 3600
+    refreshToken: typeof data.refresh_token === "string" && data.refresh_token ? data.refresh_token : null,
+    expiresIn: Number.isFinite(expiresInNum) && expiresInNum > 0 ? expiresInNum : 3600
   };
 }
 
@@ -160,12 +170,36 @@ export async function revokeGoogleToken(
   ).catch(() => undefined);
 }
 
-async function readStreamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+const STREAM_READ_TIMEOUT_MS = 120_000;
+
+async function readStreamToBuffer(
+  stream: NodeJS.ReadableStream,
+  timeoutMs = STREAM_READ_TIMEOUT_MS
+): Promise<Buffer> {
+  let timer: NodeJS.Timeout | undefined;
+  const readPromise = (async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  })();
+  try {
+    return await Promise.race([
+      readPromise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          (stream as { destroy?: (err?: Error) => void }).destroy?.(
+            new Error("Storage range stream timed out.")
+          );
+          reject(new Error("Storage range stream timed out."));
+        }, timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return Buffer.concat(chunks);
 }
 
 function parseRangeHeaderEnd(rangeHeader: string | null): number | null {
@@ -224,7 +258,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
             "X-Upload-Content-Length": String(ctx.sizeBytes),
             "X-Upload-Content-Type": ctx.mimeType || "video/mp4"
           },
-          body: JSON.stringify(body)
+          body: JSON.stringify(body),
+          signal: ctx.signal
         },
         undefined,
         fetchFn
@@ -258,7 +293,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
             Authorization: `Bearer ${ctx.accessToken}`,
             "Content-Length": "0",
             "Content-Range": `bytes */${ctx.sizeBytes}`
-          }
+          },
+          signal: ctx.signal
         },
         undefined,
         fetchFn

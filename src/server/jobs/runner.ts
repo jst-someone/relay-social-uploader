@@ -14,6 +14,7 @@ import {
 } from "../tokens.js";
 import type { Platform, PostStatus } from "../../shared/types.js";
 import { ProviderError, type PostJobContext, type PublishOutcome } from "../providers/types.js";
+import { BodySizeExceededError } from "../http.js";
 import { publishToYouTube } from "../providers/youtube.js";
 import { publishToInstagram } from "../providers/instagram.js";
 import { publishToFacebook } from "../providers/facebook.js";
@@ -23,6 +24,23 @@ export const MAX_JOB_ATTEMPTS = 5;
 export const MAX_PROCESSING_POLLS = 120; // ~20 min at 10s poll intervals
 export const STALE_LOCK_MINUTES = 5;
 export const LOCK_HEARTBEAT_MS = 60_000;
+const STORAGE_OP_TIMEOUT_MS = 30_000;
+const MAX_HEARTBEAT_FAILURES = 3;
+
+async function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    return await Promise.race([
+      promise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`${label} timed out after ${timeoutMs}ms.`)), timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
 
 export function computeBackoffMs(attempts: number): number {
   const base = 15_000 * Math.pow(2, Math.max(0, attempts - 1));
@@ -90,9 +108,9 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
              pp.status IN ('queued', 'uploading', 'processing')
              OR (
                pp.status = 'scheduled'
-               AND pp.scheduled_for IS NOT NULL
                AND (
-                 (
+                 pp.scheduled_for IS NULL
+                 OR (
                    pp.remote_id IS NULL
                    AND pp.scheduled_for <= NOW() + interval '24 hours'
                    AND (
@@ -182,9 +200,11 @@ async function safeNotify(input: Parameters<typeof createNotification>[0]): Prom
 export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void> {
   const lockToken = job.lock_token;
   let lockLost = false;
+  let consecutiveHeartbeatFailures = 0;
   const lockAbort = new AbortController();
 
-  // Heartbeat refreshes locked_at while long uploads are active; stops itself & aborts in-flight work if lock was lost
+  // Heartbeat refreshes locked_at while long uploads are active; stops itself & aborts in-flight work
+  // if lock is lost OR if DB stays unreachable long enough to risk a 5-min stale-lock reclaim.
   const heartbeat = setInterval(() => {
     if (lockLost) return;
     void query(
@@ -192,12 +212,23 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       [job.id, lockToken]
     )
       .then((res) => {
+        consecutiveHeartbeatFailures = 0;
         if (res.rowCount === 0) {
           lockLost = true;
           lockAbort.abort(new Error("Job lock was lost to another worker."));
         }
       })
-      .catch(() => undefined);
+      .catch((err) => {
+        consecutiveHeartbeatFailures++;
+        console.warn(
+          `[runner] Heartbeat error (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}) for post ${job.id}:`,
+          err instanceof Error ? err.message : err
+        );
+        if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES) {
+          lockLost = true;
+          lockAbort.abort(new Error("Job lock heartbeat failed repeatedly; aborting to prevent duplicate publish."));
+        }
+      });
   }, LOCK_HEARTBEAT_MS);
   heartbeat.unref?.();
 
@@ -263,7 +294,9 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
   };
 
   try {
-    let { account, accessToken } = await getValidToken(job.social_account_id);
+    let { account, accessToken } = await getValidToken(job.social_account_id, {
+      signal: lockAbort.signal
+    });
 
     const buildCtx = (token: string): PostJobContext => ({
       postId: job.id,
@@ -283,7 +316,11 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       signal: lockAbort.signal,
       saveProgress,
       getRangeStream: async (start, endInclusive) => {
-        const { stream } = await getObjectRangeStream(job.storage_key, start, endInclusive);
+        const { stream } = await withTimeout(
+          getObjectRangeStream(job.storage_key, start, endInclusive),
+          STORAGE_OP_TIMEOUT_MS,
+          "Backblaze B2 range stream open"
+        );
         const onAbort = () => {
           (stream as { destroy?: (err?: Error) => void }).destroy?.(new Error("Job lock lost; aborting range stream."));
         };
@@ -302,7 +339,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         if (!job.cover_key) return null;
         try {
           const { headObject } = await import("../storage.js");
-          await headObject(job.cover_key);
+          await withTimeout(headObject(job.cover_key), STORAGE_OP_TIMEOUT_MS, "Cover headObject");
           return getPresignedGetUrl(job.cover_key, expiresInSec);
         } catch (err) {
           const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
@@ -315,7 +352,11 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       getCoverBuffer: async () => {
         if (!job.cover_key) return null;
         try {
-          return await getObjectBuffer(job.cover_key);
+          return await withTimeout(
+            getObjectBuffer(job.cover_key),
+            STORAGE_OP_TIMEOUT_MS,
+            "Cover download"
+          );
         } catch (err) {
           const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
           if (e?.name === "NoSuchKey" || e?.name === "NotFound" || e?.Code === "NoSuchKey" || e?.$metadata?.httpStatusCode === 404) {
@@ -330,16 +371,18 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
     try {
       outcome = await dispatchToProvider(job.platform, buildCtx(accessToken));
     } catch (firstErr) {
-      // If a long upload crossed token expiry mid-flight (401 or Meta code 190/needsReconnect), refresh once (deduped via staleAccessToken) and resume
+      // If a long upload crossed token expiry mid-flight (401 or Meta code 190/TikTok access_token_invalid), refresh once and resume
       if (
         firstErr instanceof ProviderError &&
         (firstErr.httpStatus === 401 || firstErr.needsReconnect) &&
-        job.platform !== "facebook"
+        job.platform !== "facebook" &&
+        !lockAbort.signal.aborted
       ) {
         const stale = accessToken;
         const refreshed = await getValidToken(job.social_account_id, {
           forceRefresh: true,
-          staleAccessToken: stale
+          staleAccessToken: stale,
+          signal: lockAbort.signal
         });
         account = refreshed.account;
         accessToken = refreshed.accessToken;
@@ -446,6 +489,8 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
 
     // Native provider scheduling: park at scheduled_for (or metadata publishAt/scheduledPublishTime) before checking live status
     let nextAttemptAt: string | null = null;
+    let resetPollCount = false;
+    let repairedScheduledFor: string | null = null;
     if (outcome.status === "scheduled") {
       const metaPublishIso =
         typeof job.metadata_json.publishAt === "string" && job.metadata_json.publishAt
@@ -459,13 +504,49 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         ? Date.parse(metaPublishIso)
         : NaN;
       if (Number.isFinite(rawTargetMs) && rawTargetMs > Date.now()) {
-        nextAttemptAt = new Date(rawTargetMs).toISOString();
+        const iso = new Date(rawTargetMs).toISOString();
+        nextAttemptAt = iso;
+        if (!job.scheduled_for) repairedScheduledFor = iso;
+        if (job.status !== "scheduled") resetPollCount = true;
       } else if (!Number.isFinite(rawTargetMs)) {
-        // Unknown scheduled time — park +15 min instead of rapid 2-min reparks
-        nextAttemptAt = new Date(Date.now() + 15 * 60_000).toISOString();
+        // Both scheduled_for and metadata publish time are missing: surface needs_check instead of parking forever
+        const res = await query(
+          `UPDATE platform_posts
+           SET status = 'needs_check',
+               remote_id = COALESCE($3, remote_id),
+               published_url = COALESCE($4, published_url),
+               error_code = 'MISSING_SCHEDULE_TIME',
+               error_message = $5,
+               next_attempt_at = NULL,
+               locked_at = NULL,
+               lock_token = NULL,
+               updated_at = NOW()
+           WHERE id = $1 AND lock_token = $2`,
+          [
+            job.id,
+            lockToken,
+            outcome.remoteId ?? null,
+            outcome.publishedUrl ?? null,
+            `Post is marked scheduled on ${job.platform}, but no scheduled publish time is saved locally. Check the post in ${job.platform}.`
+          ]
+        );
+        if (!res.rowCount) {
+          lockLost = true;
+          await safeRecordLog("warn", "runner", `Lost lock writing MISSING_SCHEDULE_TIME for post ${job.id}.`);
+          return;
+        }
+        await safeNotify({
+          kind: "needs_check",
+          title: `Missing schedule time on ${job.platform}`,
+          message: `"${job.video_title}" needs manual confirmation because its scheduled time is missing.`,
+          videoId: job.video_id
+        });
+        return;
       } else {
-        // Past publishAt but provider hasn't flipped yet — cap propagation retries via poll_count
-        const nextPollCount = job.poll_count + 1;
+        // Past publishAt but provider hasn't flipped yet — use dedicated scheduled counter
+        // (reset poll_count when entering scheduled from processing)
+        const baseCount = job.status === "scheduled" ? job.poll_count : 0;
+        const nextPollCount = baseCount + 1;
         if (nextPollCount >= 10) {
           const timeoutRes = await query(
             `UPDATE platform_posts
@@ -502,6 +583,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         const reparkRes = await query(
           `UPDATE platform_posts
            SET status = 'scheduled',
+               scheduled_for = COALESCE(scheduled_for, $10),
                remote_id = COALESCE($3, remote_id),
                published_url = COALESCE($4, published_url),
                actual_privacy = COALESCE($5, actual_privacy),
@@ -522,7 +604,8 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
             outcome.actualProcessingStatus ?? null,
             outcome.aiLabelVerified ?? null,
             nextPollCount,
-            nextAttemptAt
+            nextAttemptAt,
+            new Date(rawTargetMs).toISOString()
           ]
         );
         if (!reparkRes.rowCount) {
@@ -547,6 +630,8 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
            error_code = NULL,
            error_message = NULL,
            next_attempt_at = $9,
+           poll_count = CASE WHEN $11 THEN 0 ELSE poll_count END,
+           scheduled_for = COALESCE($12, scheduled_for),
            locked_at = NULL,
            lock_token = NULL,
            published_at = CASE WHEN $10 THEN COALESCE(published_at, NOW()) ELSE published_at END,
@@ -562,7 +647,9 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         outcome.actualProcessingStatus ?? null,
         outcome.aiLabelVerified ?? null,
         nextAttemptAt,
-        isTerminalSuccess
+        isTerminalSuccess,
+        resetPollCount,
+        repairedScheduledFor
       ]
     );
 
@@ -604,7 +691,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       });
     }
   } catch (err) {
-    if (err instanceof ProviderError && err.code === "LOCK_LOST") {
+    if (lockAbort.signal.aborted || (err instanceof ProviderError && err.code === "LOCK_LOST")) {
       await safeRecordLog("warn", "runner", `Aborted stale worker write for post ${job.id}.`);
       return;
     }
@@ -636,6 +723,12 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       const pErr =
         err instanceof ProviderError
           ? err
+          : err instanceof BodySizeExceededError
+          ? new ProviderError({
+              code: "UPSTREAM_BODY_TOO_LARGE",
+              message: err.message,
+              retryable: true
+            })
           : new ProviderError({
               code: isTransientNetworkError(err) ? "NETWORK_ERROR" : "UNEXPECTED_ERROR",
               message: err instanceof Error ? err.message : String(err),

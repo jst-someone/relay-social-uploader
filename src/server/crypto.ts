@@ -73,6 +73,10 @@ export function decryptToken(payload: string, rawKey: string, aad?: string): str
   throw lastErr instanceof Error ? lastErr : new Error("Invalid encrypted token.");
 }
 
+export function keyFingerprint(rawKey: string): string {
+  return sha256Hex(rawKey.trim()).slice(0, 8);
+}
+
 export function sha256Hex(value: string): string {
   return crypto.createHash("sha256").update(value, "utf8").digest("hex");
 }

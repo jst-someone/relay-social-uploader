@@ -16,6 +16,18 @@ function sumNullable(values: Array<number | null>): number | null {
 analyticsRouter.get("/summary", async (req, res) => {
   const period = req.query.period === "monthly" ? "monthly" : "weekly";
   const days = period === "monthly" ? 30 : 7;
+  const settingsRes = await query<{ value_json: { timezone?: string } }>(
+    `SELECT value_json FROM app_settings WHERE key = 'general'`
+  );
+  const { isValidTimeZone } = await import("../scheduler.js");
+  const tzRaw = settingsRes.rows[0]?.value_json?.timezone || "Asia/Kolkata";
+  const tz = isValidTimeZone(tzRaw) ? tzRaw : "Asia/Kolkata";
+  const todayLocal = new Intl.DateTimeFormat("en-CA", {
+    timeZone: tz,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit"
+  }).format(new Date());
 
   // Latest account snapshot per account
   const accSnaps = await query<{
@@ -30,7 +42,7 @@ analyticsRouter.get("/summary", async (req, res) => {
      ORDER BY social_account_id, snapshot_date DESC`
   );
 
-  // Latest per-post snapshot in period
+  // Latest per-post snapshot in period (anchored to configured app timezone)
   const postSnaps = await query<{
     post_id: string;
     video_id: string;
@@ -58,9 +70,9 @@ analyticsRouter.get("/summary", async (req, res) => {
      JOIN platform_posts pp ON pp.id = s.platform_post_id
      JOIN videos v ON v.id = pp.video_id
      WHERE s.platform_post_id IS NOT NULL
-       AND s.snapshot_date >= CURRENT_DATE - ($1::int)
+       AND s.snapshot_date >= $2::date - ($1::int)
      ORDER BY s.platform_post_id, s.snapshot_date DESC`,
-    [days]
+    [days, todayLocal]
   );
 
   const seriesRes = await query<{
@@ -73,10 +85,10 @@ analyticsRouter.get("/summary", async (req, res) => {
             SUM(likes)::text AS likes
      FROM analytics_snapshots
      WHERE platform_post_id IS NOT NULL
-       AND snapshot_date >= CURRENT_DATE - ($1::int)
+       AND snapshot_date >= $2::date - ($1::int)
      GROUP BY snapshot_date
      ORDER BY snapshot_date ASC`,
-    [days]
+    [days, todayLocal]
   );
 
   const postCountRes = await query<{ platform: Platform; cnt: string }>(

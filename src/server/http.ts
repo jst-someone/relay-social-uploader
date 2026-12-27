@@ -33,6 +33,15 @@ function createTimeoutController(
   };
 }
 
+export class BodySizeExceededError extends Error {
+  readonly maxBytes: number;
+  constructor(maxBytes: number) {
+    super(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+    this.name = "BodySizeExceededError";
+    this.maxBytes = maxBytes;
+  }
+}
+
 /**
  * Reads a Response body as UTF-8 text while enforcing a maximum byte cap so
  * oversized upstream payloads cannot exhaust server memory.
@@ -40,12 +49,13 @@ function createTimeoutController(
 async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
   const contentLen = Number(res.headers?.get?.("content-length") ?? "0");
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
-    throw new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+    await res.body?.cancel?.().catch(() => undefined);
+    throw new BodySizeExceededError(maxBytes);
   }
   if (!res.body || typeof res.body.getReader !== "function") {
     const text = await res.text();
     if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+      throw new BodySizeExceededError(maxBytes);
     }
     return text;
   }
@@ -61,7 +71,7 @@ async function readResponseTextCapped(res: Response, maxBytes: number): Promise<
         total += value.byteLength;
         if (total > maxBytes) {
           await reader.cancel().catch(() => undefined);
-          throw new Error(`Response body exceeded maximum allowed size (${maxBytes} bytes).`);
+          throw new BodySizeExceededError(maxBytes);
         }
         chunks.push(value);
       }

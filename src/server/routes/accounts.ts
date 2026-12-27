@@ -97,22 +97,81 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
   const id = String(req.params.id);
   const force = req.query.force === "1";
 
-  const { withTransaction } = await import("../db.js");
-  const outcome = await withTransaction(async (client) => {
-    const existing = await client.query<{
-      id: string;
-      platform: string;
-      access_token_enc: string;
-      refresh_token_enc: string | null;
-    }>(
-      `SELECT id, platform, access_token_enc, refresh_token_enc
-       FROM social_accounts WHERE id = $1 FOR UPDATE`,
+  const preCheck = await query<{
+    id: string;
+    platform: string;
+    access_token_enc: string;
+    refresh_token_enc: string | null;
+  }>(`SELECT id, platform, access_token_enc, refresh_token_enc FROM social_accounts WHERE id = $1`, [id]);
+
+  if (preCheck.rowCount === 0) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+  if (!force) {
+    const active = await query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+       FROM platform_posts
+       WHERE social_account_id = $1
+         AND locked_at IS NOT NULL
+         AND locked_at >= NOW() - interval '5 minutes'`,
       [id]
     );
-
-    if (existing.rowCount === 0) {
-      return { status: "not_found" as const };
+    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+      res.status(409).json({
+        error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
+      });
+      return;
     }
+  }
+
+  // Attempt remote revocation BEFORE deleting local credentials
+  const preRow = preCheck.rows[0];
+  let revokeWarning: string | undefined;
+  if (preRow.platform === "youtube") {
+    try {
+      const tokenToRevoke = preRow.refresh_token_enc
+        ? decryptToken(preRow.refresh_token_enc, config.tokenEncKey)
+        : decryptToken(preRow.access_token_enc, config.tokenEncKey);
+      await revokeGoogleToken(tokenToRevoke);
+    } catch (err) {
+      revokeWarning = "Google token revocation failed — revoke access manually in your Google Account if needed.";
+      console.warn("[accounts] Google revoke warning:", err instanceof Error ? err.message : err);
+    }
+  } else if (preRow.platform === "tiktok") {
+    try {
+      const { fetchTextWithTimeout } = await import("../http.js");
+      const token = decryptToken(preRow.access_token_enc, config.tokenEncKey);
+      const { res: revRes, text: revText } = await fetchTextWithTimeout(
+        "https://open.tiktokapis.com/v2/oauth/revoke/",
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/x-www-form-urlencoded" },
+          body: new URLSearchParams({
+            client_key: config.tiktok.clientKey,
+            client_secret: config.tiktok.clientSecret,
+            token
+          })
+        },
+        15_000
+      );
+      if (!revRes.ok) {
+        revokeWarning = `TikTok revoke returned HTTP ${revRes.status}.`;
+        console.warn(`[accounts] TikTok revoke returned ${revRes.status}: ${revText.slice(0, 200)}`);
+      }
+    } catch (err) {
+      revokeWarning = "TikTok token revocation failed — revoke access in TikTok Security settings if needed.";
+      console.warn("[accounts] TikTok revoke warning:", err instanceof Error ? err.message : err);
+    }
+  }
+
+  const { withTransaction } = await import("../db.js");
+  const outcome = await withTransaction(async (client) => {
+    const existing = await client.query<{ id: string }>(
+      `SELECT id FROM social_accounts WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (existing.rowCount === 0) return { status: "not_found" as const };
 
     if (!force) {
       const active = await client.query<{ cnt: string }>(
@@ -128,8 +187,6 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       }
     }
 
-    const row = existing.rows[0];
-    // Remove dangling references from automation_rules before deleting the account
     await client.query(
       `UPDATE automation_rules
        SET account_ids = array_remove(account_ids, $1::uuid), updated_at = NOW()
@@ -137,7 +194,7 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       [id]
     );
     await client.query(`DELETE FROM social_accounts WHERE id = $1`, [id]);
-    return { status: "deleted" as const, row };
+    return { status: "deleted" as const };
   });
 
   if (outcome.status === "not_found") {
@@ -151,40 +208,5 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
     return;
   }
 
-  const row = outcome.row;
-  if (row.platform === "youtube") {
-    try {
-      const tokenToRevoke = row.refresh_token_enc
-        ? decryptToken(row.refresh_token_enc, config.tokenEncKey)
-        : decryptToken(row.access_token_enc, config.tokenEncKey);
-      await revokeGoogleToken(tokenToRevoke);
-    } catch {
-      // Proceed even if remote revocation fails
-    }
-  } else if (row.platform === "tiktok") {
-    try {
-      const { fetchTextWithTimeout } = await import("../http.js");
-      const token = decryptToken(row.access_token_enc, config.tokenEncKey);
-      const { res: revRes, text: revText } = await fetchTextWithTimeout(
-        "https://open.tiktokapis.com/v2/oauth/revoke/",
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/x-www-form-urlencoded" },
-          body: new URLSearchParams({
-            client_key: config.tiktok.clientKey,
-            client_secret: config.tiktok.clientSecret,
-            token
-          })
-        },
-        15_000
-      );
-      if (!revRes.ok) {
-        console.warn(`[accounts] TikTok revoke returned ${revRes.status}: ${revText.slice(0, 200)}`);
-      }
-    } catch (err) {
-      console.warn("[accounts] TikTok revoke warning:", err instanceof Error ? err.message : err);
-    }
-  }
-
-  res.json({ ok: true });
+  res.json({ ok: true, ...(revokeWarning ? { warning: revokeWarning } : {}) });
 });

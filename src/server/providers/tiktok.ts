@@ -92,7 +92,8 @@ export async function exchangeTikTokCode(
 
 export async function refreshTikTokToken(
   refreshToken: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal
 ): Promise<{
   accessToken: string;
   refreshToken: string;
@@ -109,20 +110,21 @@ export async function refreshTikTokToken(
         client_secret: config.tiktok.clientSecret,
         grant_type: "refresh_token",
         refresh_token: refreshToken
-      })
+      }),
+      signal
     },
     TOKEN_TIMEOUT_MS,
     fetchFn
   );
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_REFRESH_FAILED");
   const data = safeJsonParse<{
-    access_token: string;
-    refresh_token: string;
-    expires_in: number;
-    refresh_expires_in: number;
+    access_token?: unknown;
+    refresh_token?: unknown;
+    expires_in?: unknown;
+    refresh_expires_in?: unknown;
     error?: string;
     error_description?: string;
-  }>(text, { code: "TIKTOK_REFRESH_BAD_JSON", retryable: true });
+  }>(text, { code: "TIKTOK_REFRESH_BAD_JSON", retryable: false });
   if (data.error) {
     throw new ProviderError({
       code: data.error,
@@ -130,11 +132,25 @@ export async function refreshTikTokToken(
       needsReconnect: true
     });
   }
+  if (
+    typeof data.access_token !== "string" ||
+    !data.access_token ||
+    typeof data.refresh_token !== "string" ||
+    !data.refresh_token
+  ) {
+    throw new ProviderError({
+      code: "TIKTOK_REFRESH_INVALID_SHAPE",
+      message: "TikTok token refresh returned missing access_token or refresh_token.",
+      retryable: false
+    });
+  }
+  const expNum = Number(data.expires_in);
+  const refExpNum = Number(data.refresh_expires_in);
   return {
     accessToken: data.access_token,
     refreshToken: data.refresh_token,
-    expiresIn: data.expires_in ?? 86_400,
-    refreshExpiresIn: data.refresh_expires_in ?? 365 * 86_400
+    expiresIn: Number.isFinite(expNum) && expNum > 0 ? expNum : 86_400,
+    refreshExpiresIn: Number.isFinite(refExpNum) && refExpNum > 0 ? refExpNum : 365 * 86_400
   };
 }
 
@@ -228,12 +244,36 @@ export async function queryTikTokCreatorInfo(
   };
 }
 
-async function readStreamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+const STREAM_READ_TIMEOUT_MS = 120_000;
+
+async function readStreamToBuffer(
+  stream: NodeJS.ReadableStream,
+  timeoutMs = STREAM_READ_TIMEOUT_MS
+): Promise<Buffer> {
+  let timer: NodeJS.Timeout | undefined;
+  const readPromise = (async () => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of stream) {
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    return Buffer.concat(chunks);
+  })();
+  try {
+    return await Promise.race([
+      readPromise,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          (stream as { destroy?: (err?: Error) => void }).destroy?.(
+            new Error("Storage range stream timed out.")
+          );
+          reject(new Error("Storage range stream timed out."));
+        }, timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
   }
-  return Buffer.concat(chunks);
 }
 
 export function computeTikTokChunks(sizeBytes: number): { chunkSize: number; totalChunkCount: number } {
@@ -303,7 +343,8 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
           Authorization: `Bearer ${ctx.accessToken}`,
           "Content-Type": "application/json; charset=UTF-8"
         },
-        body: JSON.stringify(body)
+        body: JSON.stringify(body),
+        signal: ctx.signal
       },
       undefined,
       fetchFn
@@ -311,23 +352,24 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
     if (!initRes.ok) throw classifyHttpError(initRes.status, initText, "TIKTOK_INIT_FAILED");
 
     const initData = safeJsonParse<{
-      data?: { publish_id?: string; upload_url?: string };
+      data?: { publish_id?: unknown; upload_url?: unknown };
       error?: { code?: string; message?: string };
-    }>(initText, { code: "TIKTOK_INIT_BAD_JSON", retryable: true });
+    }>(initText, { code: "TIKTOK_INIT_BAD_JSON", needsCheck: true });
     if (initData.error?.code && initData.error.code !== "ok") {
       throw new ProviderError({
         code: initData.error.code,
         message: initData.error.message || initData.error.code,
-        retryable: initData.error.code === "rate_limit_exceeded"
+        retryable: initData.error.code === "rate_limit_exceeded",
+        needsReconnect: initData.error.code === "access_token_invalid"
       });
     }
-    publishId = initData.data?.publish_id ?? null;
-    uploadUrl = initData.data?.upload_url ?? null;
+    publishId = typeof initData.data?.publish_id === "string" && initData.data.publish_id ? initData.data.publish_id : null;
+    uploadUrl = typeof initData.data?.upload_url === "string" && initData.data.upload_url ? initData.data.upload_url : null;
     if (!publishId || !uploadUrl) {
       throw new ProviderError({
         code: "TIKTOK_MISSING_UPLOAD_URL",
-        message: "TikTok did not return publish_id/upload_url.",
-        retryable: true
+        message: "TikTok did not return valid publish_id/upload_url.",
+        needsCheck: true
       });
     }
     offset = 0;

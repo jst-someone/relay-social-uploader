@@ -181,7 +181,7 @@ settingsRouter.post("/restore", async (req, res) => {
         restored.skippedInvalidSlots++;
         continue;
       }
-      await client.query(
+      const ins = await client.query(
         `INSERT INTO schedule_slots (label, day_of_week, time_of_day, timezone, platforms, enabled)
          SELECT $1, $2, $3, $4, $5::text[], $6
          WHERE NOT EXISTS (
@@ -190,7 +190,7 @@ settingsRouter.post("/restore", async (req, res) => {
          )`,
         [s.label ?? null, s.day_of_week ?? null, s.time_of_day, tz, s.platforms ?? ["youtube", "instagram", "facebook", "tiktok"], s.enabled !== false]
       );
-      restored.scheduleSlots++;
+      if (ins.rowCount) restored.scheduleSlots += ins.rowCount;
     }
   });
 

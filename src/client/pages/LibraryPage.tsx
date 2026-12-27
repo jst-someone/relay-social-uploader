@@ -31,6 +31,8 @@ export function LibraryPage({
 
   const [folders, setFolders] = useState<FolderDTO[]>([]);
   const [videos, setVideos] = useState<VideoDTO[]>([]);
+  const [hasMore, setHasMore] = useState(false);
+  const [limit, setLimit] = useState(200);
   const [storage, setStorage] = useState<{
     usedBytes: number;
     keptBytes: number;
@@ -46,23 +48,24 @@ export function LibraryPage({
   const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string }>>([]);
   const [loading, setLoading] = useState(true);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (targetLimit = limit) => {
     setLoading(true);
     try {
       const [fRes, vRes, sRes] = await Promise.all([
         api.listFolders(),
-        api.listVideos(200),
+        api.listVideos(targetLimit),
         api.getStorageStats()
       ]);
       setFolders(fRes.folders);
       setVideos(vRes.videos);
+      setHasMore(Boolean(vRes.hasMore));
       setStorage(sRes);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to load media library.", "error");
     } finally {
       setLoading(false);
     }
-  }, [notify]);
+  }, [notify, limit]);
 
   useEffect(() => {
     void load();
@@ -310,7 +313,7 @@ export function LibraryPage({
                     if (selectedFolder === f.id) setSelectedFolder("all");
                     await load();
                   }}
-                  className="inline-flex opacity-100 lg:opacity-0 lg:group-hover:opacity-100 p-1 text-ink-muted hover:text-rose-400 shrink-0"
+                  className="inline-flex opacity-100 lg:opacity-0 lg:group-hover:opacity-100 lg:group-focus-within:opacity-100 focus:opacity-100 p-1 text-ink-muted hover:text-rose-400 shrink-0"
                   aria-label={`Delete folder ${f.name}`}
                   title="Delete folder"
                 >
@@ -470,6 +473,21 @@ export function LibraryPage({
                   </div>
                 );
               })}
+            </div>
+          )}
+          {!loading && hasMore && limit < 500 && (
+            <div className="flex justify-center pt-2">
+              <button
+                type="button"
+                onClick={() => {
+                  const next = Math.min(500, limit + 100);
+                  setLimit(next);
+                  void load(next);
+                }}
+                className="studio-btn-secondary text-xs"
+              >
+                Load more ({videos.length} loaded)
+              </button>
             </div>
           )}
         </div>

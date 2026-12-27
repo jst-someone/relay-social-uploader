@@ -112,11 +112,11 @@ function parseRetryAfterMs(headerVal: string | null): number | null {
   const trimmed = headerVal.trim();
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(5_000, Math.max(500, Math.round(seconds * 1000)));
+    return Math.min(10_000, Math.max(500, Math.round(seconds * 1000)));
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.min(5_000, Math.max(500, dateMs - Date.now()));
+    return Math.min(10_000, Math.max(500, dateMs - Date.now()));
   }
   return null;
 }
@@ -135,22 +135,28 @@ async function fetchLlmWithRetry(
   init: RequestInit,
   fetchFn: typeof fetch
 ): Promise<{ res: Response; textBody: string }> {
-  let retryDelayMs = 800;
-  try {
-    const first = await fetchLlmOnce(url, init, fetchFn);
-    if (first.res.status !== 429 && first.res.status < 500) {
-      return first;
+  const maxAttempts = 3;
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    let retryDelayMs = 800 * attempt;
+    try {
+      const result = await fetchLlmOnce(url, init, fetchFn);
+      if ((result.res.status !== 429 && result.res.status < 500) || attempt === maxAttempts) {
+        return result;
+      }
+      retryDelayMs = parseRetryAfterMs(result.res.headers?.get?.("retry-after") ?? null) ?? retryDelayMs;
+    } catch (err) {
+      const msg = err instanceof Error ? err.message.toLowerCase() : "";
+      const transient =
+        msg.includes("timed out") ||
+        msg.includes("abort") ||
+        msg.includes("fetch failed") ||
+        msg.includes("econnreset");
+      if (!transient || attempt === maxAttempts) {
+        throw err;
+      }
     }
-    if (first.res.status === 429) {
-      retryDelayMs = parseRetryAfterMs(first.res.headers.get("retry-after")) ?? retryDelayMs;
-    }
-  } catch (err) {
-    const msg = err instanceof Error ? err.message.toLowerCase() : "";
-    if (!msg.includes("timed out") && !msg.includes("abort") && !msg.includes("fetch failed") && !msg.includes("econnreset")) {
-      throw err;
-    }
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   }
-  await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   return fetchLlmOnce(url, init, fetchFn);
 }
 

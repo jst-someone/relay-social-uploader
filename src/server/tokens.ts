@@ -84,6 +84,12 @@ function advisoryLockKeyForAccount(accountId: string): [number, number] {
   return [h1, h2];
 }
 
+function safeExpiresInMs(raw: unknown, fallbackSeconds: number): number {
+  const n = Number(raw);
+  const secs = Number.isFinite(n) && n > 0 ? Math.min(n, 365 * 86_400 * 5) : fallbackSeconds;
+  return secs * 1000;
+}
+
 /**
  * Returns a valid decrypted access token for an account.
  * - Uses pg_advisory_xact_lock during refresh so rotating tokens (TikTok) never race.
@@ -94,7 +100,7 @@ function advisoryLockKeyForAccount(accountId: string): [number, number] {
  */
 export async function getValidToken(
   accountId: string,
-  options: { forceRefresh?: boolean; staleAccessToken?: string } = {}
+  options: { forceRefresh?: boolean; staleAccessToken?: string; signal?: AbortSignal } = {}
 ): Promise<{
   account: SocialAccountRow;
   accessToken: string;
@@ -122,8 +128,14 @@ export async function getValidToken(
     isNearExpiry || (Boolean(options.forceRefresh) && initialAccount.platform !== "facebook");
 
   if (!shouldRefresh) {
-    const currentAccess = decryptToken(initialAccount.access_token_enc, config.tokenEncKey);
-    return { account: initialAccount, accessToken: currentAccess };
+    try {
+      const currentAccess = decryptToken(initialAccount.access_token_enc, config.tokenEncKey);
+      return { account: initialAccount, accessToken: currentAccess };
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : "Stored token could not be decrypted.";
+      await markAccountNeedsReconnect(initialAccount.id, msg).catch(() => undefined);
+      throw new NeedsReconnectError(initialAccount.platform, msg);
+    }
   }
 
   const [lockA, lockB] = advisoryLockKeyForAccount(accountId);
@@ -179,12 +191,12 @@ export async function getValidToken(
           throw new NeedsReconnectError("youtube", "Missing Google refresh token. Reconnect YouTube.");
         }
         const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
-        const refreshed = await refreshGoogleToken(refreshToken);
+        const refreshed = await refreshGoogleToken(refreshToken, fetch, options.signal);
         const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
         const newRefreshEnc = refreshed.refreshToken
           ? encryptToken(refreshed.refreshToken, config.tokenEncKey)
           : account.refresh_token_enc;
-        const newExpiresAt = new Date(Date.now() + refreshed.expiresIn * 1000);
+        const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 3600));
 
         const updated = await client.query<SocialAccountRow>(
           `UPDATE social_accounts
@@ -206,9 +218,9 @@ export async function getValidToken(
       }
 
       if (account.platform === "instagram") {
-        const refreshed = await refreshInstagramLongLivedToken(currentAccess);
+        const refreshed = await refreshInstagramLongLivedToken(currentAccess, fetch, options.signal);
         const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
-        const newExpiresAt = new Date(Date.now() + refreshed.expiresIn * 1000);
+        const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 60 * 86_400));
 
         const updated = await client.query<SocialAccountRow>(
           `UPDATE social_accounts
@@ -233,11 +245,13 @@ export async function getValidToken(
           throw new NeedsReconnectError("tiktok", "Missing TikTok refresh token. Reconnect TikTok.");
         }
         const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
-        const refreshed = await refreshTikTokToken(refreshToken);
+        const refreshed = await refreshTikTokToken(refreshToken, fetch, options.signal);
         const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
         const newRefreshEnc = encryptToken(refreshed.refreshToken, config.tokenEncKey);
-        const newExpiresAt = new Date(Date.now() + refreshed.expiresIn * 1000);
-        const newRefreshExpiresAt = new Date(Date.now() + refreshed.refreshExpiresIn * 1000);
+        const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 86_400));
+        const newRefreshExpiresAt = new Date(
+          Date.now() + safeExpiresInMs(refreshed.refreshExpiresIn, 365 * 86_400)
+        );
 
         const updated = await client.query<SocialAccountRow>(
           `UPDATE social_accounts
@@ -270,6 +284,13 @@ export async function getValidToken(
   } catch (err) {
     if (accountDeleted) {
       throw err;
+    }
+    if (options.signal?.aborted) {
+      throw new ProviderError({
+        code: "LOCK_LOST",
+        message: "Job lock lost during token refresh.",
+        retryable: false
+      });
     }
     const message = err instanceof Error ? err.message : "Token refresh failed.";
     const classification = classifyRefreshFailure(err);

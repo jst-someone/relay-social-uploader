@@ -63,20 +63,44 @@ export async function probeVideoUrl(
     const proc = spawn(ffprobePath, args, { stdio: ["ignore", "pipe", "pipe"] });
     const chunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
+    let stdoutBytes = 0;
+    let stderrBytes = 0;
+    const MAX_STDOUT_BYTES = 2 * 1024 * 1024;
+    const MAX_STDERR_BYTES = 64 * 1024;
+    let killed = false;
 
     const timer = setTimeout(() => {
+      killed = true;
       proc.kill("SIGKILL");
       reject(new Error("ffprobe timed out after 30 seconds."));
     }, 30_000);
 
-    proc.stdout.on("data", (d: Buffer) => chunks.push(d));
-    proc.stderr.on("data", (d: Buffer) => errChunks.push(d));
+    proc.stdout.on("data", (d: Buffer) => {
+      stdoutBytes += d.byteLength;
+      if (stdoutBytes > MAX_STDOUT_BYTES) {
+        if (!killed) {
+          killed = true;
+          clearTimeout(timer);
+          proc.kill("SIGKILL");
+          reject(new Error("ffprobe output exceeded size limit."));
+        }
+        return;
+      }
+      chunks.push(d);
+    });
+    proc.stderr.on("data", (d: Buffer) => {
+      if (stderrBytes < MAX_STDERR_BYTES) {
+        errChunks.push(d.subarray(0, MAX_STDERR_BYTES - stderrBytes));
+        stderrBytes += d.byteLength;
+      }
+    });
     proc.on("error", (err) => {
       clearTimeout(timer);
-      reject(err);
+      if (!killed) reject(err);
     });
     proc.on("close", (code) => {
       clearTimeout(timer);
+      if (killed) return;
       if (code !== 0) {
         const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
         reject(new Error(stderrText || `ffprobe exited with code ${code}`));
@@ -87,16 +111,31 @@ export async function probeVideoUrl(
   });
 
   const parsed = JSON.parse(stdout) as FfprobeOutput;
-  const videoStream = parsed.streams?.find((s) => s.codec_type === "video");
+  const videoStream = parsed.streams?.find((s) => s.codec_type === "video") as
+    | (FfprobeStream & {
+        tags?: { rotate?: string };
+        side_data_list?: Array<{ rotation?: number }>;
+      })
+    | undefined;
   const audioStream = parsed.streams?.find((s) => s.codec_type === "audio");
 
   const durationRaw = parsed.format?.duration ?? videoStream?.duration;
   const durationSec = durationRaw ? Number(Number(durationRaw).toFixed(3)) : null;
 
+  let width = videoStream?.width ?? null;
+  let height = videoStream?.height ?? null;
+  const rotateRaw =
+    videoStream?.tags?.rotate ??
+    videoStream?.side_data_list?.find((d) => typeof d.rotation === "number")?.rotation;
+  const rotateDeg = rotateRaw != null ? Math.abs(Number(rotateRaw)) % 180 : 0;
+  if (width && height && rotateDeg === 90) {
+    [width, height] = [height, width];
+  }
+
   return {
     durationSec: durationSec && Number.isFinite(durationSec) ? durationSec : null,
-    width: videoStream?.width ?? null,
-    height: videoStream?.height ?? null,
+    width,
+    height,
     fps: parseFps(videoStream?.avg_frame_rate) ?? parseFps(videoStream?.r_frame_rate),
     videoCodec: videoStream?.codec_name ?? null,
     audioCodec: audioStream?.codec_name ?? null,

@@ -48,65 +48,83 @@ export async function exchangeInstagramCode(
   );
   if (!shortRes.ok) throw classifyHttpError(shortRes.status, shortText, "IG_TOKEN_EXCHANGE_FAILED");
 
-  const shortData = safeJsonParse<{ access_token: string; user_id: string | number }>(shortText, {
+  const shortData = safeJsonParse<{ access_token?: unknown; user_id?: unknown }>(shortText, {
     code: "IG_TOKEN_BAD_JSON",
     retryable: true
   });
+  if (typeof shortData.access_token !== "string" || !shortData.access_token || shortData.user_id == null) {
+    throw new ProviderError({
+      code: "IG_TOKEN_INVALID_SHAPE",
+      message: "Instagram token exchange returned missing access_token or user_id."
+    });
+  }
 
   // Step 2: Exchange short-lived token for long-lived (~60 day) token
+  // Per Meta Instagram Login docs, ig_exchange_token uses GET with query parameters
+  // (logger redacts client_secret and access_token before recording).
   const longUrl = new URL("https://graph.instagram.com/access_token");
   longUrl.searchParams.set("grant_type", "ig_exchange_token");
+  longUrl.searchParams.set("client_secret", config.instagram.appSecret);
+  longUrl.searchParams.set("access_token", shortData.access_token);
 
   const { res: longRes, text: longText } = await fetchTextWithTimeout(
     longUrl.toString(),
-    {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/x-www-form-urlencoded",
-        Authorization: `Bearer ${shortData.access_token}`
-      },
-      body: new URLSearchParams({
-        grant_type: "ig_exchange_token",
-        client_secret: config.instagram.appSecret,
-        access_token: shortData.access_token
-      })
-    },
+    {},
     TOKEN_REFRESH_TIMEOUT_MS,
     fetchFn
   );
   if (!longRes.ok) throw classifyHttpError(longRes.status, longText, "IG_LONG_LIVED_EXCHANGE_FAILED");
 
-  const longData = safeJsonParse<{ access_token: string; expires_in?: number }>(longText, {
+  const longData = safeJsonParse<{ access_token?: unknown; expires_in?: unknown }>(longText, {
     code: "IG_LONG_LIVED_BAD_JSON",
     retryable: true
   });
+  if (typeof longData.access_token !== "string" || !longData.access_token) {
+    throw new ProviderError({
+      code: "IG_LONG_LIVED_INVALID_SHAPE",
+      message: "Instagram long-lived token exchange returned missing access_token."
+    });
+  }
+  const expiresInNum = Number(longData.expires_in);
   return {
     accessToken: longData.access_token,
-    expiresIn: longData.expires_in ?? 60 * 24 * 60 * 60,
+    expiresIn: Number.isFinite(expiresInNum) && expiresInNum > 0 ? expiresInNum : 60 * 24 * 60 * 60,
     userId: String(shortData.user_id)
   };
 }
 
 export async function refreshInstagramLongLivedToken(
   accessToken: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal
 ): Promise<{ accessToken: string; expiresIn: number }> {
+  // Per Meta Instagram Login docs, ig_refresh_token uses GET with query parameters.
+  const url = new URL("https://graph.instagram.com/refresh_access_token");
+  url.searchParams.set("grant_type", "ig_refresh_token");
+  url.searchParams.set("access_token", accessToken);
+
   const { res, text } = await fetchTextWithTimeout(
-    "https://graph.instagram.com/refresh_access_token?grant_type=ig_refresh_token",
-    {
-      headers: { Authorization: `Bearer ${accessToken}` }
-    },
+    url.toString(),
+    { signal },
     TOKEN_REFRESH_TIMEOUT_MS,
     fetchFn
   );
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_REFRESH_FAILED");
-  const data = safeJsonParse<{ access_token: string; expires_in?: number }>(text, {
+  const data = safeJsonParse<{ access_token?: unknown; expires_in?: unknown }>(text, {
     code: "IG_REFRESH_BAD_JSON",
-    retryable: true
+    retryable: false
   });
+  if (typeof data.access_token !== "string" || !data.access_token) {
+    throw new ProviderError({
+      code: "IG_REFRESH_INVALID_SHAPE",
+      message: "Instagram token refresh returned missing access_token.",
+      retryable: false
+    });
+  }
+  const expiresInNum = Number(data.expires_in);
   return {
     accessToken: data.access_token,
-    expiresIn: data.expires_in ?? 60 * 24 * 60 * 60
+    expiresIn: Number.isFinite(expiresInNum) && expiresInNum > 0 ? expiresInNum : 60 * 24 * 60 * 60
   };
 }
 
@@ -181,7 +199,8 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
           Authorization: `Bearer ${ctx.accessToken}`,
           "Content-Type": "application/json"
         },
-        body: JSON.stringify(payload)
+        body: JSON.stringify(payload),
+        signal: ctx.signal
       },
       undefined,
       fetchFn
@@ -285,6 +304,13 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
       pubRes = result.res;
       pubText = result.text;
     } catch (err) {
+      if (ctx.signal?.aborted) {
+        throw new ProviderError({
+          code: "LOCK_LOST",
+          message: "Job lock lost during Instagram media_publish.",
+          retryable: false
+        });
+      }
       throw new ProviderError({
         code: "IG_PUBLISH_TIMEOUT",
         message: `Publish request timed out or failed mid-flight: ${err instanceof Error ? err.message : "network error"}. Check Instagram before retrying to prevent duplicate post.`,

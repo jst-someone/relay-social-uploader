@@ -5,8 +5,10 @@ import { isB2Configured } from "../storage.js";
 export const healthRouter = Router();
 
 const HEALTH_CACHE_TTL_MS = 5_000;
+const HEALTH_ERROR_CACHE_TTL_MS = 2_000;
 const HEALTH_QUERY_TIMEOUT_MS = 2_000;
-let cachedHealthyAtMs = 0;
+let cachedAtMs = 0;
+let cachedHealthy = false;
 let inFlightCheck: Promise<boolean> | null = null;
 
 async function checkDbHealthy(): Promise<boolean> {
@@ -21,10 +23,12 @@ async function checkDbHealthy(): Promise<boolean> {
           timer.unref?.();
         })
       ]);
-      cachedHealthyAtMs = Date.now();
+      cachedAtMs = Date.now();
+      cachedHealthy = true;
       return true;
     } catch {
-      cachedHealthyAtMs = 0;
+      cachedAtMs = Date.now();
+      cachedHealthy = false;
       return false;
     } finally {
       if (timer) clearTimeout(timer);
@@ -37,14 +41,19 @@ async function checkDbHealthy(): Promise<boolean> {
 healthRouter.get("/healthz", async (_req, res) => {
   const now = Date.now();
   const storageReady = isB2Configured();
-  if (cachedHealthyAtMs > 0 && now - cachedHealthyAtMs < HEALTH_CACHE_TTL_MS) {
-    res.json({
-      ok: true,
-      db: "ok",
-      b2Configured: storageReady,
-      r2Configured: storageReady,
-      uptimeSec: Math.round(process.uptime())
-    });
+  const ttl = cachedHealthy ? HEALTH_CACHE_TTL_MS : HEALTH_ERROR_CACHE_TTL_MS;
+  if (cachedAtMs > 0 && now - cachedAtMs < ttl) {
+    if (cachedHealthy) {
+      res.json({
+        ok: true,
+        db: "ok",
+        b2Configured: storageReady,
+        r2Configured: storageReady,
+        uptimeSec: Math.round(process.uptime())
+      });
+    } else {
+      res.status(503).json({ ok: false, db: "error" });
+    }
     return;
   }
 

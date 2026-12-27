@@ -239,9 +239,19 @@ export function VideoStatusPage({
                     </h2>
                     <p className="font-mono text-[11px] text-ink-muted">
                       Attempts: {post.attempts}
-                      {post.containerId ? ` · container: ${post.containerId}` : ""}
-                      {post.remoteId ? ` · remote: ${post.remoteId}` : ""}
                     </p>
+                    {(post.containerId || post.remoteId) && (
+                      <details className="text-[10px] text-ink-muted mt-0.5">
+                        <summary className="cursor-pointer hover:text-ink-secondary select-none">
+                          Technical IDs
+                        </summary>
+                        <p className="font-mono break-all pt-0.5">
+                          {post.containerId ? `container: ${post.containerId}` : ""}
+                          {post.containerId && post.remoteId ? " · " : ""}
+                          {post.remoteId ? `remote: ${post.remoteId}` : ""}
+                        </p>
+                      </details>
+                    )}
                   </div>
                 </div>
 

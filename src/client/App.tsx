@@ -165,32 +165,31 @@ function AppShell() {
     try {
       const res = await api.listNotifications();
       const list = Array.isArray(res.notifications) ? res.notifications : [];
-      if (
-        initialNotifsLoadedRef.current &&
-        browserNotifsEnabledRef.current &&
-        typeof Notification !== "undefined" &&
-        Notification.permission === "granted"
-      ) {
-        const fresh = list.filter((n) => !n.readAt && !seenNotifIdsRef.current.has(n.id));
-        if (fresh.length === 1) {
-          try {
-            new Notification(fresh[0].title, { body: fresh[0].message, tag: fresh[0].id });
-          } catch {
-            // ignore browser notification errors
-          }
-        } else if (fresh.length > 1) {
-          try {
-            new Notification(`${fresh.length} new Relay alerts`, {
-              body: `${fresh[0].title} and ${fresh.length - 1} more.`,
-              tag: "relay-batch-alert"
-            });
-          } catch {
-            // ignore browser notification errors
+      if (initialNotifsLoadedRef.current && browserNotifsEnabledRef.current) {
+        if (typeof Notification !== "undefined" && Notification.permission === "granted") {
+          const fresh = list.filter((n) => !n.readAt && !seenNotifIdsRef.current.has(n.id));
+          if (fresh.length === 1) {
+            try {
+              new Notification(fresh[0].title, { body: fresh[0].message, tag: fresh[0].id });
+            } catch {
+              // ignore browser notification errors
+            }
+          } else if (fresh.length > 1) {
+            try {
+              new Notification(`${fresh.length} new Relay alerts`, {
+                body: `${fresh[0].title} and ${fresh.length - 1} more.`,
+                tag: "relay-batch-alert"
+              });
+            } catch {
+              // ignore browser notification errors
+            }
           }
         }
+        for (const n of list) seenNotifIdsRef.current.add(n.id);
+      } else if (!initialNotifsLoadedRef.current) {
+        for (const n of list) seenNotifIdsRef.current.add(n.id);
+        initialNotifsLoadedRef.current = true;
       }
-      for (const n of list) seenNotifIdsRef.current.add(n.id);
-      if (!initialNotifsLoadedRef.current) initialNotifsLoadedRef.current = true;
       setNotifications(list);
       setUnreadCount(typeof res.unreadCount === "number" ? res.unreadCount : 0);
     } catch {
@@ -350,8 +349,10 @@ function AppShell() {
           <div className="grid grid-cols-4 gap-1.5">
             {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
               const pAccs = accounts.filter((a) => a.platform === p);
-              const anyOk = pAccs.some((a) => a.status === "connected");
-              const anyWarn = pAccs.some((a) => a.status === "needs_reconnect");
+              const isAccExpiredFb = (a: SocialAccountDTO) =>
+                a.platform === "facebook" && a.expiresAt !== null && Date.parse(a.expiresAt) <= Date.now();
+              const anyOk = pAccs.some((a) => a.status === "connected" && !isAccExpiredFb(a));
+              const anyWarn = pAccs.some((a) => a.status === "needs_reconnect" || isAccExpiredFb(a));
               return (
                 <button
                   key={p}

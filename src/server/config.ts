@@ -163,15 +163,25 @@ function isPlaceholder(val: string): boolean {
   return (
     lower.startsWith("replace-with-") ||
     lower.startsWith("your-") ||
+    lower.startsWith("changeme") ||
+    lower === "example" ||
     lower.includes("user:password@host") ||
+    lower.includes("example.com") ||
     lower.endsWith("$...")
   );
 }
 
-export function isValidAppUrl(raw: string): boolean {
+export function isValidAppUrl(raw: string, requireHttps = false): boolean {
   try {
     const parsed = new URL(raw);
-    return parsed.protocol === "https:" || parsed.protocol === "http:";
+    if (requireHttps) {
+      if (parsed.protocol !== "https:") return false;
+      if (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1") return false;
+    } else if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+      return false;
+    }
+    if (parsed.pathname && parsed.pathname !== "/") return false;
+    return true;
   } catch {
     return false;
   }
@@ -184,6 +194,6 @@ export function validateRequiredConfig(cfg: AppConfig): string[] {
   if (!cfg.sessionSecret || (cfg.isProduction && isPlaceholder(cfg.sessionSecret))) missing.push("SESSION_SECRET");
   if (!cfg.adminEmail || (cfg.isProduction && isPlaceholder(cfg.adminEmail))) missing.push("ADMIN_EMAIL");
   if (!cfg.adminPasswordHash || (cfg.isProduction && isPlaceholder(cfg.adminPasswordHash))) missing.push("ADMIN_PASSWORD_HASH");
-  if (cfg.isProduction && cfg.appUrl && !isValidAppUrl(cfg.appUrl)) missing.push("APP_URL");
+  if (cfg.isProduction && cfg.appUrl && !isValidAppUrl(cfg.appUrl, false)) missing.push("APP_URL");
   return missing;
 }

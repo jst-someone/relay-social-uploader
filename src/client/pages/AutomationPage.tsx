@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from "react";
-import { Pause, Play, Plus, Trash2, Zap, Folder, Sparkles } from "lucide-react";
+import { Pause, Pencil, Play, Plus, Trash2, Zap, Folder, Sparkles } from "lucide-react";
 import type {
   AutomationRuleDTO,
   FolderDTO,
@@ -20,8 +20,9 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
   const [slots, setSlots] = useState<ScheduleSlotDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [showCreate, setShowCreate] = useState(false);
+  const [editingId, setEditingId] = useState<string | null>(null);
 
-  // Create form
+  // Create/edit form
   const [name, setName] = useState("");
   const [folderId, setFolderId] = useState("");
   const [accountIds, setAccountIds] = useState<string[]>([]);
@@ -63,13 +64,38 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
     notify(res.globalPaused ? "All automation paused globally." : "Automation resumed globally.", "info");
   };
 
+  const startEdit = (r: AutomationRuleDTO) => {
+    setEditingId(r.id);
+    setName(r.name);
+    setFolderId(r.folderId);
+    setAccountIds(r.accountIds);
+    setTemplateId(r.templateId ?? "");
+    setSlotIds(r.slotIds);
+    setUseAi(r.useAi);
+    setAllowUnreviewedAi(r.allowUnreviewedAi);
+    setDefaultAiGenerated(r.defaultAiGenerated);
+    setShowCreate(true);
+  };
+
+  const resetForm = () => {
+    setEditingId(null);
+    setName("");
+    setAccountIds([]);
+    setTemplateId("");
+    setSlotIds([]);
+    setUseAi(false);
+    setAllowUnreviewedAi(false);
+    setDefaultAiGenerated(false);
+    setShowCreate(false);
+  };
+
   const handleCreate = async () => {
     if (!name.trim() || !folderId || accountIds.length === 0) {
       notify("Enter a name, choose a library folder, and select at least one account.", "error");
       return;
     }
     try {
-      await api.createAutomationRule({
+      const payload = {
         name: name.trim(),
         folderId,
         accountIds,
@@ -78,13 +104,18 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
         allowUnreviewedAi,
         defaultAiGenerated,
         slotIds
-      });
-      setName("");
-      setShowCreate(false);
-      notify("Automation rule created.", "success");
+      };
+      if (editingId) {
+        await api.updateAutomationRule(editingId, payload);
+        notify("Automation rule updated.", "success");
+      } else {
+        await api.createAutomationRule(payload);
+        notify("Automation rule created.", "success");
+      }
+      resetForm();
       await load();
     } catch (err) {
-      notify(err instanceof Error ? err.message : "Failed to create rule.", "error");
+      notify(err instanceof Error ? err.message : "Failed to save rule.", "error");
     }
   };
 
@@ -136,7 +167,9 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
 
       {showCreate && (
         <div className="studio-card p-5 space-y-4">
-          <h2 className="text-sm font-semibold text-ink">Create folder automation rule</h2>
+          <h2 className="text-sm font-semibold text-ink">
+            {editingId ? "Edit automation rule" : "Create folder automation rule"}
+          </h2>
           <div className="grid gap-3 sm:grid-cols-2">
             <div className="space-y-1">
               <label className="studio-label">Rule name</label>
@@ -210,23 +243,33 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
             <div className="flex flex-wrap gap-2">
               {accounts.map((acc) => {
                 const active = accountIds.includes(acc.id);
+                const fbExpired =
+                  acc.platform === "facebook" &&
+                  acc.expiresAt !== null &&
+                  Date.parse(acc.expiresAt) <= Date.now();
+                const unavailable = acc.status !== "connected" || fbExpired;
                 return (
                   <button
                     key={acc.id}
                     type="button"
+                    disabled={unavailable}
+                    title={unavailable ? "Reconnect this account in Connections before automating it" : undefined}
                     onClick={() =>
                       setAccountIds((prev) =>
                         active ? prev.filter((id) => id !== acc.id) : [...prev, acc.id]
                       )
                     }
                     className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
-                      active
+                      unavailable
+                        ? "border-amber-500/30 bg-amber-500/5 text-amber-400/80 opacity-70 cursor-not-allowed"
+                        : active
                         ? "border-accent bg-accent text-accent-ink"
                         : "border-border bg-surface-elevated text-ink-secondary hover:border-border-strong"
                     }`}
                   >
                     <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5" />
                     {acc.name}
+                    {unavailable && <span className="text-[10px]">(Reconnect)</span>}
                   </button>
                 );
               })}
@@ -264,11 +307,11 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
           </div>
 
           <div className="flex justify-end gap-2">
-            <button type="button" onClick={() => setShowCreate(false)} className="studio-btn-secondary text-xs">
+            <button type="button" onClick={resetForm} className="studio-btn-secondary text-xs">
               Cancel
             </button>
             <button type="button" onClick={handleCreate} className="studio-btn-primary text-xs">
-              Save rule
+              {editingId ? "Update rule" : "Save rule"}
             </button>
           </div>
         </div>
@@ -313,6 +356,15 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
               <div className="flex items-center gap-2">
                 <button
                   type="button"
+                  onClick={() => startEdit(r)}
+                  className="studio-btn-secondary py-1.5 px-3 text-xs"
+                  aria-label={`Edit rule ${r.name}`}
+                >
+                  <Pencil className="h-3.5 w-3.5" />
+                  Edit
+                </button>
+                <button
+                  type="button"
                   onClick={async () => {
                     await api.toggleAutomationRule(r.id, !r.paused);
                     await load();
@@ -329,6 +381,7 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                     await api.deleteAutomationRule(r.id);
                     await load();
                   }}
+                  aria-label={`Delete rule ${r.name}`}
                   className="studio-btn-ghost p-2 text-rose-500"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
