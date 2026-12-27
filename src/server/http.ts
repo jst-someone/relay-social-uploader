@@ -5,8 +5,9 @@ export const DEFAULT_FETCH_TIMEOUT_MS = 60_000;
 export const UPLOAD_FETCH_TIMEOUT_MS = 180_000;
 
 /**
- * Wraps fetch with an AbortController timeout so a hung upstream API can never
- * stall the single-concurrency publish runner or hold DB locks indefinitely.
+ * Wraps fetch with an AbortController timeout covering the response headers.
+ * Prefer fetchTextWithTimeout when reading text/JSON bodies so the timer stays
+ * active until the entire body has been consumed.
  */
 export async function fetchWithTimeout(
   url: string | URL,
@@ -24,9 +25,48 @@ export async function fetchWithTimeout(
       parentSignal.addEventListener("abort", onParentAbort, { once: true });
     }
   }
-  const timer = setTimeout(() => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)), timeoutMs);
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)),
+    timeoutMs
+  );
   try {
     return await fetchFn(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (parentSignal) {
+      parentSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+}
+
+/**
+ * Performs fetch AND reads the full response text under a single AbortController
+ * timeout so a stalled body read can never hold a job lock or starve the queue.
+ */
+export async function fetchTextWithTimeout(
+  url: string | URL,
+  init: RequestInit = {},
+  timeoutMs = DEFAULT_FETCH_TIMEOUT_MS,
+  fetchFn: typeof fetch = fetch
+): Promise<{ res: Response; text: string }> {
+  const controller = new AbortController();
+  const parentSignal = init.signal;
+  const onParentAbort = () => controller.abort();
+  if (parentSignal) {
+    if (parentSignal.aborted) {
+      controller.abort();
+    } else {
+      parentSignal.addEventListener("abort", onParentAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(
+    () => controller.abort(new Error(`Request timed out after ${timeoutMs}ms`)),
+    timeoutMs
+  );
+  try {
+    const res = await fetchFn(url, { ...init, signal: controller.signal });
+    const text = await res.text();
+    return { res, text };
   } finally {
     clearTimeout(timer);
     if (parentSignal) {
@@ -62,11 +102,17 @@ export function safeJsonParse<T>(
  * process crashes.
  */
 export function wrapAsyncRouter(router: Router): Router {
-  const stack = (router as unknown as { stack?: Array<{ route?: { stack?: Array<{ handle?: RequestHandler }> }; handle?: RequestHandler }> }).stack;
+  const stack = (
+    router as unknown as {
+      stack?: Array<{
+        route?: { stack?: Array<{ handle?: RequestHandler }> };
+        handle?: RequestHandler;
+      }>;
+    }
+  ).stack;
   if (!Array.isArray(stack)) return router;
 
   const wrapFn = (fn: RequestHandler): RequestHandler => {
-    // Do not wrap 4-arg error middleware
     if (fn.length === 4) return fn;
     return (req, res, next) => {
       try {

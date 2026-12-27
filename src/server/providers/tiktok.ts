@@ -1,7 +1,9 @@
 import { config, getRedirectUri } from "../config.js";
-import { fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
+import { fetchTextWithTimeout, fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
 import type { TikTokMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
+
+const TOKEN_TIMEOUT_MS = 20_000;
 
 export function getTikTokScopes(): string[] {
   const scopes = ["user.info.basic", "video.upload"];
@@ -50,15 +52,19 @@ export async function exchangeTikTokCode(
   });
   if (codeVerifier) body.set("code_verifier", codeVerifier);
 
-  const res = await fetchFn("https://open.tiktokapis.com/v2/oauth/token/", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body
-  });
-  const text = await res.text();
+  const { res, text } = await fetchTextWithTimeout(
+    "https://open.tiktokapis.com/v2/oauth/token/",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body
+    },
+    TOKEN_TIMEOUT_MS,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_TOKEN_EXCHANGE_FAILED");
 
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     access_token: string;
     refresh_token: string;
     expires_in: number;
@@ -67,7 +73,7 @@ export async function exchangeTikTokCode(
     scope: string;
     error?: string;
     error_description?: string;
-  };
+  }>(text, { code: "TIKTOK_TOKEN_BAD_JSON", retryable: true });
   if (data.error) {
     throw new ProviderError({
       code: data.error,
@@ -93,26 +99,30 @@ export async function refreshTikTokToken(
   expiresIn: number;
   refreshExpiresIn: number;
 }> {
-  const res = await fetchFn("https://open.tiktokapis.com/v2/oauth/token/", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_key: config.tiktok.clientKey,
-      client_secret: config.tiktok.clientSecret,
-      grant_type: "refresh_token",
-      refresh_token: refreshToken
-    })
-  });
-  const text = await res.text();
+  const { res, text } = await fetchTextWithTimeout(
+    "https://open.tiktokapis.com/v2/oauth/token/",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_key: config.tiktok.clientKey,
+        client_secret: config.tiktok.clientSecret,
+        grant_type: "refresh_token",
+        refresh_token: refreshToken
+      })
+    },
+    TOKEN_TIMEOUT_MS,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_REFRESH_FAILED");
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     access_token: string;
     refresh_token: string;
     expires_in: number;
     refresh_expires_in: number;
     error?: string;
     error_description?: string;
-  };
+  }>(text, { code: "TIKTOK_REFRESH_BAD_JSON", retryable: true });
   if (data.error) {
     throw new ProviderError({
       code: data.error,
@@ -132,16 +142,17 @@ export async function fetchTikTokUser(
   accessToken: string,
   fetchFn: typeof fetch = fetch
 ): Promise<{ id: string; name: string; username: string | null; avatarUrl: string | null }> {
-  const res = await fetchFn(
+  const { res, text } = await fetchTextWithTimeout(
     "https://open.tiktokapis.com/v2/user/info/?fields=open_id,display_name,avatar_url,username",
     {
       headers: { Authorization: `Bearer ${accessToken}` }
-    }
+    },
+    undefined,
+    fetchFn
   );
-  const text = await res.text();
   if (!res.ok) throw classifyHttpError(res.status, text, "TIKTOK_USER_FETCH_FAILED");
 
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     data?: {
       user?: {
         open_id?: string;
@@ -151,7 +162,7 @@ export async function fetchTikTokUser(
       };
     };
     error?: { code?: string; message?: string };
-  };
+  }>(text, { code: "TIKTOK_USER_BAD_JSON", retryable: true });
   const user = data.data?.user;
   if (!user?.open_id) {
     throw new ProviderError({
@@ -285,21 +296,25 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
       };
     }
 
-    const initRes = await fetchFn(endpoint, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ctx.accessToken}`,
-        "Content-Type": "application/json; charset=UTF-8"
+    const { res: initRes, text: initText } = await fetchTextWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ctx.accessToken}`,
+          "Content-Type": "application/json; charset=UTF-8"
+        },
+        body: JSON.stringify(body)
       },
-      body: JSON.stringify(body)
-    });
-    const initText = await initRes.text();
+      undefined,
+      fetchFn
+    );
     if (!initRes.ok) throw classifyHttpError(initRes.status, initText, "TIKTOK_INIT_FAILED");
 
-    const initData = JSON.parse(initText) as {
+    const initData = safeJsonParse<{
       data?: { publish_id?: string; upload_url?: string };
       error?: { code?: string; message?: string };
-    };
+    }>(initText, { code: "TIKTOK_INIT_BAD_JSON", retryable: true });
     if (initData.error?.code && initData.error.code !== "ok") {
       throw new ProviderError({
         code: initData.error.code,

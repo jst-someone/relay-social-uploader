@@ -116,7 +116,7 @@ export async function runAutomationTick(): Promise<number> {
           }
         }
 
-        // Pull up to 20 candidates so a duplicate-hashed video never blocks newer videos (Fixes head-of-line blocking)
+        // Pull up to 100 candidates so duplicate-hashed videos don't block newer videos
         const vidRes = await query<{
           id: string;
           title: string | null;
@@ -137,7 +137,7 @@ export async function runAutomationTick(): Promise<number> {
                )
              )
            ORDER BY v.created_at ASC
-           LIMIT 20`,
+           LIMIT 100`,
           [rule.folder_id, accRes.rows.map((a) => a.id)]
         );
         if (vidRes.rows.length === 0) continue;
@@ -230,7 +230,7 @@ export async function runAutomationTick(): Promise<number> {
                     tags: tags.map((t) => t.replace(/^#/, "")),
                     categoryId: "22",
                     defaultLanguage: "en",
-                    privacyStatus: "private",
+                    privacyStatus: "public",
                     selfDeclaredMadeForKids: false,
                     containsSyntheticMedia: aiFlag,
                     hasPaidProductPlacement: false,
@@ -338,11 +338,14 @@ export async function runAutomationTick(): Promise<number> {
 
     return totalQueuedCount;
   } finally {
+    let destroyClient = false;
     if (acquired) {
-      await lockClient
-        .query(`SELECT pg_advisory_unlock($1)`, [AUTOMATION_ADVISORY_LOCK_ID])
-        .catch(() => undefined);
+      try {
+        await lockClient.query(`SELECT pg_advisory_unlock($1)`, [AUTOMATION_ADVISORY_LOCK_ID]);
+      } catch {
+        destroyClient = true;
+      }
     }
-    lockClient.release();
+    lockClient.release(destroyClient);
   }
 }

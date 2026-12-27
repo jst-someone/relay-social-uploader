@@ -4,11 +4,29 @@ import { recordLog } from "../logger.js";
 import { deleteObject, isR2Configured } from "../storage.js";
 
 /**
+ * Checks whether an S3/B2 error means the object is already gone (idempotent delete).
+ */
+function isNotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    e.name === "NoSuchKey" ||
+    e.name === "NotFound" ||
+    e.Code === "NoSuchKey" ||
+    e.$metadata?.httpStatusCode === 404
+  );
+}
+
+/**
  * Optional Backblaze B2 cleanup respecting app_settings.autoCleanupEnabled and
  * app_settings.autoCleanupDays. NEVER deletes videos marked keep = TRUE or
  * videos with any pending, scheduled, paused, failed, or needs_check posts.
- * Re-checks eligibility under a row-level FOR UPDATE lock before deleting to
- * prevent racing with a user toggling Keep or scheduling a new post.
+ *
+ * Uses DELETE-THEN-MARK while holding a row lock (FOR UPDATE SKIP LOCKED) inside
+ * the transaction so:
+ *  - A concurrent Keep toggle or new post cannot race cleanup.
+ *  - A failed B2 delete rolls back cleanly, leaving the row eligible to retry
+ *    instead of permanently orphaning the object in Backblaze B2.
  */
 export async function runR2Cleanup(): Promise<number> {
   if (!isR2Configured()) return 0;
@@ -50,8 +68,7 @@ export async function runR2Cleanup(): Promise<number> {
   let cleaned = 0;
   for (const candidate of eligible.rows) {
     try {
-      // Atomically re-verify eligibility and mark row deleted before external B2 deletion
-      const claimed = await withTransaction(async (client) => {
+      const deleted = await withTransaction(async (client) => {
         const lockRes = await client.query<{
           id: string;
           storage_key: string;
@@ -77,31 +94,47 @@ export async function runR2Cleanup(): Promise<number> {
            FOR UPDATE SKIP LOCKED`,
           [candidate.id, String(days)]
         );
-        if (lockRes.rowCount === 0) return null;
+        if (lockRes.rowCount === 0) return false;
         const row = lockRes.rows[0];
+
+        // Delete from Backblaze B2 FIRST; if this throws, transaction rolls back and retries next cycle
+        try {
+          await deleteObject(row.storage_key);
+        } catch (err) {
+          if (!isNotFoundError(err)) throw err;
+        }
+        if (row.cover_key) {
+          try {
+            await deleteObject(row.cover_key);
+          } catch (err) {
+            if (!isNotFoundError(err)) {
+              console.warn(`[cleanup] Cover delete warning for ${row.id}:`, err instanceof Error ? err.message : err);
+            }
+          }
+        }
+
         await client.query(
           `UPDATE videos
            SET r2_deleted_at = NOW(), upload_status = 'deleted', updated_at = NOW()
            WHERE id = $1`,
           [row.id]
         );
-        return row;
+        return true;
       });
 
-      if (!claimed) continue;
-
-      await deleteObject(claimed.storage_key);
-      if (claimed.cover_key) {
-        await deleteObject(claimed.cover_key).catch(() => undefined);
-      }
+      if (!deleted) continue;
       cleaned++;
-      await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${claimed.id}.`);
+      await recordLog("info", "cleanup", `Auto-cleaned Backblaze B2 media for video ${candidate.id}.`).catch(
+        () => undefined
+      );
     } catch (err) {
       await recordLog(
         "error",
         "cleanup",
-        `Failed to delete Backblaze B2 objects for video ${candidate.id}: ${err instanceof Error ? err.message : err}`
-      );
+        `Failed to delete Backblaze B2 objects for video ${candidate.id} (will retry next cycle): ${
+          err instanceof Error ? err.message : err
+        }`
+      ).catch(() => undefined);
     }
   }
   return cleaned;

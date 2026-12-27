@@ -21,7 +21,8 @@ export function getPool(): pg.Pool {
       throw new Error("DATABASE_URL is not configured.");
     }
     const useSsl =
-      config.databaseUrl.includes("sslmode=require") ||
+      process.env.DB_SSL === "true" ||
+      /sslmode=(require|verify-full|verify-ca|prefer)/i.test(config.databaseUrl) ||
       config.databaseUrl.includes("supabase") ||
       config.databaseUrl.includes("neon.tech");
     const rejectUnauthorized = process.env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
@@ -54,7 +55,7 @@ export async function withTransaction<T>(fn: (client: pg.PoolClient) => Promise<
     await client.query("COMMIT");
     return result;
   } catch (err) {
-    await client.query("ROLLBACK");
+    await client.query("ROLLBACK").catch(() => undefined);
     throw err;
   } finally {
     client.release();
@@ -79,9 +80,12 @@ export async function runMigrations(migrationsDir?: string): Promise<string[]> {
 
   const client = await getPool().connect();
   const newlyApplied: string[] = [];
+  let lockAcquired = false;
+  let destroyClient = false;
   try {
     // Advisory lock prevents concurrent restarts/deploys from racing migrations
     await client.query("SELECT pg_advisory_lock($1)", [MIGRATION_ADVISORY_LOCK_ID]);
+    lockAcquired = true;
     await client.query(
       `CREATE TABLE IF NOT EXISTS schema_migrations (
         version TEXT PRIMARY KEY,
@@ -102,13 +106,20 @@ export async function runMigrations(migrationsDir?: string): Promise<string[]> {
         await client.query("COMMIT");
         newlyApplied.push(file);
       } catch (err) {
-        await client.query("ROLLBACK");
+        await client.query("ROLLBACK").catch(() => undefined);
         throw err;
       }
     }
   } finally {
-    await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_ADVISORY_LOCK_ID]).catch(() => undefined);
-    client.release();
+    if (lockAcquired) {
+      try {
+        await client.query("SELECT pg_advisory_unlock($1)", [MIGRATION_ADVISORY_LOCK_ID]);
+      } catch {
+        // Destroy connection rather than returning a session-locked client to the pool
+        destroyClient = true;
+      }
+    }
+    client.release(destroyClient);
   }
 
   return newlyApplied;

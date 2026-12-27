@@ -1,5 +1,11 @@
 import { config, getRedirectUri } from "../config.js";
-import { coverMimeTypeFromKey, fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
+import {
+  coverMimeTypeFromKey,
+  fetchTextWithTimeout,
+  fetchWithTimeout,
+  safeJsonParse,
+  UPLOAD_FETCH_TIMEOUT_MS
+} from "../http.js";
 import type { FacebookMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -8,6 +14,7 @@ export const FACEBOOK_SCOPES = [
   "pages_read_engagement",
   "pages_manage_posts"
 ];
+const TOKEN_TIMEOUT_MS = 20_000;
 
 function graphBase(): string {
   return `https://graph.facebook.com/${config.facebook.graphVersion}`;
@@ -34,11 +41,18 @@ export async function exchangeFacebookCode(
   shortUrl.searchParams.set("redirect_uri", getRedirectUri("facebook"));
   shortUrl.searchParams.set("code", code);
 
-  const shortRes = await fetchFn(shortUrl.toString());
-  const shortText = await shortRes.text();
+  const { res: shortRes, text: shortText } = await fetchTextWithTimeout(
+    shortUrl.toString(),
+    {},
+    TOKEN_TIMEOUT_MS,
+    fetchFn
+  );
   if (!shortRes.ok) throw classifyHttpError(shortRes.status, shortText, "FB_TOKEN_EXCHANGE_FAILED");
 
-  const shortData = JSON.parse(shortText) as { access_token: string };
+  const shortData = safeJsonParse<{ access_token: string }>(shortText, {
+    code: "FB_TOKEN_BAD_JSON",
+    retryable: true
+  });
 
   // Exchange for long-lived user token (~60 days); Page tokens minted from it do not expire automatically
   const longUrl = new URL(`${graphBase()}/oauth/access_token`);
@@ -47,11 +61,18 @@ export async function exchangeFacebookCode(
   longUrl.searchParams.set("client_secret", config.facebook.appSecret);
   longUrl.searchParams.set("fb_exchange_token", shortData.access_token);
 
-  const longRes = await fetchFn(longUrl.toString());
-  const longText = await longRes.text();
+  const { res: longRes, text: longText } = await fetchTextWithTimeout(
+    longUrl.toString(),
+    {},
+    TOKEN_TIMEOUT_MS,
+    fetchFn
+  );
   if (!longRes.ok) throw classifyHttpError(longRes.status, longText, "FB_LONG_LIVED_FAILED");
 
-  const longData = JSON.parse(longText) as { access_token: string; expires_in?: number };
+  const longData = safeJsonParse<{ access_token: string; expires_in?: number }>(longText, {
+    code: "FB_LONG_LIVED_BAD_JSON",
+    retryable: true
+  });
   return {
     userAccessToken: longData.access_token,
     expiresIn: longData.expires_in ?? null
@@ -64,6 +85,15 @@ export interface FacebookPageRecord {
   accessToken: string;
   category?: string;
   pictureUrl?: string | null;
+}
+
+function isAllowedGraphNextUrl(rawNext: string): boolean {
+  try {
+    const u = new URL(rawNext);
+    return u.protocol === "https:" && u.hostname === "graph.facebook.com";
+  } catch {
+    return false;
+  }
 }
 
 export async function fetchFacebookPages(
@@ -80,9 +110,11 @@ export async function fetchFacebookPages(
   let pageCount = 0;
 
   while (nextUrl && pageCount < 10) {
+    if (!isAllowedGraphNextUrl(nextUrl)) {
+      break;
+    }
     pageCount++;
-    const res = await fetchWithTimeout(nextUrl, {}, undefined, fetchFn);
-    const text = await res.text();
+    const { res, text } = await fetchTextWithTimeout(nextUrl, {}, undefined, fetchFn);
     if (!res.ok) throw classifyHttpError(res.status, text, "FB_PAGES_FETCH_FAILED");
 
     const data = safeJsonParse<{
@@ -115,23 +147,33 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
   const fetchFn = ctx.fetchFn ?? fetch;
   const meta = ctx.metadata as unknown as FacebookMetadata;
 
+  // Only upload cover once when finishing — never repeat on scheduled status polls
+  const alreadyFinished = ctx.containerId === "finished";
+
   let videoId = ctx.remoteId;
   let uploadUrl = ctx.uploadSessionUrl;
 
   // Phase 1: Start Reel upload session
   if (!videoId) {
-    const startRes = await fetchFn(`${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/video_reels`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({
-        upload_phase: "start",
-        access_token: ctx.accessToken
-      })
-    });
-    const startText = await startRes.text();
+    const { res: startRes, text: startText } = await fetchTextWithTimeout(
+      `${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/video_reels`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          upload_phase: "start",
+          access_token: ctx.accessToken
+        })
+      },
+      undefined,
+      fetchFn
+    );
     if (!startRes.ok) throw classifyHttpError(startRes.status, startText, "FB_REEL_START_FAILED");
 
-    const startData = JSON.parse(startText) as { video_id?: string; upload_url?: string };
+    const startData = safeJsonParse<{ video_id?: string; upload_url?: string }>(startText, {
+      code: "FB_START_BAD_JSON",
+      retryable: true
+    });
     if (!startData.video_id || !startData.upload_url) {
       throw new ProviderError({
         code: "FB_MISSING_UPLOAD_URL",
@@ -152,14 +194,18 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
   // Phase 2: Upload via file_url header to rupload.facebook.com (zero local buffering)
   if (uploadUrl && ctx.uploadOffset < ctx.sizeBytes) {
     const signedUrl = await ctx.getSignedVideoUrl(7200);
-    const upRes = await fetchFn(uploadUrl, {
-      method: "POST",
-      headers: {
-        Authorization: `OAuth ${ctx.accessToken}`,
-        file_url: signedUrl
-      }
-    });
-    const upText = await upRes.text();
+    const { res: upRes, text: upText } = await fetchTextWithTimeout(
+      uploadUrl,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `OAuth ${ctx.accessToken}`,
+          file_url: signedUrl
+        }
+      },
+      UPLOAD_FETCH_TIMEOUT_MS,
+      fetchFn
+    );
     if (!upRes.ok) throw classifyHttpError(upRes.status, upText, "FB_REEL_UPLOAD_FAILED");
 
     await ctx.saveProgress({
@@ -169,7 +215,7 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
   }
 
   // Phase 3: Finish upload & set caption / state / AI flag (only once — guarded by containerId="finished")
-  if (ctx.containerId !== "finished") {
+  if (!alreadyFinished) {
     const finishBody: Record<string, unknown> = {
       upload_phase: "finish",
       video_id: videoId,
@@ -185,8 +231,9 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     }
 
     let finRes: Response;
+    let finText: string;
     try {
-      finRes = await fetchWithTimeout(
+      const result = await fetchTextWithTimeout(
         `${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/video_reels`,
         {
           method: "POST",
@@ -196,6 +243,8 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         undefined,
         fetchFn
       );
+      finRes = result.res;
+      finText = result.text;
     } catch (err) {
       throw new ProviderError({
         code: "FB_FINISH_TIMEOUT",
@@ -203,7 +252,6 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         needsCheck: true
       });
     }
-    const finText = await finRes.text();
     if (!finRes.ok) {
       if (finRes.status >= 500) {
         throw new ProviderError({
@@ -229,8 +277,8 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     await ctx.saveProgress({ status: "processing", containerId: "finished" });
   }
 
-  // Optional thumbnail upload via Video Thumbnails API
-  if (ctx.coverKey) {
+  // Optional thumbnail upload via Video Thumbnails API (only once right after finish)
+  if (ctx.coverKey && !alreadyFinished) {
     const coverBuf = await ctx.getCoverBuffer();
     if (coverBuf) {
       const coverMime = coverMimeTypeFromKey(ctx.coverKey);
@@ -256,18 +304,22 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
   pollUrl.searchParams.set("fields", "status,permalink_url");
   pollUrl.searchParams.set("access_token", ctx.accessToken);
 
-  const pollRes = await fetchFn(pollUrl.toString());
-  const pollText = await pollRes.text();
+  const { res: pollRes, text: pollText } = await fetchTextWithTimeout(
+    pollUrl.toString(),
+    {},
+    undefined,
+    fetchFn
+  );
   if (!pollRes.ok) throw classifyHttpError(pollRes.status, pollText, "FB_REEL_STATUS_FAILED");
 
-  const pollData = JSON.parse(pollText) as {
+  const pollData = safeJsonParse<{
     permalink_url?: string;
     status?: {
       video_status?: string;
       processing_phase?: { status?: string };
       publishing_phase?: { status?: string };
     };
-  };
+  }>(pollText, { code: "FB_STATUS_BAD_JSON", retryable: true });
 
   const videoStatus = pollData.status?.video_status ?? "processing";
   const pubPhase = pollData.status?.publishing_phase?.status;
@@ -301,11 +353,17 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
       : `https://www.facebook.com${pollData.permalink_url}`
     : `https://www.facebook.com/reel/${videoId}`;
 
+  const scheduledMs = meta.scheduledPublishTime ? Date.parse(meta.scheduledPublishTime) : NaN;
+  const isFutureScheduled =
+    meta.videoState === "SCHEDULED" &&
+    Number.isFinite(scheduledMs) &&
+    scheduledMs > Date.now();
+
   const finalStatus =
-    meta.videoState === "SCHEDULED"
-      ? "scheduled"
-      : meta.videoState === "DRAFT"
+    meta.videoState === "DRAFT"
       ? "draft_sent"
+      : isFutureScheduled
+      ? "scheduled"
       : "published";
 
   return {

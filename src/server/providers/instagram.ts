@@ -1,5 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
-import { fetchWithTimeout, safeJsonParse } from "../http.js";
+import { fetchTextWithTimeout, fetchWithTimeout, safeJsonParse } from "../http.js";
 import type { InstagramMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -8,6 +8,7 @@ export const INSTAGRAM_SCOPES = [
   "instagram_business_basic",
   "instagram_business_content_publish"
 ];
+const TOKEN_REFRESH_TIMEOUT_MS = 20_000;
 
 function graphBase(): string {
   return `https://graph.instagram.com/${config.instagram.graphVersion}`;
@@ -29,21 +30,28 @@ export async function exchangeInstagramCode(
   fetchFn: typeof fetch = fetch
 ): Promise<{ accessToken: string; expiresIn: number; userId: string }> {
   // Step 1: Exchange code for short-lived token
-  const shortRes = await fetchFn("https://api.instagram.com/oauth/access_token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: config.instagram.appId,
-      client_secret: config.instagram.appSecret,
-      grant_type: "authorization_code",
-      redirect_uri: getRedirectUri("instagram"),
-      code
-    })
-  });
-  const shortText = await shortRes.text();
+  const { res: shortRes, text: shortText } = await fetchTextWithTimeout(
+    "https://api.instagram.com/oauth/access_token",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: config.instagram.appId,
+        client_secret: config.instagram.appSecret,
+        grant_type: "authorization_code",
+        redirect_uri: getRedirectUri("instagram"),
+        code
+      })
+    },
+    TOKEN_REFRESH_TIMEOUT_MS,
+    fetchFn
+  );
   if (!shortRes.ok) throw classifyHttpError(shortRes.status, shortText, "IG_TOKEN_EXCHANGE_FAILED");
 
-  const shortData = JSON.parse(shortText) as { access_token: string; user_id: string | number };
+  const shortData = safeJsonParse<{ access_token: string; user_id: string | number }>(shortText, {
+    code: "IG_TOKEN_BAD_JSON",
+    retryable: true
+  });
 
   // Step 2: Exchange short-lived token for long-lived (~60 day) token
   const longUrl = new URL("https://graph.instagram.com/access_token");
@@ -51,11 +59,18 @@ export async function exchangeInstagramCode(
   longUrl.searchParams.set("client_secret", config.instagram.appSecret);
   longUrl.searchParams.set("access_token", shortData.access_token);
 
-  const longRes = await fetchFn(longUrl.toString());
-  const longText = await longRes.text();
+  const { res: longRes, text: longText } = await fetchTextWithTimeout(
+    longUrl.toString(),
+    {},
+    TOKEN_REFRESH_TIMEOUT_MS,
+    fetchFn
+  );
   if (!longRes.ok) throw classifyHttpError(longRes.status, longText, "IG_LONG_LIVED_EXCHANGE_FAILED");
 
-  const longData = JSON.parse(longText) as { access_token: string; expires_in?: number };
+  const longData = safeJsonParse<{ access_token: string; expires_in?: number }>(longText, {
+    code: "IG_LONG_LIVED_BAD_JSON",
+    retryable: true
+  });
   return {
     accessToken: longData.access_token,
     expiresIn: longData.expires_in ?? 60 * 24 * 60 * 60,
@@ -71,10 +86,12 @@ export async function refreshInstagramLongLivedToken(
   url.searchParams.set("grant_type", "ig_refresh_token");
   url.searchParams.set("access_token", accessToken);
 
-  const res = await fetchFn(url.toString());
-  const text = await res.text();
+  const { res, text } = await fetchTextWithTimeout(url.toString(), {}, TOKEN_REFRESH_TIMEOUT_MS, fetchFn);
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_REFRESH_FAILED");
-  const data = JSON.parse(text) as { access_token: string; expires_in?: number };
+  const data = safeJsonParse<{ access_token: string; expires_in?: number }>(text, {
+    code: "IG_REFRESH_BAD_JSON",
+    retryable: true
+  });
   return {
     accessToken: data.access_token,
     expiresIn: data.expires_in ?? 60 * 24 * 60 * 60
@@ -89,17 +106,16 @@ export async function fetchInstagramProfile(
   url.searchParams.set("fields", "user_id,username,name,profile_picture_url,account_type");
   url.searchParams.set("access_token", accessToken);
 
-  const res = await fetchFn(url.toString());
-  const text = await res.text();
+  const { res, text } = await fetchTextWithTimeout(url.toString(), {}, undefined, fetchFn);
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_PROFILE_FETCH_FAILED");
 
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     user_id?: string;
     id?: string;
     username?: string;
     name?: string;
     profile_picture_url?: string;
-  };
+  }>(text, { code: "IG_PROFILE_BAD_JSON", retryable: true });
   return {
     id: String(data.user_id ?? data.id),
     name: data.name ?? data.username ?? "Instagram Account",
@@ -112,7 +128,7 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   const fetchFn = ctx.fetchFn ?? fetch;
   const meta = ctx.metadata as unknown as InstagramMetadata;
 
-  // Step 1: Create Reel media container pointing at 2-hour presigned R2 GET URL
+  // Step 1: Create Reel media container pointing at 2-hour presigned B2 GET URL
   let containerId = ctx.containerId;
   if (!containerId) {
     const videoUrl = await ctx.getSignedVideoUrl(7200);
@@ -141,18 +157,25 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
     if (meta.locationId) payload.location_id = meta.locationId;
     if (meta.audioName) payload.audio_name = meta.audioName;
 
-    const createRes = await fetchFn(`${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/media`, {
-      method: "POST",
-      headers: {
-        Authorization: `Bearer ${ctx.accessToken}`,
-        "Content-Type": "application/json"
+    const { res: createRes, text: createText } = await fetchTextWithTimeout(
+      `${graphBase()}/${encodeURIComponent(ctx.platformAccountId)}/media`,
+      {
+        method: "POST",
+        headers: {
+          Authorization: `Bearer ${ctx.accessToken}`,
+          "Content-Type": "application/json"
+        },
+        body: JSON.stringify(payload)
       },
-      body: JSON.stringify(payload)
-    });
-    const createText = await createRes.text();
+      undefined,
+      fetchFn
+    );
     if (!createRes.ok) throw classifyHttpError(createRes.status, createText, "IG_CONTAINER_FAILED");
 
-    const createData = JSON.parse(createText) as { id?: string };
+    const createData = safeJsonParse<{ id?: string }>(createText, {
+      code: "IG_CONTAINER_BAD_JSON",
+      retryable: true
+    });
     if (!createData.id) {
       throw new ProviderError({
         code: "IG_NO_CONTAINER_ID",
@@ -169,11 +192,18 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   statusUrl.searchParams.set("fields", "status_code,status");
   statusUrl.searchParams.set("access_token", ctx.accessToken);
 
-  const statusRes = await fetchFn(statusUrl.toString());
-  const statusText = await statusRes.text();
+  const { res: statusRes, text: statusText } = await fetchTextWithTimeout(
+    statusUrl.toString(),
+    {},
+    undefined,
+    fetchFn
+  );
   if (!statusRes.ok) throw classifyHttpError(statusRes.status, statusText, "IG_STATUS_CHECK_FAILED");
 
-  const statusData = JSON.parse(statusText) as { status_code?: string; status?: string };
+  const statusData = safeJsonParse<{ status_code?: string; status?: string }>(statusText, {
+    code: "IG_STATUS_BAD_JSON",
+    retryable: true
+  });
   const statusCode = statusData.status_code ?? "IN_PROGRESS";
 
   if (statusCode === "ERROR" || statusCode === "EXPIRED") {
@@ -275,13 +305,24 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   const infoUrl = new URL(`${graphBase()}/${encodeURIComponent(mediaId)}`);
   infoUrl.searchParams.set("fields", "permalink,is_ai_generated");
   infoUrl.searchParams.set("access_token", ctx.accessToken);
-  const infoRes = await fetchFn(infoUrl.toString());
-  if (infoRes.ok) {
-    const info = (await infoRes.json()) as { permalink?: string; is_ai_generated?: boolean };
-    publishedUrl = info.permalink ?? null;
-    if (typeof info.is_ai_generated === "boolean") {
-      aiLabelVerified = info.is_ai_generated;
+  try {
+    const { res: infoRes, text: infoText } = await fetchTextWithTimeout(
+      infoUrl.toString(),
+      {},
+      15_000,
+      fetchFn
+    );
+    if (infoRes.ok) {
+      const info = safeJsonParse<{ permalink?: string; is_ai_generated?: boolean }>(infoText, {
+        code: "IG_INFO_BAD_JSON"
+      });
+      publishedUrl = info.permalink ?? null;
+      if (typeof info.is_ai_generated === "boolean") {
+        aiLabelVerified = info.is_ai_generated;
+      }
     }
+  } catch {
+    // Non-fatal: media is already published; permalink read-back is best-effort
   }
 
   return {

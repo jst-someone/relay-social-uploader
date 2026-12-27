@@ -119,7 +119,12 @@ export function CalendarPage({
 
   const handleReschedule = async () => {
     if (!selected || !rescheduleVal) return;
-    const utcIso = new Date(rescheduleVal).toISOString();
+    const targetMs = Date.parse(rescheduleVal);
+    if (Number.isNaN(targetMs) || targetMs <= Date.now() + 60_000) {
+      notify("Pick a future date/time at least 1 minute from now.", "error");
+      return;
+    }
+    const utcIso = new Date(targetMs).toISOString();
     try {
       await api.reschedulePost(selected.id, utcIso);
       notify("Post rescheduled.", "success");

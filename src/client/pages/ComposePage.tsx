@@ -198,7 +198,7 @@ export function ComposePage({
   const [ytOverride, setYtOverride] = useState<Partial<YouTubeMetadata>>({
     categoryId: "22",
     defaultLanguage: "en",
-    privacyStatus: "private",
+    privacyStatus: "public",
     selfDeclaredMadeForKids: false,
     license: "youtube",
     embeddable: true,
@@ -249,7 +249,7 @@ export function ComposePage({
       tags: ytOverride.tags ?? [],
       categoryId: ytOverride.categoryId ?? "22",
       defaultLanguage: ytOverride.defaultLanguage ?? "en",
-      privacyStatus: ytOverride.privacyStatus ?? "private",
+      privacyStatus: ytOverride.privacyStatus ?? "public",
       selfDeclaredMadeForKids: Boolean(ytOverride.selfDeclaredMadeForKids),
       containsSyntheticMedia: ytOverride.containsSyntheticMedia ?? aiGenerated,
       hasPaidProductPlacement: ytOverride.hasPaidProductPlacement ?? paidPromotion,
@@ -366,6 +366,7 @@ export function ComposePage({
     if (localVideoUrl) URL.revokeObjectURL(localVideoUrl);
     const objectUrl = URL.createObjectURL(file);
     setLocalVideoUrl(objectUrl);
+    pendingCoverRef.current = null;
     setCoverPreviewUrl(null);
     setCoverKey(null);
     setProbe(null);
@@ -462,8 +463,12 @@ export function ComposePage({
       setProbeError(complete.probeError);
       setValidation(complete.validation);
       setUpload((prev) => ({ ...prev, phase: "ready", videoId: init.videoId }));
-      if (pendingCoverRef.current) {
-        const pending = pendingCoverRef.current;
+      const pending = pendingCoverRef.current as {
+        blob: Blob;
+        previewUrl: string;
+        contentType: string;
+      } | null;
+      if (pending) {
         pendingCoverRef.current = null;
         void uploadCoverBlobForVideo(init.videoId, pending.blob, pending.previewUrl, pending.contentType);
       }
@@ -1425,9 +1430,16 @@ export function ComposePage({
               <button type="button" onClick={() => setShowReview(false)} className="studio-btn-secondary text-xs">
                 Back to edit
               </button>
-              <button type="button" disabled={publishing} onClick={handleConfirmPublish} className="studio-btn-primary text-xs">
-                {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                Confirm & {scheduleMode === "schedule" ? "schedule" : "publish"} ({readyAccounts.length})
+              <button
+                type="button"
+                disabled={publishing || uploadingCover}
+                onClick={handleConfirmPublish}
+                className="studio-btn-primary text-xs"
+              >
+                {publishing || uploadingCover ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                {uploadingCover
+                  ? "Uploading cover..."
+                  : `Confirm & ${scheduleMode === "schedule" ? "schedule" : "publish"} (${readyAccounts.length})`}
               </button>
             </div>
           </div>

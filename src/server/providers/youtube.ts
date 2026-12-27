@@ -1,5 +1,11 @@
 import { config, getRedirectUri } from "../config.js";
-import { coverMimeTypeFromKey, fetchWithTimeout, safeJsonParse, UPLOAD_FETCH_TIMEOUT_MS } from "../http.js";
+import {
+  coverMimeTypeFromKey,
+  fetchTextWithTimeout,
+  fetchWithTimeout,
+  safeJsonParse,
+  UPLOAD_FETCH_TIMEOUT_MS
+} from "../http.js";
 import type { YouTubeMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -10,6 +16,7 @@ export const YOUTUBE_SCOPES = [
 
 // 8 MiB chunk size (multiple of 256 KiB as required by YouTube resumable upload protocol)
 export const YOUTUBE_CHUNK_BYTES = 8 * 1024 * 1024;
+const TOKEN_REFRESH_TIMEOUT_MS = 20_000;
 
 export function buildGoogleAuthUrl(state: string): string {
   const params = new URLSearchParams({
@@ -34,26 +41,30 @@ export async function exchangeGoogleCode(
   expiresIn: number;
   scopes: string;
 }> {
-  const res = await fetchFn("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      code,
-      client_id: config.google.clientId,
-      client_secret: config.google.clientSecret,
-      redirect_uri: getRedirectUri("google"),
-      grant_type: "authorization_code"
-    })
-  });
-  const text = await res.text();
+  const { res, text } = await fetchTextWithTimeout(
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        code,
+        client_id: config.google.clientId,
+        client_secret: config.google.clientSecret,
+        redirect_uri: getRedirectUri("google"),
+        grant_type: "authorization_code"
+      })
+    },
+    TOKEN_REFRESH_TIMEOUT_MS,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "GOOGLE_TOKEN_EXCHANGE_FAILED");
 
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     access_token: string;
     refresh_token?: string;
     expires_in: number;
     scope?: string;
-  };
+  }>(text, { code: "GOOGLE_TOKEN_BAD_JSON", retryable: true });
   return {
     accessToken: data.access_token,
     refreshToken: data.refresh_token ?? null,
@@ -66,23 +77,27 @@ export async function refreshGoogleToken(
   refreshToken: string,
   fetchFn: typeof fetch = fetch
 ): Promise<{ accessToken: string; refreshToken: string | null; expiresIn: number }> {
-  const res = await fetchFn("https://oauth2.googleapis.com/token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      refresh_token: refreshToken,
-      client_id: config.google.clientId,
-      client_secret: config.google.clientSecret,
-      grant_type: "refresh_token"
-    })
-  });
-  const text = await res.text();
+  const { res, text } = await fetchTextWithTimeout(
+    "https://oauth2.googleapis.com/token",
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        refresh_token: refreshToken,
+        client_id: config.google.clientId,
+        client_secret: config.google.clientSecret,
+        grant_type: "refresh_token"
+      })
+    },
+    TOKEN_REFRESH_TIMEOUT_MS,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "GOOGLE_REFRESH_FAILED");
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     access_token: string;
     refresh_token?: string;
     expires_in: number;
-  };
+  }>(text, { code: "GOOGLE_REFRESH_BAD_JSON", retryable: true });
   return {
     accessToken: data.access_token,
     refreshToken: data.refresh_token ?? null,
@@ -94,16 +109,17 @@ export async function fetchYouTubeChannel(
   accessToken: string,
   fetchFn: typeof fetch = fetch
 ): Promise<{ id: string; name: string; username: string | null; avatarUrl: string | null }> {
-  const res = await fetchFn(
+  const { res, text } = await fetchTextWithTimeout(
     "https://www.googleapis.com/youtube/v3/channels?part=snippet&mine=true",
     {
       headers: { Authorization: `Bearer ${accessToken}` }
-    }
+    },
+    undefined,
+    fetchFn
   );
-  const text = await res.text();
   if (!res.ok) throw classifyHttpError(res.status, text, "YOUTUBE_CHANNEL_FETCH_FAILED");
 
-  const data = JSON.parse(text) as {
+  const data = safeJsonParse<{
     items?: Array<{
       id: string;
       snippet?: {
@@ -112,7 +128,7 @@ export async function fetchYouTubeChannel(
         thumbnails?: { default?: { url?: string } };
       };
     }>;
-  };
+  }>(text, { code: "YOUTUBE_CHANNEL_BAD_JSON", retryable: true });
   const channel = data.items?.[0];
   if (!channel) {
     throw new ProviderError({
@@ -132,9 +148,11 @@ export async function revokeGoogleToken(
   token: string,
   fetchFn: typeof fetch = fetch
 ): Promise<void> {
-  await fetchFn(
+  await fetchWithTimeout(
     `https://oauth2.googleapis.com/revoke?token=${encodeURIComponent(token)}`,
-    { method: "POST" }
+    { method: "POST" },
+    15_000,
+    fetchFn
   ).catch(() => undefined);
 }
 
@@ -155,6 +173,9 @@ function parseRangeHeaderEnd(rangeHeader: string | null): number | null {
 export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutcome> {
   const fetchFn = ctx.fetchFn ?? fetch;
   const meta = ctx.metadata as unknown as YouTubeMetadata;
+
+  // Track whether videoId already existed before this run (avoids re-uploading cover on scheduled status checks)
+  const wasAlreadyUploaded = Boolean(ctx.remoteId);
 
   // Step 1: Initialize resumable upload session if not already saved
   let sessionUrl = ctx.uploadSessionUrl;
@@ -189,18 +210,22 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         }
       };
 
-      const initRes = await fetchFn(initUrl.toString(), {
-        method: "POST",
-        headers: {
-          Authorization: `Bearer ${ctx.accessToken}`,
-          "Content-Type": "application/json; charset=UTF-8",
-          "X-Upload-Content-Length": String(ctx.sizeBytes),
-          "X-Upload-Content-Type": ctx.mimeType || "video/mp4"
+      const { res: initRes, text: initText } = await fetchTextWithTimeout(
+        initUrl.toString(),
+        {
+          method: "POST",
+          headers: {
+            Authorization: `Bearer ${ctx.accessToken}`,
+            "Content-Type": "application/json; charset=UTF-8",
+            "X-Upload-Content-Length": String(ctx.sizeBytes),
+            "X-Upload-Content-Type": ctx.mimeType || "video/mp4"
+          },
+          body: JSON.stringify(body)
         },
-        body: JSON.stringify(body)
-      });
+        undefined,
+        fetchFn
+      );
 
-      const initText = await initRes.text();
       if (!initRes.ok) {
         throw classifyHttpError(initRes.status, initText, "YOUTUBE_INIT_FAILED");
       }
@@ -221,17 +246,25 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       });
     } else {
       // Probe existing resumable session offset so restarts resume cleanly
-      const probeRes = await fetchFn(sessionUrl, {
-        method: "PUT",
-        headers: {
-          Authorization: `Bearer ${ctx.accessToken}`,
-          "Content-Length": "0",
-          "Content-Range": `bytes */${ctx.sizeBytes}`
-        }
-      });
+      const { res: probeRes, text: probeText } = await fetchTextWithTimeout(
+        sessionUrl,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${ctx.accessToken}`,
+            "Content-Length": "0",
+            "Content-Range": `bytes */${ctx.sizeBytes}`
+          }
+        },
+        undefined,
+        fetchFn
+      );
 
       if (probeRes.status === 200 || probeRes.status === 201) {
-        const doneData = (await probeRes.json()) as { id?: string };
+        const doneData = safeJsonParse<{ id?: string }>(probeText, {
+          code: "YOUTUBE_PROBE_BAD_JSON",
+          needsCheck: true
+        });
         videoId = doneData.id ?? null;
         if (videoId) {
           await ctx.saveProgress({
@@ -248,7 +281,6 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
           await ctx.saveProgress({ uploadOffset: offset });
         }
       } else if (probeRes.status === 404 || probeRes.status === 410) {
-        // Session expired — clear it so a fresh retry starts clean
         await ctx.saveProgress({ uploadSessionUrl: null, uploadOffset: 0 });
         throw new ProviderError({
           code: "YOUTUBE_SESSION_EXPIRED",
@@ -256,7 +288,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
           retryable: true
         });
       } else if (!probeRes.ok) {
-        throw classifyHttpError(probeRes.status, await probeRes.text(), "YOUTUBE_PROBE_FAILED");
+        throw classifyHttpError(probeRes.status, probeText, "YOUTUBE_PROBE_FAILED");
       }
     }
 
@@ -329,8 +361,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     });
   }
 
-  // Step 3: Optional custom thumbnail upload
-  if (ctx.coverKey) {
+  // Step 3: Optional custom thumbnail upload (only once right after upload — never repeat on scheduled checks)
+  if (ctx.coverKey && !wasAlreadyUploaded) {
     const coverBuf = await ctx.getCoverBuffer();
     if (coverBuf) {
       const thumbRes = await fetchWithTimeout(
@@ -352,8 +384,8 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     }
   }
 
-  // Step 4: Read back actual privacy & processing status (important for unverified GCP apps)
-  const checkRes = await fetchWithTimeout(
+  // Step 4: Read back actual privacy & processing status (important for unverified GCP apps & scheduled publish checks)
+  const { res: checkRes, text: checkText } = await fetchTextWithTimeout(
     `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id=${encodeURIComponent(videoId)}`,
     {
       headers: { Authorization: `Bearer ${ctx.accessToken}` }
@@ -367,7 +399,6 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   let aiLabelVerified: boolean | null = null;
 
   if (checkRes.ok) {
-    const checkText = await checkRes.text();
     const checkData = safeJsonParse<{
       items?: Array<{
         status?: {
@@ -399,9 +430,24 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         aiLabelVerified = item.status.containsSyntheticMedia;
       }
     }
+  } else if (wasAlreadyUploaded && meta.publishAt) {
+    // Scheduled status check failed — let runner retry propagation check later
+    return {
+      status: "scheduled",
+      remoteId: videoId,
+      publishedUrl: `https://www.youtube.com/watch?v=${videoId}`,
+      nextPollDelayMs: 120_000
+    };
   }
 
-  const finalStatus = meta.publishAt ? "scheduled" : "published";
+  const publishAtMs = meta.publishAt ? Date.parse(meta.publishAt) : NaN;
+  const isFutureScheduled =
+    Boolean(meta.publishAt) &&
+    Number.isFinite(publishAtMs) &&
+    publishAtMs > Date.now() &&
+    actualPrivacy !== "public";
+
+  const finalStatus = isFutureScheduled ? "scheduled" : "published";
   return {
     status: finalStatus,
     remoteId: videoId,

@@ -89,6 +89,7 @@ function AppShell() {
   const [notifOpen, setNotifOpen] = useState(false);
   const [seenNotifIds] = useState<Set<string>>(() => new Set());
   const [initialNotifsLoaded, setInitialNotifsLoaded] = useState(false);
+  const [browserNotifsEnabled, setBrowserNotifsEnabled] = useState(false);
   const [route, setRoute] = useState<Route>(() => parseRoute(window.location.pathname));
   const [dark, setDark] = useState(() => {
     try {
@@ -101,6 +102,18 @@ function AppShell() {
     }
   });
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
+
+  const toggleTheme = useCallback(() => {
+    setDark((prev) => {
+      const next = !prev;
+      try {
+        window.localStorage.setItem("relay_theme", next ? "dark" : "light");
+      } catch {
+        // ignore storage errors
+      }
+      return next;
+    });
+  }, []);
 
   const navigate = useCallback((next: Route) => {
     setRoute(next);
@@ -120,11 +133,6 @@ function AppShell() {
 
   useEffect(() => {
     document.documentElement.classList.toggle("dark", dark);
-    try {
-      window.localStorage.setItem("relay_theme", dark ? "dark" : "light");
-    } catch {
-      // ignore storage errors
-    }
   }, [dark]);
 
   const loadAccounts = useCallback(async () => {
@@ -142,13 +150,14 @@ function AppShell() {
       const list = Array.isArray(res.notifications) ? res.notifications : [];
       if (
         initialNotifsLoaded &&
+        browserNotifsEnabled &&
         typeof Notification !== "undefined" &&
         Notification.permission === "granted"
       ) {
         for (const n of list) {
           if (!n.readAt && !seenNotifIds.has(n.id)) {
             try {
-              new Notification(n.title, { body: n.message });
+              new Notification(n.title, { body: n.message, tag: n.id });
             } catch {
               // ignore browser notification errors
             }
@@ -162,13 +171,17 @@ function AppShell() {
     } catch {
       // ignore
     }
-  }, [initialNotifsLoaded, seenNotifIds]);
+  }, [browserNotifsEnabled, initialNotifsLoaded, seenNotifIds]);
 
   const checkSession = useCallback(async () => {
     try {
       const session = await api.getSession();
       setConfigStatus(session);
-      await Promise.all([loadAccounts(), loadNotifications()]);
+      const settingsPromise = api
+        .getSettings()
+        .then((r) => setBrowserNotifsEnabled(Boolean(r.settings.browserNotificationsEnabled)))
+        .catch(() => undefined);
+      await Promise.all([loadAccounts(), loadNotifications(), settingsPromise]);
     } catch {
       setConfigStatus(null);
     } finally {
@@ -189,6 +202,11 @@ function AppShell() {
 
   const handleLogout = async () => {
     await api.logout().catch(() => undefined);
+    seenNotifIds.clear();
+    setInitialNotifsLoaded(false);
+    setBrowserNotifsEnabled(false);
+    setNotifications([]);
+    setUnreadCount(0);
     setConfigStatus(null);
     setAccounts([]);
     notify("Signed out.", "info");
@@ -316,7 +334,7 @@ function AppShell() {
           </span>
           <button
             type="button"
-            onClick={() => setDark((d) => !d)}
+            onClick={toggleTheme}
             className="studio-btn-ghost p-1.5"
             aria-label="Toggle color theme"
             title={dark ? "Switch to light theme" : "Switch to dark theme"}
@@ -355,7 +373,7 @@ function AppShell() {
           <div className="flex items-center gap-1">
             <button
               type="button"
-              onClick={() => setDark((d) => !d)}
+              onClick={toggleTheme}
               className="studio-btn-ghost p-2"
               aria-label="Toggle color theme"
             >

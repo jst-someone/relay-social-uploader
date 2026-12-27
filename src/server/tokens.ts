@@ -42,36 +42,22 @@ export class NeedsReconnectError extends Error {
   platform: Platform;
 }
 
-function isTransientRefreshNetworkError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = `${err.name} ${err.message}`.toLowerCase();
-  return (
-    msg.includes("abort") ||
-    msg.includes("timeout") ||
-    msg.includes("timed out") ||
-    msg.includes("econnreset") ||
-    msg.includes("etimedout") ||
-    msg.includes("enotfound") ||
-    msg.includes("eai_again") ||
-    msg.includes("fetch failed") ||
-    msg.includes("socket hang up")
-  );
-}
-
 /**
- * Classifies token refresh errors so transient 429/5xx/network outages retry
- * instead of forcing account reconnection.
+ * Classifies token refresh errors conservatively:
+ * - Only explicit auth failures (NeedsReconnectError, 401, Meta 190, invalid_grant,
+ *   permanent 400/403 from OAuth token endpoint) force account reconnection.
+ * - Transient 429/5xx, network/timeout errors, and unknown runtime errors stay retryable
+ *   so an unexpected blip never disconnects a healthy account.
  */
 export function classifyRefreshFailure(err: unknown): "reconnect" | "retryable" {
   if (err instanceof NeedsReconnectError) return "reconnect";
   if (err instanceof ProviderError) {
     if (err.needsReconnect) return "reconnect";
     if (err.retryable) return "retryable";
-    if (err.httpStatus && err.httpStatus >= 400 && err.httpStatus < 500) return "reconnect";
+    if (err.httpStatus === 400 || err.httpStatus === 403) return "reconnect";
     return "retryable";
   }
-  if (isTransientRefreshNetworkError(err)) return "retryable";
-  return "reconnect";
+  return "retryable";
 }
 
 function advisoryLockKeyForAccount(accountId: string): [number, number] {
@@ -87,14 +73,15 @@ function advisoryLockKeyForAccount(accountId: string): [number, number] {
 
 /**
  * Returns a valid decrypted access token for an account.
- * Uses a transaction-scoped advisory lock during refresh (so rotating tokens like
- * TikTok never race), never holds a row lock across failed rollbacks, and commits
- * `needs_reconnect` OUTSIDE any rolled-back transaction so permanent auth failures
- * stop retrying immediately.
+ * - Uses pg_advisory_xact_lock during refresh so rotating tokens (TikTok) never race.
+ * - Pass staleAccessToken when force-refreshing after a 401 so a second caller does
+ *   not double-rotate a token that another caller already refreshed.
+ * - Commits `needs_reconnect` OUTSIDE any rolled-back transaction so permanent auth
+ *   failures stop retrying immediately.
  */
 export async function getValidToken(
   accountId: string,
-  options: { forceRefresh?: boolean } = {}
+  options: { forceRefresh?: boolean; staleAccessToken?: string } = {}
 ): Promise<{
   account: SocialAccountRow;
   accessToken: string;
@@ -118,7 +105,8 @@ export async function getValidToken(
   const expiresAtMs = initialAccount.expires_at ? initialAccount.expires_at.getTime() : null;
   const isNearExpiry =
     bufferMs > 0 && expiresAtMs !== null && expiresAtMs - Date.now() <= bufferMs;
-  const shouldRefresh = isNearExpiry || (Boolean(options.forceRefresh) && initialAccount.platform !== "facebook");
+  const shouldRefresh =
+    isNearExpiry || (Boolean(options.forceRefresh) && initialAccount.platform !== "facebook");
 
   if (!shouldRefresh) {
     const currentAccess = decryptToken(initialAccount.access_token_enc, config.tokenEncKey);
@@ -127,18 +115,20 @@ export async function getValidToken(
 
   const [lockA, lockB] = advisoryLockKeyForAccount(accountId);
   let accountForError: SocialAccountRow = initialAccount;
+  let accountDeleted = false;
 
   try {
     return await withTransaction(async (client) => {
-      // Serialize concurrent refreshes for this account without blocking unrelated reads
+      // Serialize concurrent refreshes for this account; auto-released on COMMIT/ROLLBACK
       await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
 
       const res = await client.query<SocialAccountRow>(
         `SELECT * FROM social_accounts WHERE id = $1`,
         [accountId]
       );
-      if (res.rowCount === 0) {
-        throw new Error(`Connected account ${accountId} was not found.`);
+      if (res.rowCount === 0 || !res.rows[0]) {
+        accountDeleted = true;
+        throw new Error(`Connected account ${accountId} was disconnected during token refresh.`);
       }
       const account = res.rows[0];
       accountForError = account;
@@ -150,13 +140,23 @@ export async function getValidToken(
         );
       }
 
+      const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey);
+
+      // If another caller already rotated this token while we waited for the lock, reuse it!
+      if (
+        options.forceRefresh &&
+        options.staleAccessToken &&
+        currentAccess !== options.staleAccessToken
+      ) {
+        return { account, accessToken: currentAccess };
+      }
+
       const freshBuffer = REFRESH_BUFFER_MS[account.platform];
       const freshExp = account.expires_at ? account.expires_at.getTime() : null;
       const stillNeedsRefresh =
         Boolean(options.forceRefresh) ||
         (freshBuffer > 0 && freshExp !== null && freshExp - Date.now() <= freshBuffer);
 
-      const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey);
       if (!stillNeedsRefresh || account.platform === "facebook") {
         return { account, accessToken: currentAccess };
       }
@@ -185,6 +185,10 @@ export async function getValidToken(
            RETURNING *`,
           [account.id, newAccessEnc, newRefreshEnc, newExpiresAt.toISOString()]
         );
+        if (!updated.rows[0]) {
+          accountDeleted = true;
+          throw new Error(`Connected account ${account.id} was disconnected during token update.`);
+        }
         return { account: updated.rows[0], accessToken: refreshed.accessToken };
       }
 
@@ -204,6 +208,10 @@ export async function getValidToken(
            RETURNING *`,
           [account.id, newAccessEnc, newExpiresAt.toISOString()]
         );
+        if (!updated.rows[0]) {
+          accountDeleted = true;
+          throw new Error(`Connected account ${account.id} was disconnected during token update.`);
+        }
         return { account: updated.rows[0], accessToken: refreshed.accessToken };
       }
 
@@ -214,7 +222,6 @@ export async function getValidToken(
         const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
         const refreshed = await refreshTikTokToken(refreshToken);
         const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
-        // Save rotated refresh token every single time per TikTok OAuth rules
         const newRefreshEnc = encryptToken(refreshed.refreshToken, config.tokenEncKey);
         const newExpiresAt = new Date(Date.now() + refreshed.expiresIn * 1000);
         const newRefreshExpiresAt = new Date(Date.now() + refreshed.refreshExpiresIn * 1000);
@@ -238,12 +245,19 @@ export async function getValidToken(
             newRefreshExpiresAt.toISOString()
           ]
         );
+        if (!updated.rows[0]) {
+          accountDeleted = true;
+          throw new Error(`Connected account ${account.id} was disconnected during token update.`);
+        }
         return { account: updated.rows[0], accessToken: refreshed.accessToken };
       }
 
       return { account, accessToken: currentAccess };
     });
   } catch (err) {
+    if (accountDeleted) {
+      throw err;
+    }
     const message = err instanceof Error ? err.message : "Token refresh failed.";
     const classification = classifyRefreshFailure(err);
     if (classification === "retryable") {
@@ -254,7 +268,7 @@ export async function getValidToken(
         httpStatus: err instanceof ProviderError ? err.httpStatus : undefined
       });
     }
-    // Commit needs_reconnect OUTSIDE the rolled-back transaction so it always persists!
+    // Commit needs_reconnect OUTSIDE the rolled-back transaction so it always persists
     await markAccountNeedsReconnect(accountForError.id, message).catch(() => undefined);
     throw new NeedsReconnectError(accountForError.platform, message);
   }

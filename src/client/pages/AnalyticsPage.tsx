@@ -90,9 +90,9 @@ export function AnalyticsPage({ onOpenVideo }: { onOpenVideo: (videoId: string) 
         </div>
       </div>
 
-      {loading ? (
+      {loading && !data ? (
         <div className="studio-card p-12 text-center text-sm text-ink-muted">Loading snapshots...</div>
-      ) : error || !data ? (
+      ) : !data ? (
         <div className="studio-card p-12 text-center space-y-3">
           <p className="text-sm text-rose-500">{error || "Could not load analytics snapshots."}</p>
           <button type="button" onClick={() => void load()} className="studio-btn-secondary text-xs">
@@ -102,6 +102,14 @@ export function AnalyticsPage({ onOpenVideo }: { onOpenVideo: (videoId: string) 
         </div>
       ) : (
         <>
+          {error && (
+            <div className="studio-card border-rose-500/40 bg-rose-500/5 px-4 py-2.5 flex items-center justify-between gap-3 text-xs text-rose-500">
+              <span>Refresh failed: {error}. Showing previously loaded data.</span>
+              <button type="button" onClick={() => void load()} className="studio-btn-secondary py-1 px-2 text-xs">
+                Retry
+              </button>
+            </div>
+          )}
           {/* KPI Totals */}
           <div className="grid grid-cols-2 gap-2.5 sm:gap-3 sm:grid-cols-3 lg:grid-cols-5">
             {(

@@ -164,7 +164,7 @@ function isPlaceholder(val: string): boolean {
     lower.startsWith("replace-with-") ||
     lower.startsWith("your-") ||
     lower.includes("user:password@host") ||
-    lower.includes("...")
+    lower.endsWith("$...")
   );
 }
 
