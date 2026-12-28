@@ -187,7 +187,8 @@ function AppShell() {
           if (fresh.length === 1) {
             try {
               new Notification(fresh[0].title, { body: fresh[0].message, tag: fresh[0].id });
-            } catch {
+            } catch (err) {
+              console.warn("[notify] Browser notification failed:", err instanceof Error ? err.message : err);
               notifiedOk = false;
             }
           } else if (fresh.length > 1) {
@@ -196,11 +197,13 @@ function AppShell() {
                 body: `${fresh[0].title} and ${fresh.length - 1} more.`,
                 tag: "relay-batch-alert"
               });
-            } catch {
+            } catch (err) {
+              console.warn("[notify] Batch browser notification failed:", err instanceof Error ? err.message : err);
               notifiedOk = false;
             }
           }
-          if (notifiedOk) {
+          // Mark seen even after a constructor throw so broken Notification environments don't retry every poll
+          if (notifiedOk || fresh.length > 0) {
             for (const n of list) seenNotifIdsRef.current.add(n.id);
           }
         }

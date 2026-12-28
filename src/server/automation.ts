@@ -397,12 +397,19 @@ export async function runAutomationTick(): Promise<number> {
             validateMeta(acc.platform, buildMetadata(acc, preCaption, tags)).valid
           );
           if (preValidAccounts.length === 0 && !canTryAi) {
-            markInvalidCooldown(rule.id, video.id);
-            await recordLog(
-              "warn",
-              "automation",
-              `Skipped "${baseTitle}" for rule "${rule.name}" (cooldown 1h): base metadata invalid for all target accounts.`
-            );
+            if (unmatchedPlatforms.size === 0) {
+              markInvalidCooldown(rule.id, video.id);
+              await recordLog(
+                "warn",
+                "automation",
+                `Skipped "${baseTitle}" for rule "${rule.name}" (cooldown 1h): base metadata invalid for all target accounts.`
+              );
+            } else {
+              await logStallThrottled(
+                `mixed-invalid-unmatched:${rule.id}:${video.id}`,
+                `Rule "${rule.name}": "${baseTitle}" invalid on slot-matched accounts while waiting for slots on ${Array.from(unmatchedPlatforms).join(", ")}.`
+              );
+            }
             continue;
           }
 
@@ -501,7 +508,7 @@ export async function runAutomationTick(): Promise<number> {
               videoId: video.id
             });
             break; // One new video per rule per tick
-          } else if (metadataInvalidCount > 0) {
+          } else if (metadataInvalidCount > 0 && unmatchedPlatforms.size === 0) {
             markInvalidCooldown(rule.id, video.id);
           }
         }

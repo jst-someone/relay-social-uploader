@@ -148,6 +148,10 @@ async function main() {
 
   // Periodic background timers (optional cleanup, automation, IG token refresh, daily analytics)
   const cleanupTimer = setInterval(() => trackBg(runR2Cleanup), 6 * 60 * 60 * 1000);
+  const deletingRecoveryTimer = setInterval(
+    () => trackBg(recoverStrandedDeletingVideos),
+    30 * 60 * 1000
+  );
   const automationTimer = setInterval(() => trackBg(runAutomationTick), 10 * 60 * 1000);
   const tokenRefreshTimer = setInterval(() => trackBg(refreshExpiringInstagramTokens), 12 * 60 * 60 * 1000);
   const analyticsTimer = setInterval(() => trackBg(collectDailyAnalytics), 24 * 60 * 60 * 1000);
@@ -159,6 +163,7 @@ async function main() {
     console.log("[server] Shutting down gracefully...");
     stopJobRunner();
     clearInterval(cleanupTimer);
+    clearInterval(deletingRecoveryTimer);
     clearInterval(automationTimer);
     clearInterval(tokenRefreshTimer);
     clearInterval(analyticsTimer);

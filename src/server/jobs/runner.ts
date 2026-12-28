@@ -1,5 +1,5 @@
 import crypto from "node:crypto";
-import { query, withTransaction } from "../db.js";
+import { getPool, query, withTransaction } from "../db.js";
 import { recordLog } from "../logger.js";
 import { createNotification } from "../notifications.js";
 import {
@@ -236,16 +236,38 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
   let lastHeartbeatOkMs = Date.now();
   const lockAbort = new AbortController();
 
-  // Heartbeat refreshes locked_at while long uploads are active; stops itself & aborts in-flight work
-  // if lock is lost OR if DB stays unreachable long enough to approach the 5-min stale-lock reclaim.
+  // Heartbeat refreshes locked_at while long uploads are active; single-flight prevents pool pile-up
+  // if DB hangs, and aborts in-flight work if lock is lost OR DB stays unreachable near stale reclaim.
+  let heartbeatInFlight = false;
   const heartbeat = setInterval(() => {
     if (lockLost) return;
+    const staleRiskMs = (STALE_LOCK_MINUTES - 1) * 60_000;
+    if (heartbeatInFlight) {
+      const msSinceOk = Date.now() - lastHeartbeatOkMs;
+      if (msSinceOk >= staleRiskMs) {
+        lockLost = true;
+        lockAbort.abort(
+          new Error("Job lock heartbeat hung near stale window; aborting to prevent duplicate publish.")
+        );
+      }
+      return;
+    }
+    heartbeatInFlight = true;
+    const hbQuery = getPool().query({
+      text: `UPDATE platform_posts SET locked_at = NOW() WHERE id = $1 AND lock_token = $2`,
+      values: [job.id, lockToken],
+      query_timeout: 15_000
+    } as unknown as string);
+    // Ensure a late rejection on the underlying query never triggers unhandledRejection
+    void hbQuery
+      .finally(() => {
+        heartbeatInFlight = false;
+      })
+      .catch(() => undefined);
+
     let hbTimer: NodeJS.Timeout | undefined;
     void Promise.race([
-      query(
-        `UPDATE platform_posts SET locked_at = NOW() WHERE id = $1 AND lock_token = $2`,
-        [job.id, lockToken]
-      ),
+      hbQuery,
       new Promise<never>((_, reject) => {
         hbTimer = setTimeout(() => reject(new Error("Heartbeat query timed out after 15000ms.")), 15_000);
         hbTimer.unref?.();
@@ -264,7 +286,6 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       })
       .catch((err) => {
         consecutiveHeartbeatFailures++;
-        const staleRiskMs = (STALE_LOCK_MINUTES - 1) * 60_000;
         const msSinceOk = Date.now() - lastHeartbeatOkMs;
         console.warn(
           `[runner] Heartbeat error (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}, ${Math.round(msSinceOk / 1000)}s since last ok) for post ${job.id}:`,

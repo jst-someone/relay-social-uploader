@@ -98,11 +98,49 @@ export function ConnectionsPage({
 
   const [fbSelectionId, setFbSelectionId] = useState<string | null>(null);
   const [fbPages, setFbPages] = useState<PendingFacebookPage[]>([]);
+  const [fbPickerError, setFbPickerError] = useState<string | null>(null);
   const [igSelectionId, setIgSelectionId] = useState<string | null>(null);
   const [igAccounts, setIgAccounts] = useState<
     Array<{ id: string; name: string; username: string | null; avatarUrl: string | null }>
   >([]);
+  const [igPickerError, setIgPickerError] = useState<string | null>(null);
   const [selectingPage, setSelectingPage] = useState(false);
+
+  const loadPendingFb = (selectionId: string) => {
+    setFbPickerError(null);
+    api
+      .getPendingFacebookPages(selectionId)
+      .then((res) => setFbPages(res.pages))
+      .catch((e: Error) => {
+        setFbPickerError(e.message);
+        notify(e.message, "error");
+      });
+  };
+
+  const loadPendingIg = (selectionId: string) => {
+    setIgPickerError(null);
+    api
+      .getPendingInstagramAccounts(selectionId)
+      .then((res) => setIgAccounts(res.accounts))
+      .catch((e: Error) => {
+        setIgPickerError(e.message);
+        notify(e.message, "error");
+      });
+  };
+
+  const closeFbPicker = () => {
+    if (fbSelectionId) void api.cancelPendingSelection(fbSelectionId).catch(() => undefined);
+    setFbSelectionId(null);
+    setFbPages([]);
+    setFbPickerError(null);
+  };
+
+  const closeIgPicker = () => {
+    if (igSelectionId) void api.cancelPendingSelection(igSelectionId).catch(() => undefined);
+    setIgSelectionId(null);
+    setIgAccounts([]);
+    setIgPickerError(null);
+  };
 
   useEffect(() => {
     const params = new URLSearchParams(window.location.search);
@@ -120,17 +158,11 @@ export function ConnectionsPage({
       window.history.replaceState({}, "", "/connections");
     } else if (pickFb) {
       setFbSelectionId(pickFb);
-      api
-        .getPendingFacebookPages(pickFb)
-        .then((res) => setFbPages(res.pages))
-        .catch((e) => notify(e.message, "error"));
+      loadPendingFb(pickFb);
       window.history.replaceState({}, "", "/connections");
     } else if (pickIg) {
       setIgSelectionId(pickIg);
-      api
-        .getPendingInstagramAccounts(pickIg)
-        .then((res) => setIgAccounts(res.accounts))
-        .catch((e) => notify(e.message, "error"));
+      loadPendingIg(pickIg);
       window.history.replaceState({}, "", "/connections");
     }
   }, [notify, onAccountsChanged]);
@@ -139,8 +171,8 @@ export function ConnectionsPage({
     if (!fbSelectionId && !igSelectionId) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !selectingPage) {
-        setFbSelectionId(null);
-        setIgSelectionId(null);
+        if (fbSelectionId) closeFbPicker();
+        if (igSelectionId) closeIgPicker();
       }
     };
     window.addEventListener("keydown", onKey);
@@ -460,38 +492,54 @@ export function ConnectionsPage({
               <button
                 type="button"
                 disabled={selectingPage}
-                onClick={() => setFbSelectionId(null)}
+                onClick={closeFbPicker}
                 className="studio-btn-ghost p-2"
                 aria-label="Close"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="space-y-2 max-h-72 overflow-y-auto">
-              {fbPages.map((p) => (
+            {fbPickerError ? (
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-400 space-y-2">
+                <p>{fbPickerError}</p>
                 <button
-                  key={p.id}
                   type="button"
-                  disabled={selectingPage}
-                  onClick={() => handlePickPage(p.id)}
-                  className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
+                  onClick={() => fbSelectionId && loadPendingFb(fbSelectionId)}
+                  className="studio-btn-secondary text-xs"
                 >
-                  {p.pictureUrl ? (
-                    <img src={p.pictureUrl} alt="" className="h-9 w-9 rounded-lg object-cover" />
-                  ) : (
-                    <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-surface-muted">
-                      <PlatformIcon platform="facebook" className="h-5 w-5" />
-                    </div>
-                  )}
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-ink">{p.name}</p>
-                    <p className="truncate text-xs text-ink-muted">
-                      {p.category || "Page"} · ID {p.id}
-                    </p>
-                  </div>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
                 </button>
-              ))}
-            </div>
+              </div>
+            ) : fbPages.length === 0 ? (
+              <p className="py-4 text-center text-xs text-ink-muted">Loading available Pages…</p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {fbPages.map((p) => (
+                  <button
+                    key={p.id}
+                    type="button"
+                    disabled={selectingPage}
+                    onClick={() => handlePickPage(p.id)}
+                    className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
+                  >
+                    {p.pictureUrl ? (
+                      <img src={p.pictureUrl} alt="" className="h-9 w-9 rounded-lg object-cover" />
+                    ) : (
+                      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-surface-muted">
+                        <PlatformIcon platform="facebook" className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-ink">{p.name}</p>
+                      <p className="truncate text-xs text-ink-muted">
+                        {p.category || "Page"} · ID {p.id}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}
@@ -515,38 +563,54 @@ export function ConnectionsPage({
               <button
                 type="button"
                 disabled={selectingPage}
-                onClick={() => setIgSelectionId(null)}
+                onClick={closeIgPicker}
                 className="studio-btn-ghost p-2"
                 aria-label="Close"
               >
                 <X className="h-4 w-4" />
               </button>
             </div>
-            <div className="space-y-2 max-h-72 overflow-y-auto">
-              {igAccounts.map((a) => (
+            {igPickerError ? (
+              <div className="rounded-lg border border-red-500/30 bg-red-500/10 p-3 text-xs text-red-400 space-y-2">
+                <p>{igPickerError}</p>
                 <button
-                  key={a.id}
                   type="button"
-                  disabled={selectingPage}
-                  onClick={() => handlePickIgAccount(a.id)}
-                  className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
+                  onClick={() => igSelectionId && loadPendingIg(igSelectionId)}
+                  className="studio-btn-secondary text-xs"
                 >
-                  {a.avatarUrl ? (
-                    <img src={a.avatarUrl} alt="" className="h-9 w-9 rounded-full object-cover" />
-                  ) : (
-                    <div className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-muted">
-                      <PlatformIcon platform="instagram" className="h-5 w-5" />
-                    </div>
-                  )}
-                  <div className="min-w-0">
-                    <p className="truncate text-sm font-medium text-ink">{a.name}</p>
-                    <p className="truncate text-xs text-ink-muted">
-                      {a.username || "Instagram"} · ID {a.id}
-                    </p>
-                  </div>
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Retry
                 </button>
-              ))}
-            </div>
+              </div>
+            ) : igAccounts.length === 0 ? (
+              <p className="py-4 text-center text-xs text-ink-muted">Loading available Instagram accounts…</p>
+            ) : (
+              <div className="space-y-2 max-h-72 overflow-y-auto">
+                {igAccounts.map((a) => (
+                  <button
+                    key={a.id}
+                    type="button"
+                    disabled={selectingPage}
+                    onClick={() => handlePickIgAccount(a.id)}
+                    className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
+                  >
+                    {a.avatarUrl ? (
+                      <img src={a.avatarUrl} alt="" className="h-9 w-9 rounded-full object-cover" />
+                    ) : (
+                      <div className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-muted">
+                        <PlatformIcon platform="instagram" className="h-5 w-5" />
+                      </div>
+                    )}
+                    <div className="min-w-0">
+                      <p className="truncate text-sm font-medium text-ink">{a.name}</p>
+                      <p className="truncate text-xs text-ink-muted">
+                        {a.username || "Instagram"} · ID {a.id}
+                      </p>
+                    </div>
+                  </button>
+                ))}
+              </div>
+            )}
           </div>
         </div>
       )}

@@ -45,7 +45,7 @@ import {
   YOUTUBE_CATEGORIES,
   youtubeTagsCharCount
 } from "../../shared/validation";
-import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
+import { api, ApiError, computeFileSha256, uploadChunkWithProgress } from "../api";
 import { AiAssistantModal } from "../components/AiAssistantDrawer";
 import { CoverPicker } from "../components/CoverPicker";
 import { PlatformIcon } from "../components/Icons";
@@ -539,7 +539,7 @@ export function ComposePage({
     setCoverPreviewUrl(previewUrl);
     setUploadingCover(true);
     try {
-      const { coverKey: key, uploadUrl } = await api.requestCoverUpload(targetVideoId, contentType);
+      const { coverKey: key, coverToken, uploadUrl } = await api.requestCoverUpload(targetVideoId, contentType);
       if (coverGenRef.current !== gen) return;
       const putRes = await fetch(uploadUrl, {
         method: "PUT",
@@ -548,14 +548,17 @@ export function ComposePage({
       });
       if (!putRes.ok) throw new Error(`Cover upload failed (${putRes.status})`);
       if (coverGenRef.current !== gen) return;
-      await api.confirmCoverUpload(targetVideoId, key);
+      await api.confirmCoverUpload(targetVideoId, key, coverToken);
       if (coverGenRef.current !== gen) return;
       setCoverKey(key);
       notify("Custom cover uploaded and verified on Backblaze B2.", "success");
     } catch (err) {
       if (coverGenRef.current !== gen) return;
-      setCoverPreviewUrl(null);
-      setCoverKey(null);
+      const isRetryable = err instanceof ApiError && err.status >= 500;
+      if (!isRetryable) {
+        setCoverPreviewUrl(null);
+        setCoverKey(null);
+      }
       notify(err instanceof Error ? err.message : "Cover upload failed.", "error");
     } finally {
       if (coverGenRef.current === gen) setUploadingCover(false);

@@ -87,6 +87,10 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ selectionId, accountId })
     }),
+  cancelPendingSelection: (selectionId: string) =>
+    request<{ ok: boolean }>(`/api/oauth/pending/${encodeURIComponent(selectionId)}`, {
+      method: "DELETE"
+    }),
 
   initUpload: (
     filename: string,
@@ -124,14 +128,14 @@ export const api = {
   abortUpload: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/abort`, { method: "POST" }),
   requestCoverUpload: (videoId: string, contentType: string) =>
-    request<{ coverKey: string; uploadUrl: string }>(`/api/uploads/${videoId}/cover`, {
+    request<{ coverKey: string; coverToken: string; uploadUrl: string }>(`/api/uploads/${videoId}/cover`, {
       method: "POST",
       body: JSON.stringify({ contentType })
     }),
-  confirmCoverUpload: (videoId: string, coverKey: string) =>
+  confirmCoverUpload: (videoId: string, coverKey: string, coverToken: string) =>
     request<{ ok: boolean; coverKey: string; sizeBytes: number }>(`/api/uploads/${videoId}/cover/confirm`, {
       method: "POST",
-      body: JSON.stringify({ coverKey })
+      body: JSON.stringify({ coverKey, coverToken })
     }),
   clearCover: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/cover`, { method: "DELETE" }),

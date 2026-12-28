@@ -12,9 +12,9 @@ const SECRET_PATTERNS = [
   /Bearer\s+[A-Za-z0-9._~+/-]+=*/gi,
   /OAuth\s+[A-Za-z0-9._~+/-]+=*/gi,
   /(postgres(?:ql)?:\/\/[^:\s/]+:)([^@\s]+)(@)/gi,
-  /\b(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|apiKey|accessToken|refreshToken|clientSecret|appSecret|b2AppKey|secretAccessKey|private_?key|session[-_]?id|password|secret|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s]+)/gi,
-  /(['"])(access_token|refresh_token|fb_exchange_token|client_secret|app_secret|api_key|apiKey|accessToken|refreshToken|clientSecret|appSecret|private_?key|session[-_]?id|authorization|cookie|password|secret)\1\s*:\s*(['"])((?:\\.|[^'"\\])+)\3/gi,
-  /\b(authorization|x-cron-secret|cookie|password|secret|private_?key|session[-_]?id|api_key|apiKey|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken)\s*:\s*([^\s,}"']+)/gi
+  /\b(access_token|refresh_token|input_token|fb_exchange_token|client_secret|app_secret|api_key|apiKey|accessToken|refreshToken|inputToken|clientSecret|appSecret|b2AppKey|secretAccessKey|private_?key|session[-_]?id|password|secret|code|key|authorization|x-cron-secret|cookie|b2_app_key|secret_access_key|code_verifier|X-Amz-Signature|X-Amz-Credential|X-Amz-Security-Token)=([^&\s]+)/gi,
+  /(['"])(access_token|refresh_token|input_token|fb_exchange_token|client_secret|app_secret|api_key|apiKey|accessToken|refreshToken|inputToken|clientSecret|appSecret|private_?key|session[-_]?id|authorization|cookie|password|secret)\1\s*:\s*(['"])((?:\\.|[^'"\\])+)\3/gi,
+  /\b(authorization|x-cron-secret|cookie|password|secret|private_?key|session[-_]?id|input_token|inputToken|api_key|apiKey|client_secret|clientSecret|access_token|accessToken|refresh_token|refreshToken)\s*:\s*([^\s,}"']+)/gi
 ];
 
 export function redactSecrets(input: string): string {

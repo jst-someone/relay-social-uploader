@@ -389,9 +389,8 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
       Omit<FacebookPageRecord, "accessToken"> & { accessTokenEnc: string; platform?: string }
     >;
   }>(
-    `DELETE FROM pending_fb_selections
-     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
-     RETURNING pages_json`,
+    `SELECT pages_json FROM pending_fb_selections
+     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()`,
     [parsed.data.selectionId, req.session!.idHash]
   );
 
@@ -420,6 +419,19 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
     scopes: FACEBOOK_SCOPES.join(",")
   });
 
+  await query(
+    `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
+    [parsed.data.selectionId, req.session!.idHash]
+  ).catch(() => undefined);
+
+  res.json({ ok: true });
+});
+
+oauthRouter.delete("/pending/:id", requireAuth, async (req, res) => {
+  await query(
+    `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
+    [String(req.params.id), req.session!.idHash]
+  ).catch(() => undefined);
   res.json({ ok: true });
 });
 
@@ -479,9 +491,8 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
       accessTokenEnc: string;
     }>;
   }>(
-    `DELETE FROM pending_fb_selections
-     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
-     RETURNING user_expires_at, pages_json`,
+    `SELECT user_expires_at, pages_json FROM pending_fb_selections
+     WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()`,
     [parsed.data.selectionId, req.session!.idHash]
   );
 
@@ -509,6 +520,11 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
     refreshExpiresAt: null,
     scopes: INSTAGRAM_SCOPES.join(",")
   });
+
+  await query(
+    `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
+    [parsed.data.selectionId, req.session!.idHash]
+  ).catch(() => undefined);
 
   res.json({ ok: true });
 });

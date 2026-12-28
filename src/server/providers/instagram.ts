@@ -117,24 +117,48 @@ export async function fetchInstagramProfile(
  * 2. Fallback: GET /debug_token granular_scopes target_ids for instagram_content_publish / instagram_basic,
  *    then GET /{ig-user-id}?fields=id,username,name,profile_picture_url for each discovered ID.
  */
+function isAllowedGraphNextUrl(rawNext: string): boolean {
+  try {
+    const u = new URL(rawNext);
+    return u.protocol === "https:" && u.hostname === "graph.facebook.com";
+  } catch {
+    return false;
+  }
+}
+
 export async function fetchInstagramAccounts(
   accessToken: string,
   fetchFn: typeof fetch = fetch
 ): Promise<InstagramAccountRecord[]> {
   const accountsById = new Map<string, InstagramAccountRecord>();
+  let assignedError: string | null = null;
+  let debugError: string | null = null;
+  let publishScopeVerified = false;
+  let sawGrantedScopes = false;
 
-  // Step 1: Primary Unified Login discovery endpoint
-  const assignedUrl = new URL(`${graphBase()}/me/assigned_instagram_accounts`);
-  assignedUrl.searchParams.set("fields", "id,username,name,profile_picture_url");
-  assignedUrl.searchParams.set("limit", "100");
-  const { res: assignedRes, text: assignedText } = await fetchTextWithTimeout(
-    assignedUrl.toString(),
-    { headers: { Authorization: `Bearer ${accessToken}` } },
-    TOKEN_TIMEOUT_MS,
-    fetchFn
-  );
-  if (assignedRes.ok) {
-    const body = safeJsonParse<{ data?: unknown } | null>(assignedText, {
+  // Step 1: Primary Unified Login discovery endpoint (paginated, stripping any access_token query param)
+  const initialAssignedUrl = new URL(`${graphBase()}/me/assigned_instagram_accounts`);
+  initialAssignedUrl.searchParams.set("fields", "id,username,name,profile_picture_url");
+  initialAssignedUrl.searchParams.set("limit", "100");
+  let nextUrl: string | null = initialAssignedUrl.toString();
+  let pageCount = 0;
+
+  while (nextUrl && pageCount < 10) {
+    if (!isAllowedGraphNextUrl(nextUrl)) break;
+    pageCount++;
+    const { res: assignedRes, text: assignedText } = await fetchTextWithTimeout(
+      nextUrl,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      TOKEN_TIMEOUT_MS,
+      fetchFn
+    );
+    if (!assignedRes.ok) {
+      const classified = classifyHttpError(assignedRes.status, assignedText, "IG_ASSIGNED_FETCH_FAILED");
+      if (classified.needsReconnect) throw classified;
+      assignedError = `assigned_instagram_accounts HTTP ${assignedRes.status}: ${classified.message.slice(0, 160)}`;
+      break;
+    }
+    const body = safeJsonParse<{ data?: unknown; paging?: { next?: string } } | null>(assignedText, {
       code: "IG_ASSIGNED_BAD_JSON",
       retryable: true
     });
@@ -154,13 +178,25 @@ export async function fetchInstagramAccounts(
         avatarUrl: typeof rec.profile_picture_url === "string" ? rec.profile_picture_url : null
       });
     }
-  } else {
-    const classified = classifyHttpError(assignedRes.status, assignedText, "IG_ASSIGNED_AUTH_FAILED");
-    if (classified.needsReconnect) throw classified;
+    const nextRaw = body && typeof body === "object" && typeof body.paging?.next === "string"
+      ? body.paging.next
+      : null;
+    if (nextRaw) {
+      try {
+        const u = new URL(nextRaw);
+        u.searchParams.delete("access_token");
+        nextUrl = u.toString();
+      } catch {
+        nextUrl = null;
+      }
+    } else {
+      nextUrl = null;
+    }
   }
 
-  // Step 2: Fallback via /debug_token granular_scopes target_ids when assigned list is empty
-  if (accountsById.size === 0 && config.facebook.appId && config.facebook.appSecret) {
+  // Step 2: Inspect /debug_token to verify is_valid + instagram_content_publish scope,
+  // and as fallback to discover target_ids if assigned_instagram_accounts returned none.
+  if (config.facebook.appId && config.facebook.appSecret) {
     const debugUrl = new URL(`${graphBase()}/debug_token`);
     debugUrl.searchParams.set("input_token", accessToken);
     const { res: dbgRes, text: dbgText } = await fetchTextWithTimeout(
@@ -177,13 +213,34 @@ export async function fetchInstagramAccounts(
       const dbg = safeJsonParse<{
         data?: {
           is_valid?: boolean;
+          scopes?: unknown;
           granular_scopes?: Array<{ scope?: string; target_ids?: unknown }>;
+          error?: { message?: string };
         };
       } | null>(dbgText, { code: "IG_DEBUG_TOKEN_BAD_JSON", retryable: true });
-      const scopes = dbg?.data?.granular_scopes;
-      const targetIds = new Set<string>();
-      if (Array.isArray(scopes)) {
-        for (const gs of scopes) {
+
+      if (dbg?.data?.is_valid === false) {
+        throw new ProviderError({
+          code: "IG_TOKEN_INVALID",
+          message: dbg.data.error?.message || "Instagram token returned invalid from Meta debug_token.",
+          needsReconnect: true
+        });
+      }
+
+      const scopeList = Array.isArray(dbg?.data?.scopes)
+        ? dbg.data.scopes.filter((s): s is string => typeof s === "string")
+        : [];
+      const granular = Array.isArray(dbg?.data?.granular_scopes) ? dbg.data.granular_scopes : [];
+      if (scopeList.length > 0 || granular.length > 0) {
+        sawGrantedScopes = true;
+        publishScopeVerified =
+          scopeList.includes("instagram_content_publish") ||
+          granular.some((gs) => gs?.scope === "instagram_content_publish");
+      }
+
+      if (accountsById.size === 0) {
+        const targetIds = new Set<string>();
+        for (const gs of granular) {
           if (
             gs &&
             (gs.scope === "instagram_content_publish" || gs.scope === "instagram_basic") &&
@@ -196,21 +253,37 @@ export async function fetchInstagramAccounts(
             }
           }
         }
-      }
-      for (const igId of targetIds) {
-        try {
-          const profile = await fetchInstagramProfile(accessToken, igId, fetchFn);
-          accountsById.set(profile.id, profile);
-        } catch (err) {
-          // If auth itself failed, bubble up immediately
-          if (err instanceof ProviderError && err.needsReconnect) throw err;
-          console.warn(
-            `[instagram] Could not load profile for target_id ${igId}:`,
-            err instanceof Error ? err.message : err
-          );
+        for (const igId of targetIds) {
+          try {
+            const profile = await fetchInstagramProfile(accessToken, igId, fetchFn);
+            accountsById.set(profile.id, profile);
+          } catch (err) {
+            if (err instanceof ProviderError && err.needsReconnect) throw err;
+            console.warn(
+              `[instagram] Could not load profile for target_id ${igId}:`,
+              err instanceof Error ? err.message : err
+            );
+          }
         }
       }
+    } else {
+      debugError = `debug_token HTTP ${dbgRes.status}`;
     }
+  }
+
+  if (accountsById.size === 0 && (assignedError || debugError)) {
+    throw new ProviderError({
+      code: "IG_ACCOUNT_DISCOVERY_FAILED",
+      message: `Could not discover Instagram accounts (${[assignedError, debugError].filter(Boolean).join("; ")}). Check Meta app configuration and permissions.`
+    });
+  }
+
+  if (accountsById.size > 0 && sawGrantedScopes && !publishScopeVerified) {
+    throw new ProviderError({
+      code: "IG_MISSING_PUBLISH_SCOPE",
+      message:
+        "Your Unified Login configuration did not grant the instagram_content_publish permission. Enable it in Meta App Dashboard → Unified Login configuration and reconnect."
+    });
   }
 
   return Array.from(accountsById.values());

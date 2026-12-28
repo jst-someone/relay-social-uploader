@@ -285,15 +285,25 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
 
   // Complete multipart upload on B2 (tolerating already-completed retries by verifying headObject)
   try {
-    await completeMultipartUpload(row.storage_key, row.multipart_upload_id, parsed.data.parts);
+    await withRouteB2Timeout(
+      (signal) => completeMultipartUpload(row.storage_key, row.multipart_upload_id!, parsed.data.parts, signal),
+      "completeMultipartUpload",
+      30_000
+    );
   } catch (err) {
-    const exists = await headObject(row.storage_key).catch(() => null);
+    const exists = await withRouteB2Timeout(
+      (signal) => headObject(row.storage_key, signal),
+      "headObject(completeRetry)"
+    ).catch(() => null);
     if (!exists || exists.sizeBytes <= 0) {
       throw err;
     }
   }
 
-  const meta = await headObject(row.storage_key);
+  const meta = await withRouteB2Timeout(
+    (signal) => headObject(row.storage_key, signal),
+    "headObject(complete)"
+  );
   const actualSize = meta.sizeBytes;
   const declaredSize = Number(row.size_bytes);
   if (actualSize <= 0 || actualSize > MAX_UPLOAD_BYTES || actualSize !== declaredSize) {
@@ -308,7 +318,10 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
       [id, msg]
     );
     if (failRes.rowCount && failRes.rowCount > 0) {
-      await deleteObject(row.storage_key).catch((delErr) => {
+      await withRouteB2Timeout(
+        (signal) => deleteObject(row.storage_key, signal),
+        "deleteObject(sizeMismatch)"
+      ).catch((delErr) => {
         console.warn(`[uploads] Failed to delete size-mismatched object ${row.storage_key}:`, delErr instanceof Error ? delErr.message : delErr);
       });
     }
@@ -420,7 +433,10 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
     return;
   }
   if (row.multipart_upload_id) {
-    await abortMultipartUpload(row.storage_key, row.multipart_upload_id).catch((err) => {
+    await withRouteB2Timeout(
+      (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id!, signal),
+      "abortMultipartUpload"
+    ).catch((err) => {
       console.warn(`[uploads] Abort multipart warning for ${id}:`, err instanceof Error ? err.message : err);
     });
   }
@@ -471,6 +487,103 @@ export function detectImageMimeFromMagic(buf: Buffer): "image/jpeg" | "image/png
   return null;
 }
 
+const COVER_TOKEN_TTL_MS = 15 * 60 * 1000;
+const STORAGE_ROUTE_TIMEOUT_MS = 15_000;
+
+const EXT_TO_MIME: Record<string, string> = {
+  jpg: "image/jpeg",
+  png: "image/png",
+  webp: "image/webp"
+};
+
+async function withRouteB2Timeout<T>(
+  fn: (signal: AbortSignal) => Promise<T>,
+  label: string,
+  timeoutMs = STORAGE_ROUTE_TIMEOUT_MS
+): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`${label} timed out after ${timeoutMs}ms.`));
+  }, timeoutMs);
+  timer.unref?.();
+  try {
+    return await Promise.race([
+      fn(controller.signal),
+      new Promise<never>((_, reject) => {
+        controller.signal.addEventListener(
+          "abort",
+          () => reject(controller.signal.reason ?? new Error(`${label} timed out.`)),
+          { once: true }
+        );
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export function signCoverToken(
+  videoId: string,
+  coverKey: string,
+  contentType: string,
+  secret: string,
+  expiresAtMs = Date.now() + COVER_TOKEN_TTL_MS
+): string {
+  const payload = Buffer.from(
+    JSON.stringify({ v: videoId, k: coverKey, t: contentType, e: expiresAtMs }),
+    "utf8"
+  ).toString("base64url");
+  const sig = crypto.createHmac("sha256", secret).update(payload).digest("base64url");
+  return `${payload}.${sig}`;
+}
+
+export function verifyCoverToken(
+  token: string,
+  videoId: string,
+  coverKey: string,
+  secret: string,
+  nowMs = Date.now()
+): { valid: boolean; contentType?: string; reason?: string } {
+  const parts = token.split(".");
+  if (parts.length !== 2 || !parts[0] || !parts[1]) {
+    return { valid: false, reason: "Malformed cover confirmation token." };
+  }
+  const expectedSig = crypto.createHmac("sha256", secret).update(parts[0]).digest("base64url");
+  const a = Buffer.from(parts[1], "utf8");
+  const b = Buffer.from(expectedSig, "utf8");
+  if (a.length !== b.length || !crypto.timingSafeEqual(a, b)) {
+    return { valid: false, reason: "Invalid cover confirmation token." };
+  }
+  try {
+    const parsed = JSON.parse(Buffer.from(parts[0], "base64url").toString("utf8")) as {
+      v?: string;
+      k?: string;
+      t?: string;
+      e?: number;
+    };
+    if (parsed.v !== videoId || parsed.k !== coverKey || typeof parsed.t !== "string") {
+      return { valid: false, reason: "Cover token does not match this video or key." };
+    }
+    if (typeof parsed.e !== "number" || nowMs > parsed.e) {
+      return { valid: false, reason: "Cover upload token expired. Please upload the cover again." };
+    }
+    return { valid: true, contentType: parsed.t };
+  } catch {
+    return { valid: false, reason: "Unreadable cover confirmation token." };
+  }
+}
+
+function isNotFoundB2Error(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    e.name === "NoSuchKey" ||
+    e.name === "NotFound" ||
+    e.Code === "NoSuchKey" ||
+    e.$metadata?.httpStatusCode === 404
+  );
+}
+
 const coverSchema = z.object({
   contentType: z.enum(["image/jpeg", "image/png", "image/webp"]).default("image/jpeg")
 });
@@ -492,28 +605,38 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
     return;
   }
 
+  const { config } = await import("../config.js");
   const ext = parsed.data.contentType === "image/png" ? "png" : parsed.data.contentType === "image/webp" ? "webp" : "jpg";
-  // Use a unique UUID key per upload and do NOT delete the old cover or overwrite
-  // videos.cover_key until the client confirms the PUT succeeded via POST /:id/cover/confirm.
+  // Use a unique UUID key per upload + HMAC-signed expiring token; never overwrite DB
+  // or delete the previous cover until POST /:id/cover/confirm verifies bytes and token.
   const coverKey = `covers/${id}-${crypto.randomUUID()}.${ext}`;
+  const coverToken = signCoverToken(id, coverKey, parsed.data.contentType, config.sessionSecret);
   const uploadUrl = await getPresignedPutUrl(coverKey, parsed.data.contentType, 900);
 
-  res.json({ coverKey, uploadUrl });
+  res.json({ coverKey, coverToken, uploadUrl });
 });
 
 const confirmCoverSchema = z.object({
-  coverKey: z.string().min(1).max(300)
+  coverKey: z.string().min(1).max(300),
+  coverToken: z.string().min(1).max(1000)
 });
 
 uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
   const id = String(req.params.id);
   const parsed = confirmCoverSchema.safeParse(req.body ?? {});
   if (!parsed.success || !isValidCoverKeyForVideo(id, parsed.data.coverKey)) {
-    res.status(400).json({ error: "Invalid coverKey for this video." });
+    res.status(400).json({ error: "Invalid coverKey or confirmation token for this video." });
     return;
   }
 
+  const { config } = await import("../config.js");
   const newKey = parsed.data.coverKey;
+  const tokCheck = verifyCoverToken(parsed.data.coverToken, id, newKey, config.sessionSecret);
+  if (!tokCheck.valid) {
+    res.status(400).json({ error: tokCheck.reason || "Invalid cover confirmation token." });
+    return;
+  }
+
   const rowRes = await query<{ cover_key: string | null }>(
     `SELECT cover_key FROM videos WHERE id = $1`,
     [id]
@@ -524,30 +647,54 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
   }
   const currentKey = rowRes.rows[0].cover_key;
 
-  const meta = await headObject(newKey).catch(() => null);
-  if (!meta || meta.sizeBytes <= 0 || meta.sizeBytes > MAX_COVER_BYTES) {
-    if (meta && meta.sizeBytes > MAX_COVER_BYTES && newKey !== currentKey) {
-      await deleteObject(newKey).catch(() => undefined);
+  let meta: { sizeBytes: number; contentType: string | null };
+  try {
+    meta = await withRouteB2Timeout((signal) => headObject(newKey, signal), "cover headObject");
+  } catch (err) {
+    if (isNotFoundB2Error(err)) {
+      res.status(400).json({ error: "Uploaded cover image was not found in storage." });
+      return;
     }
-    res.status(400).json({ error: "Uploaded cover image is missing, empty, or exceeds 10 MB." });
-    return;
-  }
-  const ct = (meta.contentType || "").toLowerCase().split(";")[0].trim();
-  if (!ct || !ALLOWED_COVER_TYPES.has(ct)) {
-    if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
-    res.status(400).json({ error: `Unsupported or missing cover image Content-Type "${ct || "empty"}".` });
+    res.status(503).json({ error: "Temporary storage error verifying cover image. Please retry." });
     return;
   }
 
-  // Verify actual image magic bytes from the first 16 bytes
+  if (meta.sizeBytes <= 0 || meta.sizeBytes > MAX_COVER_BYTES) {
+    if (meta.sizeBytes > MAX_COVER_BYTES && newKey !== currentKey) {
+      await deleteObject(newKey).catch(() => undefined);
+    }
+    res.status(400).json({ error: "Uploaded cover image is empty or exceeds 10 MB." });
+    return;
+  }
+
+  const ct = (meta.contentType || "").toLowerCase().split(";")[0].trim();
+  const keyExt = newKey.split(".").pop()?.toLowerCase() ?? "";
+  const expectedMimeForExt = EXT_TO_MIME[keyExt];
+  if (!ct || !ALLOWED_COVER_TYPES.has(ct) || ct !== tokCheck.contentType || ct !== expectedMimeForExt) {
+    if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
+    res.status(400).json({
+      error: `Cover Content-Type "${ct || "empty"}" does not match issued key extension (.${keyExt}).`
+    });
+    return;
+  }
+
+  // Verify actual image magic bytes with abortable timeout
   try {
     const { getObjectRangeStream } = await import("../storage.js");
-    const { stream } = await getObjectRangeStream(newKey, 0, Math.min(15, meta.sizeBytes - 1));
-    const chunks: Buffer[] = [];
-    for await (const ch of stream) {
-      chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
-    }
-    const header = Buffer.concat(chunks);
+    const header = await withRouteB2Timeout(async (signal) => {
+      const { stream } = await getObjectRangeStream(newKey, 0, Math.min(15, meta.sizeBytes - 1), signal);
+      const onAbort = () => (stream as { destroy?: (err?: Error) => void }).destroy?.();
+      signal.addEventListener("abort", onAbort, { once: true });
+      const chunks: Buffer[] = [];
+      try {
+        for await (const ch of stream) {
+          chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        }
+      } finally {
+        signal.removeEventListener("abort", onAbort);
+      }
+      return Buffer.concat(chunks);
+    }, "cover magic-byte read");
     const detected = detectImageMimeFromMagic(header);
     if (!detected || detected !== ct) {
       if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
@@ -558,8 +705,12 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
       });
       return;
     }
-  } catch {
-    res.status(400).json({ error: "Could not verify uploaded cover image bytes." });
+  } catch (err) {
+    if (isNotFoundB2Error(err)) {
+      res.status(400).json({ error: "Uploaded cover image disappeared before verification." });
+      return;
+    }
+    res.status(503).json({ error: "Temporary storage error reading cover bytes. Please retry." });
     return;
   }
 

@@ -19,7 +19,7 @@ function withMetaTestConfig(fn: () => Promise<void> | void) {
   config.facebook.appId = "meta-app-123";
   config.facebook.appSecret = "meta-secret-xyz";
   config.facebook.graphVersion = "v26.0";
-  config.instagram.configId = "1773545057535227";
+  config.instagram.configId = "1234567890123456";
   config.instagram.graphVersion = "v26.0";
   const restore = () => {
     config.facebook = prevFb;
@@ -53,7 +53,7 @@ test("buildInstagramAuthUrl uses Facebook Login for Business dialog with config_
     assert.equal(u.origin, "https://www.facebook.com");
     assert.equal(u.pathname, "/v26.0/dialog/oauth");
     assert.equal(u.searchParams.get("client_id"), "meta-app-123");
-    assert.equal(u.searchParams.get("config_id"), "1773545057535227");
+    assert.equal(u.searchParams.get("config_id"), "1234567890123456");
     assert.equal(u.searchParams.get("redirect_uri"), "https://relay-studio.onrender.com/api/oauth/instagram/callback");
     assert.equal(u.searchParams.get("response_type"), "code");
     assert.equal(u.searchParams.get("state"), "csrf-state-abc");
@@ -87,16 +87,27 @@ test("exchangeInstagramCode calls GET graph.facebook.com oauth/access_token and 
     );
   }));
 
-test("fetchInstagramAccounts uses assigned_instagram_accounts and falls back to debug_token granular_scopes", () =>
+test("fetchInstagramAccounts uses assigned_instagram_accounts, checks debug_token scope, and falls back to target_ids", () =>
   withMetaTestConfig(async () => {
     const primary = await fetchInstagramAccounts("SUAT_1", async (input) => {
-      assert.ok(String(input).includes("https://graph.facebook.com/v26.0/me/assigned_instagram_accounts"));
-      return new Response(
-        JSON.stringify({
-          data: [{ id: "17841", username: "studio", name: "Studio IG", profile_picture_url: "https://pic" }]
-        }),
-        { status: 200 }
-      );
+      const url = String(input);
+      if (url.includes("/me/assigned_instagram_accounts")) {
+        return new Response(
+          JSON.stringify({
+            data: [{ id: "17841", username: "studio", name: "Studio IG", profile_picture_url: "https://pic" }]
+          }),
+          { status: 200 }
+        );
+      }
+      if (url.includes("/debug_token")) {
+        return new Response(
+          JSON.stringify({
+            data: { is_valid: true, scopes: ["instagram_basic", "instagram_content_publish"] }
+          }),
+          { status: 200 }
+        );
+      }
+      throw new Error(`Unexpected URL: ${url}`);
     });
     assert.equal(primary.length, 1);
     assert.equal(primary[0].id, "17841");

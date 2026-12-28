@@ -54,7 +54,7 @@ export async function recoverStrandedDeletingVideos(): Promise<void> {
      SET upload_status = CASE WHEN r2_deleted_at IS NOT NULL THEN 'deleted' ELSE 'uploaded' END,
          updated_at = NOW()
      WHERE upload_status = 'deleting'
-       AND updated_at < NOW() - interval '15 minutes'`
+       AND updated_at < NOW() - interval '30 minutes'`
   ).catch(() => undefined);
 }
 
@@ -292,10 +292,21 @@ export async function runR2Cleanup(): Promise<number> {
           () => undefined
         );
       } else {
+        await query(
+          `UPDATE videos
+           SET r2_deleted_at = NOW(), upload_status = 'deleted', cover_key = NULL, updated_at = NOW()
+           WHERE id = $1 AND r2_deleted_at IS NULL`,
+          [row.id]
+        ).catch((recErr) => {
+          console.error(
+            `[cleanup] Failed to record r2_deleted_at for ${row.id} after B2 delete:`,
+            recErr instanceof Error ? recErr.message : recErr
+          );
+        });
         await recordLog(
-          "warn",
+          "error",
           "cleanup",
-          `Video ${row.id} changed eligibility while deleting its object — left status unchanged for manual review.`
+          `Video ${row.id} changed eligibility while deleting its B2 object — marked deleted/r2_deleted_at to avoid dangling media references.`
         ).catch(() => undefined);
       }
     } catch (err) {
