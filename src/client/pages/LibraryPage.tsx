@@ -12,12 +12,45 @@ import {
   ArrowUpRight,
   CopyCheck
 } from "lucide-react";
-import type { FolderDTO, VideoDTO } from "../../shared/types";
+import type { FolderDTO, Platform, PlatformPostDTO, VideoDTO } from "../../shared/types";
 import { formatBytes, formatDuration } from "../../shared/validation";
 import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
+
+const PLATFORM_ORDER: Platform[] = ["youtube", "instagram", "facebook", "tiktok"];
+const MAX_VISIBLE_POST_BADGES = 3;
+
+interface SummarizedPost {
+  key: string;
+  latest: PlatformPostDTO;
+  count: number;
+}
+
+function summarizeVideoPosts(posts: PlatformPostDTO[]): SummarizedPost[] {
+  const byTarget = new Map<string, SummarizedPost>();
+  for (const post of posts) {
+    const key = post.socialAccountId || post.platform;
+    const postTs = Date.parse(post.updatedAt || post.createdAt || "") || 0;
+    const existing = byTarget.get(key);
+    if (!existing) {
+      byTarget.set(key, { key, latest: post, count: 1 });
+    } else {
+      const existingTs = Date.parse(existing.latest.updatedAt || existing.latest.createdAt || "") || 0;
+      existing.count += 1;
+      if (postTs >= existingTs) {
+        existing.latest = post;
+      }
+    }
+  }
+  return Array.from(byTarget.values()).sort((a, b) => {
+    const ai = PLATFORM_ORDER.indexOf(a.latest.platform);
+    const bi = PLATFORM_ORDER.indexOf(b.latest.platform);
+    if (ai !== bi) return ai - bi;
+    return (a.latest.accountName || "").localeCompare(b.latest.accountName || "");
+  });
+}
 
 export function LibraryPage({
   onOpenVideo,
@@ -431,9 +464,12 @@ export function LibraryPage({
             <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-3">
               {filtered.map((v) => {
                 const isDup = v.fileHash ? (hashCounts.get(v.fileHash) ?? 0) > 1 : false;
+                const summarized = summarizeVideoPosts(v.posts);
+                const visiblePosts = summarized.slice(0, MAX_VISIBLE_POST_BADGES);
+                const hiddenPostCount = Math.max(0, summarized.length - visiblePosts.length);
                 return (
-                  <div key={v.id} className="studio-card p-3.5 flex flex-col gap-3">
-                    <div className="flex gap-3">
+                  <div key={v.id} className="studio-card p-3.5 flex flex-col gap-3 min-w-0 overflow-hidden">
+                    <div className="flex gap-3 min-w-0">
                       <div className="relative h-20 w-14 shrink-0 overflow-hidden rounded-lg border border-border bg-surface-muted flex items-center justify-center">
                         {v.coverUrl ? (
                           <img src={v.coverUrl} alt="" className="h-full w-full object-cover" />
@@ -448,7 +484,7 @@ export function LibraryPage({
                         <p className="truncate text-xs font-semibold text-ink">
                           {v.title || v.originalFilename}
                         </p>
-                        <p className="font-mono text-[10px] text-ink-muted">
+                        <p className="font-mono text-[10px] text-ink-muted truncate">
                           {formatBytes(v.sizeBytes)}
                           {v.width && v.height ? ` · ${v.width}×${v.height}` : ""}
                         </p>
@@ -469,20 +505,49 @@ export function LibraryPage({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap gap-1">
-                      {v.posts.length === 0 ? (
+                    <div className="flex flex-wrap items-center gap-1 min-w-0">
+                      {summarized.length === 0 ? (
                         <span className="text-[10px] text-ink-muted">Unpublished</span>
                       ) : (
-                        v.posts.map((p) => (
-                          <span key={p.id} className="inline-flex items-center gap-1 rounded-full border border-border bg-surface-elevated pl-1 pr-0.5 py-0.5">
-                            <PlatformIcon platform={p.platform} className="h-3 w-3" />
-                            <StatusBadge status={p.status} compact />
-                          </span>
-                        ))
+                        <>
+                          {visiblePosts.map(({ key, latest, count }) => (
+                            <button
+                              key={key}
+                              type="button"
+                              onClick={() => onOpenVideo(v.id)}
+                              title={
+                                latest.accountName
+                                  ? `${latest.accountName}${count > 1 ? ` (${count} posts)` : ""}`
+                                  : count > 1
+                                  ? `${count} posts`
+                                  : undefined
+                              }
+                              className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5 hover:border-border-strong transition-colors"
+                            >
+                              <PlatformIcon platform={latest.platform} className="h-3 w-3 shrink-0" />
+                              <StatusBadge status={latest.status} compact />
+                              {count > 1 && (
+                                <span className="pr-1 font-mono text-[10px] text-ink-muted shrink-0">
+                                  ×{count}
+                                </span>
+                              )}
+                            </button>
+                          ))}
+                          {hiddenPostCount > 0 && (
+                            <button
+                              type="button"
+                              onClick={() => onOpenVideo(v.id)}
+                              className="inline-flex items-center rounded-full border border-border bg-surface-muted px-2 py-0.5 font-mono text-[10px] font-medium text-ink-secondary hover:text-ink hover:border-border-strong transition-colors"
+                              title={`View all ${v.posts.length} posts`}
+                            >
+                              +{hiddenPostCount} more
+                            </button>
+                          )}
+                        </>
                       )}
                     </div>
 
-                    <div className="flex items-center gap-1.5 pt-2 border-t border-border">
+                    <div className="flex items-center gap-1.5 min-w-0 pt-2 border-t border-border">
                       <select
                         value={v.folderId ?? ""}
                         onChange={async (e) => {
