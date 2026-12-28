@@ -71,21 +71,19 @@ test("fetchInstagramAccounts warns on transient debug_token 500 when accounts fo
       (err: unknown) => err instanceof ProviderError && err.code === "IG_SCOPE_VERIFY_FAILED"
     );
 
-    // HTTP 200 with no scopes array still fails closed
-    await assert.rejects(
-      () =>
-        fetchInstagramAccounts("SUAT_NO_SCOPES_ARRAY", async (input) => {
-          const url = String(input);
-          if (url.includes("/debug_token")) {
-            return new Response(JSON.stringify({ data: { is_valid: true } }), { status: 200 });
-          }
-          return new Response(
-            JSON.stringify({ data: [{ id: "1001", username: "studio", name: "Studio" }] }),
-            { status: 200 }
-          );
-        }),
-      (err: unknown) => err instanceof ProviderError && err.code === "IG_SCOPE_VERIFY_FAILED"
-    );
+    // #11: HTTP 200 with no scopes array warns instead of blocking when accounts were discovered
+    const accountsNoScopes = await fetchInstagramAccounts("SUAT_NO_SCOPES_ARRAY", async (input) => {
+      const url = String(input);
+      if (url.includes("/debug_token")) {
+        return new Response(JSON.stringify({ data: { is_valid: true } }), { status: 200 });
+      }
+      return new Response(
+        JSON.stringify({ data: [{ id: "1001", username: "studio", name: "Studio" }] }),
+        { status: 200 }
+      );
+    });
+    assert.equal(accountsNoScopes.length, 1);
+    assert.equal(accountsNoScopes[0].id, "1001");
   } finally {
     config.facebook = prevFb;
     config.instagram = prevIg;

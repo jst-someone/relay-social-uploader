@@ -99,15 +99,7 @@ accountsRouter.get("/:id/tiktok-creator-info", async (req, res) => {
 
 accountsRouter.post("/:id/disconnect", async (req, res) => {
   const id = String(req.params.id);
-  const force = req.query.force === "1";
   const confirmHistoryDelete = req.query.confirmHistoryDelete === "1";
-
-  if (force && !confirmHistoryDelete) {
-    res.status(400).json({
-      error: "Force disconnect requires explicit confirmation (confirmHistoryDelete=1) because it may interrupt an active job and remove associated post history."
-    });
-    return;
-  }
 
   const { withTransaction } = await import("../db.js");
   const preOutcome = await withTransaction(async (client) => {
@@ -123,18 +115,26 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       [id]
     );
     if (preCheck.rowCount === 0) return { status: "not_found" as const };
-    if (!force) {
-      const active = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt
-         FROM platform_posts
-         WHERE social_account_id = $1
-           AND locked_at IS NOT NULL
-           AND locked_at >= NOW() - interval '5 minutes'`,
-        [id]
-      );
-      if (Number(active.rows[0]?.cnt ?? 0) > 0) {
-        return { status: "busy" as const };
-      }
+    const active = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+       FROM platform_posts
+       WHERE social_account_id = $1
+         AND (
+           status IN ('queued', 'scheduled', 'uploading', 'processing', 'paused')
+           OR (locked_at IS NOT NULL AND locked_at >= NOW() - interval '6 minutes')
+         )`,
+      [id]
+    );
+    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+      return { status: "busy" as const };
+    }
+    const hist = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt FROM platform_posts WHERE social_account_id = $1`,
+      [id]
+    );
+    const historyCount = Number(hist.rows[0]?.cnt ?? 0);
+    if (historyCount > 0 && !confirmHistoryDelete) {
+      return { status: "needs_history_confirm" as const, historyCount };
     }
     return { status: "ok" as const, row: preCheck.rows[0] };
   });
@@ -145,12 +145,20 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
   }
   if (preOutcome.status === "busy") {
     res.status(409).json({
-      error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
+      error: "Cannot disconnect while posts are queued, scheduled, paused, or uploading on this account. Cancel or wait for them to finish first."
+    });
+    return;
+  }
+  if (preOutcome.status === "needs_history_confirm") {
+    res.status(409).json({
+      code: "CONFIRM_HISTORY_DELETE",
+      historyCount: preOutcome.historyCount,
+      error: `Disconnecting will permanently delete ${preOutcome.historyCount} post history record(s) for this account. Pass confirmHistoryDelete=1 after confirming.`
     });
     return;
   }
 
-  // Attempt remote revocation BEFORE deleting local credentials (only after busy check passed)
+  // Attempt remote revocation BEFORE deleting local credentials (only after busy & history checks passed)
   const preRow = preOutcome.row;
   const tokenAad = `${preRow.platform}:${preRow.platform_account_id}`;
   let revokeWarning: string | undefined;
@@ -220,18 +228,18 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
     );
     if (existing.rowCount === 0) return { status: "not_found" as const };
 
-    if (!force) {
-      const active = await client.query<{ cnt: string }>(
-        `SELECT COUNT(*)::text AS cnt
-         FROM platform_posts
-         WHERE social_account_id = $1
-           AND locked_at IS NOT NULL
-           AND locked_at >= NOW() - interval '5 minutes'`,
-        [id]
-      );
-      if (Number(active.rows[0]?.cnt ?? 0) > 0) {
-        return { status: "busy" as const };
-      }
+    const active = await client.query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+       FROM platform_posts
+       WHERE social_account_id = $1
+         AND (
+           status IN ('queued', 'scheduled', 'uploading', 'processing', 'paused')
+           OR (locked_at IS NOT NULL AND locked_at >= NOW() - interval '6 minutes')
+         )`,
+      [id]
+    );
+    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+      return { status: "busy" as const };
     }
 
     await client.query(

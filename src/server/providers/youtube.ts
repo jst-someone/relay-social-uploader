@@ -452,25 +452,30 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   }
 
   // Step 4: Read back actual privacy & processing status (important for unverified GCP apps & scheduled publish checks)
-  const { res: checkRes, text: checkText } = await fetchTextWithTimeout(
-    `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id=${encodeURIComponent(videoId)}`,
-    {
-      headers: { Authorization: `Bearer ${ctx.accessToken}` },
-      signal: ctx.signal
-    },
-    undefined,
-    fetchFn
-  );
+  const readYouTubeStatus = async () =>
+    fetchTextWithTimeout(
+      `https://www.googleapis.com/youtube/v3/videos?part=status,processingDetails&id=${encodeURIComponent(videoId)}`,
+      {
+        headers: { Authorization: `Bearer ${ctx.accessToken}` },
+        signal: ctx.signal
+      },
+      undefined,
+      fetchFn
+    );
+
+  let { res: checkRes, text: checkText } = await readYouTubeStatus();
 
   let actualPrivacy: string | null = null;
   let actualProcessingStatus: string | null = null;
   let aiLabelVerified: boolean | null = null;
+  let remotePublishAt: string | null = null;
 
-  if (checkRes.ok) {
+  const parseCheckBody = (rawText: string) => {
     const checkData = safeJsonParse<{
       items?: Array<{
         status?: {
           privacyStatus?: string;
+          publishAt?: string;
           containsSyntheticMedia?: boolean;
           uploadStatus?: string;
           rejectionReason?: string;
@@ -480,10 +485,55 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
           processingStatus?: string;
         };
       }>;
-    } | null>(checkText, { code: "YOUTUBE_READBACK_BAD_JSON", retryable: true });
-    const item = checkData && typeof checkData === "object" && Array.isArray(checkData.items)
+    } | null>(rawText, { code: "YOUTUBE_READBACK_BAD_JSON", retryable: true });
+    return checkData && typeof checkData === "object" && Array.isArray(checkData.items)
       ? checkData.items[0]
       : undefined;
+  };
+
+  if (checkRes.ok) {
+    let item = parseCheckBody(checkText);
+    // Publish-now on an already-uploaded native-scheduled video: strip remote publishAt and set public via API (#9)
+    if (
+      item &&
+      wasAlreadyUploaded &&
+      !meta.publishAt &&
+      meta.privacyStatus === "public" &&
+      (item.status?.privacyStatus !== "public" || Boolean(item.status?.publishAt))
+    ) {
+      const updStatusRes = await fetchTextWithTimeout(
+        `https://www.googleapis.com/youtube/v3/videos?part=status`,
+        {
+          method: "PUT",
+          headers: {
+            Authorization: `Bearer ${ctx.accessToken}`,
+            "Content-Type": "application/json"
+          },
+          body: JSON.stringify({
+            id: videoId,
+            status: {
+              privacyStatus: "public",
+              selfDeclaredMadeForKids: Boolean(meta.selfDeclaredMadeForKids),
+              embeddable: meta.embeddable !== false,
+              license: meta.license || "youtube"
+            }
+          }),
+          signal: ctx.signal
+        },
+        undefined,
+        fetchFn
+      );
+      if (!updStatusRes.res.ok) {
+        throw classifyHttpError(updStatusRes.res.status, updStatusRes.text, "YOUTUBE_PUBLISH_NOW_FAILED");
+      }
+      const recheck = await readYouTubeStatus();
+      checkRes = recheck.res;
+      checkText = recheck.text;
+      if (checkRes.ok) {
+        item = parseCheckBody(checkText);
+      }
+    }
+
     if (item) {
       const uploadStatus = item.status?.uploadStatus;
       if (uploadStatus === "rejected" || uploadStatus === "failed" || uploadStatus === "deleted") {
@@ -494,6 +544,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         });
       }
       actualPrivacy = typeof item.status?.privacyStatus === "string" ? item.status.privacyStatus : null;
+      remotePublishAt = typeof item.status?.publishAt === "string" ? item.status.publishAt : null;
       actualProcessingStatus =
         typeof item.processingDetails?.processingStatus === "string"
           ? item.processingDetails.processingStatus
@@ -519,6 +570,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     actualProcessingStatus = "unverified";
     console.warn(`[youtube] Read-back returned HTTP ${checkRes.status} for video ${videoId}`);
   }
+  void remotePublishAt;
 
   // Persist observed read-back metadata before returning or raising needs_check
   await ctx.saveProgress({

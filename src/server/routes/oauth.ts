@@ -48,25 +48,29 @@ function safeFutureDate(rawSeconds: unknown, fallbackSeconds: number): Date {
   return new Date(Date.now() + secs * 1000);
 }
 
-async function upsertAccount(input: {
-  platform: "youtube" | "instagram" | "facebook" | "tiktok";
-  platformAccountId: string;
-  name: string;
-  username: string | null;
-  avatarUrl: string | null;
-  accessToken: string;
-  refreshToken: string | null;
-  expiresAt: Date | null;
-  refreshExpiresAt: Date | null;
-  scopes: string;
-}): Promise<void> {
+async function upsertAccount(
+  input: {
+    platform: "youtube" | "instagram" | "facebook" | "tiktok";
+    platformAccountId: string;
+    name: string;
+    username: string | null;
+    avatarUrl: string | null;
+    accessToken: string;
+    refreshToken: string | null;
+    expiresAt: Date | null;
+    refreshExpiresAt: Date | null;
+    scopes: string;
+  },
+  txClient?: { query: typeof query }
+): Promise<void> {
   const aad = `${input.platform}:${input.platformAccountId}`;
   const accessEnc = encryptToken(input.accessToken, config.tokenEncKey, aad);
   const refreshEnc = input.refreshToken
     ? encryptToken(input.refreshToken, config.tokenEncKey, aad)
     : null;
 
-  await query(
+  const execQuery = txClient ? txClient.query.bind(txClient) : query;
+  await execQuery(
     `INSERT INTO social_accounts (
        platform, platform_account_id, name, username, avatar_url,
        access_token_enc, refresh_token_enc, expires_at, refresh_expires_at,
@@ -565,18 +569,21 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
       if (del.rowCount === 0) {
         return "expired";
       }
-      await upsertAccount({
-        platform: "instagram",
-        platformAccountId: chosen.id,
-        name: chosen.name,
-        username: chosen.username,
-        avatarUrl: chosen.avatarUrl ?? null,
-        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey, `pending:instagram:${chosen.id}`),
-        refreshToken: null,
-        expiresAt: result.rows[0].user_expires_at,
-        refreshExpiresAt: null,
-        scopes: INSTAGRAM_SCOPES.join(",")
-      });
+      await upsertAccount(
+        {
+          platform: "instagram",
+          platformAccountId: chosen.id,
+          name: chosen.name,
+          username: chosen.username,
+          avatarUrl: chosen.avatarUrl ?? null,
+          accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey, `pending:instagram:${chosen.id}`),
+          refreshToken: null,
+          expiresAt: result.rows[0].user_expires_at,
+          refreshExpiresAt: null,
+          scopes: INSTAGRAM_SCOPES.join(",")
+        },
+        client as unknown as { query: typeof query }
+      );
       return "ok";
     }
   );

@@ -101,7 +101,7 @@ export function ComposePage({
   displayTimezone?: string;
   initialVideoId?: string | null;
   onClearInitialVideo?: () => void;
-  onPublished: (videoId: string) => void;
+  onPublished: (videoId: string, warnings?: string[]) => void;
   onGoConnections: () => void;
 }) {
   const { notify } = useToast();
@@ -260,21 +260,27 @@ export function ComposePage({
   // Reuse an unpublished video from Library
   useEffect(() => {
     if (!initialVideoId) return;
+    let cancelled = false;
+    // Clear any previously loaded ready video IMMEDIATELY so it cannot be published during fetch/error (#12)
+    setUpload(INITIAL_UPLOAD);
+    setProbe(null);
+    setProbeError(null);
+    setValidation(null);
+    setLocalVideoUrl(null);
+    setCoverPreviewUrl(null);
+    setCoverKey(null);
+    setFileHash(null);
+    setDuplicateMatches([]);
+    setDuplicateCheckError(null);
+    setPublishResults(null);
+    setAiAccountOverrides({});
+
     api
       .getVideo(initialVideoId)
       .then((res) => {
+        if (cancelled) return;
         const v = res.video;
         if (v.uploadStatus !== "uploaded") {
-          // Clear any previously loaded ready video so the user cannot accidentally publish the wrong one
-          setUpload(INITIAL_UPLOAD);
-          setProbe(null);
-          setProbeError(null);
-          setValidation(null);
-          setLocalVideoUrl(null);
-          setCoverPreviewUrl(null);
-          setCoverKey(null);
-          setPublishResults(null);
-          setAiAccountOverrides({});
           notify(`"${v.title || v.originalFilename}" is not ready to publish (${v.uploadStatus}).`, "error");
           return;
         }
@@ -301,7 +307,18 @@ export function ComposePage({
         } else {
           setCoverPreviewUrl(null);
         }
-        setCoverKey(null);
+        setCoverKey(v.coverKey ?? null);
+        setFileHash(v.fileHash ?? null);
+        if (v.fileHash) {
+          setDuplicateCheckError(null);
+          api
+            .checkDuplicates(v.fileHash)
+            .then((r) => setDuplicateMatches(r.matches.filter((m) => m.id !== v.id)))
+            .catch(() => setDuplicateCheckError("Duplicate check failed — verify manually before publishing."));
+        } else {
+          setDuplicateMatches([]);
+          setDuplicateCheckError("No file hash stored for this video — verify duplicates manually.");
+        }
         setProbe({
           durationSec: v.durationSec,
           width: v.width,
@@ -317,8 +334,15 @@ export function ComposePage({
         }
         notify(`Loaded "${v.title || v.originalFilename}" from Library.`, "info");
       })
-      .catch((e) => notify(e.message, "error"))
-      .finally(() => onClearInitialVideo?.());
+      .catch((e) => {
+        if (!cancelled) notify(e.message, "error");
+      })
+      .finally(() => {
+        if (!cancelled) onClearInitialVideo?.();
+      });
+    return () => {
+      cancelled = true;
+    };
   }, [initialVideoId, notify, onClearInitialVideo]);
 
   // Per-platform overrides
@@ -416,8 +440,14 @@ export function ComposePage({
     return picked.length > 0 && picked.every((a) => a.platform === "youtube");
   }, [accounts, selectedAccountIds]);
 
+  const cannotBeShort = Boolean(
+    (probe?.width && probe?.height && probe.width > probe.height) ||
+      (probe?.durationSec != null && probe.durationSec > 180)
+  );
+
+  // Landscape or >3min videos must never send uploadMode='short' or #Shorts (#12)
   const effectiveYtMode: "short" | "video" =
-    isYouTubeOnlySelected && ytOverride.uploadMode === "video" ? "video" : "short";
+    cannotBeShort || (isYouTubeOnlySelected && ytOverride.uploadMode === "video") ? "video" : "short";
 
   useEffect(() => {
     if (!isYouTubeOnlySelected && ytOverride.uploadMode === "video") {
@@ -661,20 +691,27 @@ export function ComposePage({
 
     let initializedVideoId: string | null = null;
     try {
+      const activeGen = probeGenRef.current;
       // Compute SHA-256 fingerprint for duplicate detection
       const hash = await computeFileSha256(file);
+      if (probeGenRef.current !== activeGen) return;
       setFileHash(hash);
       if (hash) {
         setDuplicateCheckError(null);
         api
           .checkDuplicates(hash)
           .then((r) => {
+            if (probeGenRef.current !== activeGen) return;
             setDuplicateMatches(r.matches);
             setDuplicateCheckError(null);
           })
           .catch(() => {
+            if (probeGenRef.current !== activeGen) return;
             setDuplicateCheckError("Duplicate check failed — verify manually before publishing.");
           });
+      } else {
+        setDuplicateMatches([]);
+        setDuplicateCheckError("Could not compute file hash — verify duplicates manually before publishing.");
       }
 
       const init = await api.initUpload(file.name, file.size, resolvedMime, {
@@ -1099,7 +1136,7 @@ export function ComposePage({
           "success"
         );
       }
-      onPublished(upload.videoId);
+      onPublished(upload.videoId, res.warnings);
     } catch (err) {
       notify(err instanceof Error ? err.message : "Publish failed.", "error");
     } finally {

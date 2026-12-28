@@ -37,13 +37,21 @@ export async function exchangeInstagramCode(
   // Per Meta Unified Login / Facebook Login for Business docs:
   // Exchange code server-side at graph.facebook.com/{version}/oauth/access_token.
   // Secret and access token must never be logged (logger redacts client_secret and access_token).
-  const url = new URL(`${graphBase()}/oauth/access_token`);
-  url.searchParams.set("client_id", config.facebook.appId);
-  url.searchParams.set("client_secret", config.facebook.appSecret);
-  url.searchParams.set("redirect_uri", getRedirectUri("instagram"));
-  url.searchParams.set("code", code);
-
-  const { res, text } = await fetchTextWithTimeout(url.toString(), {}, TOKEN_TIMEOUT_MS, fetchFn);
+  const { res, text } = await fetchTextWithTimeout(
+    `${graphBase()}/oauth/access_token`,
+    {
+      method: "POST",
+      headers: { "Content-Type": "application/x-www-form-urlencoded" },
+      body: new URLSearchParams({
+        client_id: config.facebook.appId,
+        client_secret: config.facebook.appSecret,
+        redirect_uri: getRedirectUri("instagram"),
+        code
+      })
+    },
+    TOKEN_TIMEOUT_MS,
+    fetchFn
+  );
   if (!res.ok) throw classifyHttpError(res.status, text, "IG_TOKEN_EXCHANGE_FAILED");
 
   const raw = safeJsonParse<Record<string, unknown> | null>(text, {
@@ -203,17 +211,18 @@ export async function fetchInstagramAccounts(
   // Step 2: Inspect /debug_token to verify is_valid + instagram_content_publish scope,
   // and as fallback to discover target_ids if assigned_instagram_accounts returned none.
   if (config.facebook.appId && config.facebook.appSecret) {
-    const debugUrl = new URL(`${graphBase()}/debug_token`);
-    debugUrl.searchParams.set("input_token", accessToken);
     let dbgRes: Response | null = null;
     let dbgText = "";
     try {
       const result = await fetchTextWithTimeout(
-        debugUrl.toString(),
+        `${graphBase()}/debug_token`,
         {
+          method: "POST",
           headers: {
-            Authorization: `Bearer ${config.facebook.appId}|${config.facebook.appSecret}`
-          }
+            Authorization: `Bearer ${config.facebook.appId}|${config.facebook.appSecret}`,
+            "Content-Type": "application/x-www-form-urlencoded"
+          },
+          body: new URLSearchParams({ input_token: accessToken })
         },
         TOKEN_TIMEOUT_MS,
         fetchFn
@@ -298,7 +307,7 @@ export async function fetchInstagramAccounts(
   }
 
   if (accountsById.size > 0 && config.facebook.appId && config.facebook.appSecret) {
-    if (debugError || !sawGrantedScopes) {
+    if (debugError) {
       if (debugTransient) {
         console.warn(
           `[instagram] Transient debug_token failure (${debugError}); allowing discovered account(s) to proceed with warning.`
@@ -306,9 +315,13 @@ export async function fetchInstagramAccounts(
       } else {
         throw new ProviderError({
           code: "IG_SCOPE_VERIFY_FAILED",
-          message: `Could not verify instagram_content_publish permission (${debugError || "Meta debug_token returned no granted scopes"}). Check Meta app configuration and reconnect.`
+          message: `Could not verify instagram_content_publish permission (${debugError}). Check Meta app configuration and reconnect.`
         });
       }
+    } else if (!sawGrantedScopes) {
+      console.warn(
+        "[instagram] Meta debug_token returned no scope fields; allowing discovered account(s) to proceed with warning."
+      );
     } else if (!publishScopeVerified) {
       throw new ProviderError({
         code: "IG_MISSING_PUBLISH_SCOPE",

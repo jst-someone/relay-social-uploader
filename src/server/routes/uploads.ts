@@ -497,12 +497,22 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
       res.json({ ok: true, skipped: true, uploadStatus: row.upload_status });
       return;
     }
-    // Check if B2 already completed the object before aborting (prevents orphaned completed object / lost upload)
+    // Check if B2 already completed the object before aborting — FAIL CLOSED on transient error (#7)
     if (isR2Configured()) {
-      const existingObj = await withRouteB2Timeout(
-        (signal) => headObject(row.storage_key, signal),
-        "headObject(abortGuard)"
-      ).catch(() => null);
+      let existingObj: { sizeBytes: number; contentType: string | null } | null = null;
+      try {
+        existingObj = await withRouteB2Timeout(
+          (signal) => headObject(row.storage_key, signal),
+          "headObject(abortGuard)"
+        );
+      } catch (err) {
+        if (!isNotFoundB2Error(err)) {
+          res.status(503).json({
+            error: "Could not verify whether Backblaze B2 already stored this upload. Refusing to abort — retry or check Library shortly."
+          });
+          return;
+        }
+      }
       if (existingObj && existingObj.sizeBytes > 0 && existingObj.sizeBytes === Number(row.size_bytes)) {
         res.status(409).json({
           error: "Upload already finished storing in Backblaze B2; refusing to abort."
@@ -541,6 +551,163 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
   });
   if (!locked) {
     res.status(409).json({ error: "Upload completion or abort is already in progress for this video." });
+  }
+});
+
+// Sniff video container magic bytes so extensionless files aren't blindly trusted from declared MIME (#6)
+export function detectVideoContainerFromMagic(buf: Buffer): "mp4" | "webm" | "avi" | null {
+  if (buf.length >= 12 && buf.subarray(4, 8).toString("ascii") === "ftyp") {
+    return "mp4";
+  }
+  if (buf.length >= 4 && buf[0] === 0x1a && buf[1] === 0x45 && buf[2] === 0xdf && buf[3] === 0xa3) {
+    return "webm";
+  }
+  if (
+    buf.length >= 12 &&
+    buf.subarray(0, 4).toString("ascii") === "RIFF" &&
+    buf.subarray(8, 12).toString("ascii") === "AVI "
+  ) {
+    return "avi";
+  }
+  return null;
+}
+
+// Re-probe endpoint so quarantined needs_probe videos can recover without re-uploading (#6)
+uploadsRouter.post("/:id/reprobe", async (req, res) => {
+  const id = String(req.params.id);
+  const locked = await withUploadVideoLock(id, async () => {
+    const rowRes = await query<{
+      storage_key: string;
+      mime_type: string;
+      size_bytes: string | number;
+      upload_status: string;
+      original_filename: string;
+      r2_deleted_at: Date | null;
+    }>(
+      `SELECT storage_key, mime_type, size_bytes, upload_status, original_filename, r2_deleted_at
+       FROM videos WHERE id = $1`,
+      [id]
+    );
+    if (rowRes.rowCount === 0) {
+      res.status(404).json({ error: "Video not found." });
+      return;
+    }
+    const row = rowRes.rows[0];
+    if (row.r2_deleted_at || !["needs_probe", "uploaded"].includes(row.upload_status)) {
+      res.status(409).json({ error: `Cannot re-probe video in status "${row.upload_status}".` });
+      return;
+    }
+    if (!isR2Configured()) {
+      res.status(503).json({ error: "Backblaze B2 is not configured." });
+      return;
+    }
+
+    let meta: { sizeBytes: number; contentType: string | null };
+    try {
+      meta = await withRouteB2Timeout((signal) => headObject(row.storage_key, signal), "headObject(reprobe)");
+    } catch (err) {
+      if (isNotFoundB2Error(err)) {
+        res.status(404).json({ error: "Video object not found in Backblaze B2." });
+        return;
+      }
+      res.status(503).json({ error: "Temporary Backblaze B2 error while re-probing. Please retry." });
+      return;
+    }
+
+    let sniffedMime = row.mime_type;
+    let probeError: string | null = null;
+    let needsProbe = false;
+    try {
+      const { getObjectRangeStream } = await import("../storage.js");
+      const header = await withRouteB2Timeout(async (signal) => {
+        const { stream } = await getObjectRangeStream(row.storage_key, 0, Math.min(31, Math.max(0, meta.sizeBytes - 1)), signal);
+        const chunks: Buffer[] = [];
+        for await (const ch of stream) chunks.push(Buffer.isBuffer(ch) ? ch : Buffer.from(ch));
+        return Buffer.concat(chunks);
+      }, "reprobe magic-byte read");
+      const detected = detectVideoContainerFromMagic(header);
+      if (!path.extname(row.original_filename) && !detected) {
+        probeError = "Extensionless file did not match a recognized video container header (MP4/MOV, WebM/MKV, or AVI).";
+        needsProbe = true;
+      } else if (detected === "webm") {
+        sniffedMime = "video/webm";
+      } else if (detected === "mp4" && sniffedMime !== "video/quicktime") {
+        sniffedMime = "video/mp4";
+      }
+    } catch (err) {
+      console.warn(`[reprobe] Magic-byte sniff failed for ${id}:`, err instanceof Error ? err.message : err);
+    }
+
+    let probeInfo = {
+      durationSec: null as number | null,
+      width: null as number | null,
+      height: null as number | null,
+      fps: null as number | null,
+      videoCodec: null as string | null,
+      audioCodec: null as string | null,
+      sizeBytes: meta.sizeBytes,
+      mimeType: sniffedMime
+    };
+
+    if (!probeError) {
+      try {
+        const signedUrl = await getPresignedGetUrl(row.storage_key, 900);
+        probeInfo = await probeVideoUrl(signedUrl, meta.sizeBytes, sniffedMime);
+        if (!probeInfo.videoCodec || !probeInfo.width || !probeInfo.height || probeInfo.durationSec == null) {
+          probeError = "File does not appear to contain a valid video stream.";
+          needsProbe = true;
+        }
+      } catch (err) {
+        const { redactSecrets } = await import("../logger.js");
+        probeError = redactSecrets(err instanceof Error ? err.message : "Failed to inspect video metadata.");
+        needsProbe = true;
+      }
+    }
+
+    const validation = validateVideoForPlatforms(probeInfo, probeError);
+    const nextUploadStatus = needsProbe ? "needs_probe" : "uploaded";
+    await query(
+      `UPDATE videos
+       SET upload_status = $11,
+           mime_type = $12,
+           size_bytes = $2,
+           duration_sec = $3,
+           width = $4,
+           height = $5,
+           fps = $6,
+           video_codec = $7,
+           audio_codec = $8,
+           probe_error = $9,
+           validation_json = $10::jsonb,
+           updated_at = NOW()
+       WHERE id = $1`,
+      [
+        id,
+        meta.sizeBytes,
+        probeInfo.durationSec,
+        probeInfo.width,
+        probeInfo.height,
+        probeInfo.fps,
+        probeInfo.videoCodec,
+        probeInfo.audioCodec,
+        probeError,
+        JSON.stringify(validation),
+        nextUploadStatus,
+        sniffedMime
+      ]
+    );
+
+    res.json({
+      ok: true,
+      videoId: id,
+      uploadStatus: nextUploadStatus,
+      probe: probeInfo,
+      probeError,
+      validation
+    });
+  });
+  if (!locked) {
+    res.status(409).json({ error: "Upload completion, abort, or re-probe is already in progress for this video." });
   }
 });
 

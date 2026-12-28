@@ -16,7 +16,6 @@ import type { Readable } from "node:stream";
 import { config, isB2EndpointRegionConsistent } from "./config.js";
 
 const DEFAULT_S3_OP_TIMEOUT_MS = 60_000;
-const DEFAULT_S3_STREAM_TIMEOUT_MS = 120_000;
 
 function withS3TimeoutSignal(abortSignal?: AbortSignal, timeoutMs = DEFAULT_S3_OP_TIMEOUT_MS): AbortSignal {
   const timeoutSignal = AbortSignal.timeout(timeoutMs);
@@ -181,61 +180,127 @@ export async function getPresignedGetUrl(
   return getSignedUrl(getB2Client(), cmd, { expiresIn: expiresInSec });
 }
 
+const DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS = 60_000;
+
 export async function getObjectRangeStream(
   key: string,
   start: number,
   endInclusive: number,
   abortSignal?: AbortSignal
 ): Promise<{ stream: Readable; contentLength: number }> {
+  // Only apply header/connect timeout on initial send (not total stream lifetime)
+  const headerSignal = withS3TimeoutSignal(abortSignal, DEFAULT_S3_OP_TIMEOUT_MS);
   const res = await getB2Client().send(
     new GetObjectCommand({
       Bucket: config.b2.bucket,
       Key: key,
       Range: `bytes=${start}-${endInclusive}`
     }),
-    { abortSignal: withS3TimeoutSignal(abortSignal, DEFAULT_S3_STREAM_TIMEOUT_MS) }
+    { abortSignal: headerSignal }
   );
   if (!res.Body) {
     throw new Error(`Backblaze B2 returned empty body for range ${start}-${endInclusive}`);
   }
+  const stream = res.Body as Readable;
+  let idleTimer: NodeJS.Timeout | undefined;
+  const resetIdle = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      stream.destroy(
+        new Error(`Backblaze B2 stream idle for ${DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS}ms (no progress).`)
+      );
+    }, DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS);
+    idleTimer.unref?.();
+  };
+  const cleanup = () => {
+    if (idleTimer) clearTimeout(idleTimer);
+    stream.removeListener("data", resetIdle);
+    stream.removeListener("end", cleanup);
+    stream.removeListener("error", cleanup);
+    stream.removeListener("close", cleanup);
+  };
+  resetIdle();
+  stream.on("data", resetIdle);
+  stream.once("end", cleanup);
+  stream.once("error", cleanup);
+  stream.once("close", cleanup);
+  if (abortSignal) {
+    const onParentAbort = () => stream.destroy(abortSignal.reason ?? new Error("Storage stream aborted."));
+    if (abortSignal.aborted) {
+      onParentAbort();
+    } else {
+      abortSignal.addEventListener("abort", onParentAbort, { once: true });
+      stream.once("close", () => abortSignal.removeEventListener("abort", onParentAbort));
+    }
+  }
   return {
-    stream: res.Body as Readable,
+    stream,
     contentLength: Number(res.ContentLength ?? endInclusive - start + 1)
   };
 }
 
 export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): Promise<Buffer> {
-  const effectiveSignal = withS3TimeoutSignal(abortSignal, DEFAULT_S3_STREAM_TIMEOUT_MS);
-  const res = await getB2Client().send(
-    new GetObjectCommand({
-      Bucket: config.b2.bucket,
-      Key: key
-    }),
-    { abortSignal: effectiveSignal }
+  const { stream } = await getObjectRangeStream(key, 0, Number.MAX_SAFE_INTEGER, abortSignal).catch(
+    async () => {
+      // Fallback plain GetObject if Range header isn't accepted for full object
+      const res = await getB2Client().send(
+        new GetObjectCommand({
+          Bucket: config.b2.bucket,
+          Key: key
+        }),
+        { abortSignal: withS3TimeoutSignal(abortSignal, DEFAULT_S3_OP_TIMEOUT_MS) }
+      );
+      if (!res.Body) {
+        throw new Error(`Backblaze B2 returned empty body for key ${key}`);
+      }
+      return { stream: res.Body as Readable, contentLength: Number(res.ContentLength ?? 0) };
+    }
   );
-  if (!res.Body) {
-    throw new Error(`Backblaze B2 returned empty body for key ${key}`);
-  }
-  if (effectiveSignal.aborted) {
-    (res.Body as { destroy?: () => void }).destroy?.();
-    throw effectiveSignal.reason ?? new Error("Storage buffer read aborted.");
-  }
-  let onAbort: (() => void) | undefined;
-  try {
-    const bytes = await Promise.race([
-      res.Body.transformToByteArray(),
-      new Promise<never>((_, reject) => {
-        onAbort = () => {
-          (res.Body as { destroy?: () => void }).destroy?.();
-          reject(effectiveSignal.reason ?? new Error("Storage buffer read aborted."));
-        };
-        effectiveSignal.addEventListener("abort", onAbort, { once: true });
-      })
-    ]);
-    return Buffer.from(bytes);
-  } finally {
-    if (onAbort) effectiveSignal.removeEventListener("abort", onAbort);
-  }
+  const chunks: Buffer[] = [];
+  let idleTimer: NodeJS.Timeout | undefined;
+  const resetIdle = (rejectFn: (e: Error) => void) => {
+    if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => {
+      const err = new Error(`Backblaze B2 buffer read idle for ${DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS}ms.`);
+      stream.destroy(err);
+      rejectFn(err);
+    }, DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS);
+    idleTimer.unref?.();
+  };
+  return new Promise<Buffer>((resolve, reject) => {
+    let settled = false;
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      reject(err);
+    };
+    const onAbort = () => {
+      stream.destroy();
+      fail(abortSignal?.reason ?? new Error("Storage buffer read aborted."));
+    };
+    if (abortSignal?.aborted) {
+      onAbort();
+      return;
+    }
+    abortSignal?.addEventListener("abort", onAbort, { once: true });
+    resetIdle(fail);
+    stream.on("data", (chunk: Buffer | Uint8Array) => {
+      resetIdle(fail);
+      chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    });
+    stream.once("end", () => {
+      if (settled) return;
+      settled = true;
+      if (idleTimer) clearTimeout(idleTimer);
+      abortSignal?.removeEventListener("abort", onAbort);
+      resolve(Buffer.concat(chunks));
+    });
+    stream.once("error", (err) => {
+      abortSignal?.removeEventListener("abort", onAbort);
+      fail(err);
+    });
+  });
 }
 
 export async function getPresignedPutUrl(

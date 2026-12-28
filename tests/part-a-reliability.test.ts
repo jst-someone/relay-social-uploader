@@ -184,11 +184,11 @@ test("A8: preflightMediaUrl retries transient 503 and does not retry definitive 
 test("A9: Facebook business_management scope is optional and discovery handles /me/businesses failure gracefully", async () => {
   const prev = process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT;
   try {
-    process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT = "false";
+    delete process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT;
     assert.ok(!getFacebookRequestScopes().includes("business_management"));
     assert.ok(getFacebookRequestScopes().includes("pages_manage_posts"));
 
-    delete process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT;
+    process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT = "true";
     assert.ok(getFacebookRequestScopes().includes("business_management"));
 
     const mockFetch = (async (url: string | URL | Request) => {

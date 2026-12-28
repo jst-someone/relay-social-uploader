@@ -69,8 +69,11 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ defaultAiGenerated })
     }),
-  disconnectAccount: (id: string) =>
-    request<{ ok: boolean; warning?: string }>(`/api/accounts/${id}/disconnect`, { method: "POST" }),
+  disconnectAccount: (id: string, confirmHistoryDelete = false) =>
+    request<{ ok: boolean; warning?: string }>(
+      `/api/accounts/${id}/disconnect${confirmHistoryDelete ? "?confirmHistoryDelete=1" : ""}`,
+      { method: "POST" }
+    ),
   getPendingFacebookPages: (selectionId: string) =>
     request<{ pages: PendingFacebookPage[] }>(`/api/oauth/facebook/pending/${selectionId}`),
   selectFacebookPage: (selectionId: string, pageId: string) =>
@@ -126,6 +129,7 @@ export const api = {
     request<{
       ok: boolean;
       videoId: string;
+      uploadStatus?: string;
       probe: VideoProbeInfo;
       probeError: string | null;
       validation: ValidationMap;
@@ -133,6 +137,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ parts, ...(clientProbe ? { clientProbe } : {}) })
     }),
+  reprobeVideo: (videoId: string) =>
+    request<{
+      ok: boolean;
+      videoId: string;
+      uploadStatus: string;
+      probe: VideoProbeInfo;
+      probeError: string | null;
+      validation: ValidationMap;
+    }>(`/api/uploads/${videoId}/reprobe`, { method: "POST" }),
   abortUpload: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/abort`, { method: "POST" }),
   requestCoverUpload: (videoId: string, contentType: string) =>
@@ -174,6 +187,8 @@ export const api = {
     }),
   deleteVideo: (videoId: string) =>
     request<{ ok: boolean; b2Deleted?: boolean }>(`/api/videos/${videoId}`, { method: "DELETE" }),
+  restoreVideo: (videoId: string) =>
+    request<{ ok: boolean; uploadStatus: string }>(`/api/videos/${videoId}/restore`, { method: "POST" }),
 
   retryPost: (postId: string, fresh = false) =>
     request<{ ok: boolean }>(`/api/posts/${postId}/retry`, {

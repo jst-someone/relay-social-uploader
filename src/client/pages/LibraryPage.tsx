@@ -189,6 +189,7 @@ export function LibraryPage({
     setBulkQueue(arr.map((f) => ({ name: f.name, pct: 0, status: "Queued" })));
 
     let succeeded = 0;
+    let quarantined = 0;
     let failed = 0;
     for (let i = 0; i < arr.length; i++) {
       const file = arr[i];
@@ -256,14 +257,48 @@ export function LibraryPage({
           parts.push({ partNumber: pNum, etag });
         }
 
-        // Never auto-abort after completeUpload has been sent (prevents destroying a completed upload)
+        // Never auto-abort after completeUpload has been sent; retry idempotently & poll (#7)
         completeSent = true;
         initializedVideoId = null;
-        await api.completeUpload(init.videoId, parts, clientProbe);
-        succeeded++;
-        setBulkQueue((prev) =>
-          prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Done" } : it))
-        );
+        let finalStatus = "uploaded";
+        let completeRes: Awaited<ReturnType<typeof api.completeUpload>> | null = null;
+        let lastErr: unknown = null;
+        for (let attempt = 1; attempt <= 3; attempt++) {
+          try {
+            completeRes = await api.completeUpload(init.videoId, parts, clientProbe);
+            break;
+          } catch (compErr) {
+            lastErr = compErr;
+            if (attempt < 3) {
+              setBulkQueue((prev) =>
+                prev.map((it, idx) => (idx === i ? { ...it, status: `Finalizing (${attempt}/3)...` } : it))
+              );
+              await new Promise<void>((r) => setTimeout(r, 1000 * attempt));
+            }
+          }
+        }
+        if (completeRes) {
+          finalStatus = completeRes.uploadStatus ?? "uploaded";
+        } else {
+          const check = await api.getVideo(init.videoId).catch(() => null);
+          if (check?.video.uploadStatus === "uploaded" || check?.video.uploadStatus === "needs_probe") {
+            finalStatus = check.video.uploadStatus;
+          } else {
+            throw lastErr ?? new Error("Upload completion could not be verified.");
+          }
+        }
+
+        if (finalStatus === "needs_probe") {
+          quarantined++;
+          setBulkQueue((prev) =>
+            prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Needs probe" } : it))
+          );
+        } else {
+          succeeded++;
+          setBulkQueue((prev) =>
+            prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Done" } : it))
+          );
+        }
       } catch (err) {
         if (initializedVideoId && !completeSent) {
           await api.abortUpload(initializedVideoId).catch(() => undefined);
@@ -276,10 +311,14 @@ export function LibraryPage({
         );
       }
     }
-    if (failed > 0 && succeeded === 0) {
+    const summaryParts: string[] = [];
+    if (succeeded > 0) summaryParts.push(`${succeeded} ready`);
+    if (quarantined > 0) summaryParts.push(`${quarantined} need probe`);
+    if (failed > 0) summaryParts.push(`${failed} failed`);
+    if (failed > 0 && succeeded === 0 && quarantined === 0) {
       notify(`Bulk upload failed for all ${failed} file(s).`, "error");
-    } else if (failed > 0) {
-      notify(`Uploaded ${succeeded} file(s), ${failed} failed.`, "info");
+    } else if (quarantined > 0 || failed > 0) {
+      notify(`Bulk upload finished: ${summaryParts.join(", ")}.`, "info");
     } else {
       notify(`Bulk upload complete (${succeeded} file(s)).`, "success");
     }
@@ -663,13 +702,52 @@ export function LibraryPage({
                           <ArrowUpRight className="h-3 w-3" />
                         </button>
                       )}
+                      {v.uploadStatus === "needs_probe" && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              const r = await api.reprobeVideo(v.id);
+                              notify(
+                                r.uploadStatus === "uploaded"
+                                  ? "Video inspected and ready to publish."
+                                  : `Still needs probe: ${r.probeError || "inspection incomplete"}`,
+                                r.uploadStatus === "uploaded" ? "success" : "info"
+                              );
+                              await load();
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : "Re-probe failed.", "error");
+                            }
+                          }}
+                          className="studio-btn-secondary py-1 px-2 text-[10px] shrink-0"
+                        >
+                          Re-probe
+                        </button>
+                      )}
+                      {v.uploadStatus === "delete_failed" && (
+                        <button
+                          type="button"
+                          onClick={async () => {
+                            try {
+                              await api.restoreVideo(v.id);
+                              notify("Video restored to ready state.", "success");
+                              await load();
+                            } catch (err) {
+                              notify(err instanceof Error ? err.message : "Restore failed.", "error");
+                            }
+                          }}
+                          className="studio-btn-secondary py-1 px-2 text-[10px] shrink-0"
+                        >
+                          Restore
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={deletingId === v.id}
                         onClick={() => void handleDeleteVideo(v)}
                         className="studio-btn-ghost p-1.5 text-rose-500 hover:bg-rose-500/10 disabled:opacity-50"
                         aria-label={`Delete ${v.title || v.originalFilename}`}
-                        title="Delete video"
+                        title={v.uploadStatus === "delete_failed" ? "Retry delete" : "Delete video"}
                       >
                         <Trash2 className="h-3.5 w-3.5" />
                       </button>

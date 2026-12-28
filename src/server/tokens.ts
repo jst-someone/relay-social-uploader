@@ -92,13 +92,20 @@ function safeExpiresInMs(raw: unknown, fallbackSeconds: number): number {
   return secs * 1000;
 }
 
+// Per-account single-flight promise so concurrent callers never double-rotate tokens
+// without holding any Postgres transaction or advisory lock across outbound HTTP (#3 C2).
+const inflightRefreshByAccount = new Map<
+  string,
+  Promise<{ account: SocialAccountRow; accessToken: string }>
+>();
+
 /**
  * Returns a valid decrypted access token for an account.
- * - Uses pg_advisory_xact_lock during refresh so rotating tokens (TikTok) never race.
+ * - Uses short pg_advisory_xact_lock transactions for read/write only — NEVER holds
+ *   a DB transaction or advisory lock across outbound refresh HTTP.
  * - Pass staleAccessToken when force-refreshing after a 401 so a second caller does
  *   not double-rotate a token that another caller already refreshed.
- * - Commits `needs_reconnect` OUTSIDE any rolled-back transaction so permanent auth
- *   failures stop retrying immediately.
+ * - Commits rotated tokens and `needs_reconnect` atomically even if caller aborts.
  */
 export async function getValidToken(
   accountId: string,
@@ -144,23 +151,27 @@ export async function getValidToken(
     }
   }
 
-  const [lockA, lockB] = advisoryLockKeyForAccount(accountId);
-  let accountForError: SocialAccountRow = initialAccount;
+  const performRefreshOutsideLock = async (
+    targetAccountId: string,
+    refreshOpts: { forceRefresh?: boolean; staleAccessToken?: string }
+  ): Promise<{ account: SocialAccountRow; accessToken: string }> => {
+  const [lockA, lockB] = advisoryLockKeyForAccount(targetAccountId);
+  let accountForError: SocialAccountRow | null = initialAccount;
   let accountDeleted = false;
 
   try {
-    return await withTransaction(async (client) => {
-      // Bound lock wait and serialize concurrent refreshes for this account; auto-released on COMMIT/ROLLBACK
+    // Phase 1: short locked read (NO HTTP inside transaction/lock)
+    const plan = await withTransaction(async (client) => {
       await client.query(`SET LOCAL lock_timeout = '15000ms'`);
       await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
 
       const res = await client.query<SocialAccountRow>(
         `SELECT * FROM social_accounts WHERE id = $1`,
-        [accountId]
+        [targetAccountId]
       );
       if (res.rowCount === 0 || !res.rows[0]) {
         accountDeleted = true;
-        throw new Error(`Connected account ${accountId} was disconnected during token refresh.`);
+        throw new Error(`Connected account ${targetAccountId} was disconnected during token refresh.`);
       }
       const account = res.rows[0];
       accountForError = account;
@@ -175,38 +186,53 @@ export async function getValidToken(
       const accountAad = `${account.platform}:${account.platform_account_id}`;
       const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey, accountAad);
 
-      // If another caller already rotated this token while we waited for the lock, reuse it!
       if (
-        options.forceRefresh &&
-        options.staleAccessToken &&
-        currentAccess !== options.staleAccessToken
+        refreshOpts.forceRefresh &&
+        refreshOpts.staleAccessToken &&
+        currentAccess !== refreshOpts.staleAccessToken
       ) {
-        return { account, accessToken: currentAccess };
+        return { kind: "ready" as const, account, accessToken: currentAccess };
       }
 
       const freshBuffer = REFRESH_BUFFER_MS[account.platform];
       const freshExp = account.expires_at ? account.expires_at.getTime() : null;
       const stillNeedsRefresh =
-        Boolean(options.forceRefresh) ||
+        Boolean(refreshOpts.forceRefresh) ||
         (freshBuffer > 0 && freshExp !== null && freshExp - Date.now() <= freshBuffer);
 
       if (!stillNeedsRefresh || account.platform === "facebook" || account.platform === "instagram") {
-        return { account, accessToken: currentAccess };
+        return { kind: "ready" as const, account, accessToken: currentAccess };
       }
 
-      if (account.platform === "youtube") {
-        if (!account.refresh_token_enc) {
-          throw new NeedsReconnectError("youtube", "Missing Google refresh token. Reconnect YouTube.");
-        }
-        const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey, accountAad);
-        const refreshed = await refreshGoogleToken(refreshToken, fetch, options.signal);
-        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey, accountAad);
-        const newRefreshEnc = refreshed.refreshToken
-          ? encryptToken(refreshed.refreshToken, config.tokenEncKey, accountAad)
-          : account.refresh_token_enc;
-        const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 3600));
+      if (!account.refresh_token_enc) {
+        throw new NeedsReconnectError(
+          account.platform,
+          `Missing ${account.platform} refresh token. Reconnect ${account.platform}.`
+        );
+      }
+      const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey, accountAad);
+      return { kind: "refresh" as const, account, accountAad, refreshToken };
+    });
 
-        const updated = await client.query<SocialAccountRow>(
+    if (plan.kind === "ready") {
+      return { account: plan.account, accessToken: plan.accessToken };
+    }
+
+    // Phase 2: outbound refresh HTTP completely OUTSIDE any DB transaction or advisory lock.
+    // Never pass caller abort signal so job cancellation cannot drop a rotated refresh token.
+    if (plan.account.platform === "youtube") {
+      const refreshed = await refreshGoogleToken(plan.refreshToken, fetch);
+      const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey, plan.accountAad);
+      const newRefreshEnc = refreshed.refreshToken
+        ? encryptToken(refreshed.refreshToken, config.tokenEncKey, plan.accountAad)
+        : plan.account.refresh_token_enc;
+      const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 3600));
+
+      // Phase 3: short atomic write transaction
+      const updated = await withTransaction(async (client) => {
+        await client.query(`SET LOCAL lock_timeout = '15000ms'`);
+        await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
+        return client.query<SocialAccountRow>(
           `UPDATE social_accounts
            SET access_token_enc = $2,
                refresh_token_enc = $3,
@@ -216,29 +242,30 @@ export async function getValidToken(
                updated_at = NOW()
            WHERE id = $1
            RETURNING *`,
-          [account.id, newAccessEnc, newRefreshEnc, newExpiresAt.toISOString()]
+          [plan.account.id, newAccessEnc, newRefreshEnc, newExpiresAt.toISOString()]
         );
-        if (!updated.rows[0]) {
-          accountDeleted = true;
-          throw new Error(`Connected account ${account.id} was disconnected during token update.`);
-        }
-        return { account: updated.rows[0], accessToken: refreshed.accessToken };
+      });
+      if (!updated.rows[0]) {
+        accountDeleted = true;
+        throw new Error(`Connected account ${plan.account.id} was disconnected during token update.`);
       }
+      return { account: updated.rows[0], accessToken: refreshed.accessToken };
+    }
 
-      if (account.platform === "tiktok") {
-        if (!account.refresh_token_enc) {
-          throw new NeedsReconnectError("tiktok", "Missing TikTok refresh token. Reconnect TikTok.");
-        }
-        const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey, accountAad);
-        const refreshed = await refreshTikTokToken(refreshToken, fetch, options.signal);
-        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey, accountAad);
-        const newRefreshEnc = encryptToken(refreshed.refreshToken, config.tokenEncKey, accountAad);
-        const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 86_400));
-        const newRefreshExpiresAt = new Date(
-          Date.now() + safeExpiresInMs(refreshed.refreshExpiresIn, 365 * 86_400)
-        );
+    if (plan.account.platform === "tiktok") {
+      const refreshed = await refreshTikTokToken(plan.refreshToken, fetch);
+      const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey, plan.accountAad);
+      const newRefreshEnc = encryptToken(refreshed.refreshToken, config.tokenEncKey, plan.accountAad);
+      const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 86_400));
+      const newRefreshExpiresAt = new Date(
+        Date.now() + safeExpiresInMs(refreshed.refreshExpiresIn, 365 * 86_400)
+      );
 
-        const updated = await client.query<SocialAccountRow>(
+      // Phase 3: ALWAYS persist rotated TikTok refresh token atomically even if caller aborted
+      const updated = await withTransaction(async (client) => {
+        await client.query(`SET LOCAL lock_timeout = '15000ms'`);
+        await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
+        return client.query<SocialAccountRow>(
           `UPDATE social_accounts
            SET access_token_enc = $2,
                refresh_token_enc = $3,
@@ -250,47 +277,60 @@ export async function getValidToken(
            WHERE id = $1
            RETURNING *`,
           [
-            account.id,
+            plan.account.id,
             newAccessEnc,
             newRefreshEnc,
             newExpiresAt.toISOString(),
             newRefreshExpiresAt.toISOString()
           ]
         );
-        if (!updated.rows[0]) {
-          accountDeleted = true;
-          throw new Error(`Connected account ${account.id} was disconnected during token update.`);
-        }
-        return { account: updated.rows[0], accessToken: refreshed.accessToken };
-      }
-
-      return { account, accessToken: currentAccess };
-    });
-  } catch (err) {
-    if (accountDeleted) {
-      throw err;
-    }
-    if (options.signal?.aborted) {
-      throw new ProviderError({
-        code: "LOCK_LOST",
-        message: "Job lock lost during token refresh.",
-        retryable: false
       });
+      if (!updated.rows[0]) {
+        accountDeleted = true;
+        throw new Error(`Connected account ${plan.account.id} was disconnected during token update.`);
+      }
+      return { account: updated.rows[0], accessToken: refreshed.accessToken };
     }
+
+    throw new Error(`Unsupported refresh platform: ${plan.account.platform}`);
+  } catch (err) {
+    if (accountDeleted) throw err;
     const message = err instanceof Error ? err.message : "Token refresh failed.";
     const classification = classifyRefreshFailure(err);
+    const targetPlatform = accountForError?.platform ?? "youtube";
     if (classification === "retryable") {
       throw new ProviderError({
         code: err instanceof ProviderError ? err.code : "TOKEN_REFRESH_RETRYABLE",
-        message: `Temporary error refreshing ${accountForError.platform} token: ${message}`,
+        message: `Temporary error refreshing ${targetPlatform} token: ${message}`,
         retryable: true,
         httpStatus: err instanceof ProviderError ? err.httpStatus : undefined
       });
     }
-    // Commit needs_reconnect OUTSIDE the rolled-back transaction so it always persists
-    await markAccountNeedsReconnect(accountForError.id, message).catch(() => undefined);
-    throw new NeedsReconnectError(accountForError.platform, message);
+    if (accountForError) {
+      await markAccountNeedsReconnect(accountForError.id, message).catch(() => undefined);
+    }
+    throw new NeedsReconnectError(targetPlatform, message);
   }
+}
+
+  const existingInflight = inflightRefreshByAccount.get(accountId);
+  const runPromise = existingInflight
+    ? existingInflight
+    : performRefreshOutsideLock(accountId, options).finally(() => {
+        inflightRefreshByAccount.delete(accountId);
+      });
+  if (!existingInflight) {
+    inflightRefreshByAccount.set(accountId, runPromise);
+  }
+  const result = await runPromise;
+  if (options.signal?.aborted) {
+    throw new ProviderError({
+      code: "LOCK_LOST",
+      message: "Job lock lost during token refresh (rotated token was still persisted safely).",
+      retryable: false
+    });
+  }
+  return result;
 }
 
 export async function markAccountNeedsReconnect(accountId: string, reason: string): Promise<void> {

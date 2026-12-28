@@ -60,24 +60,29 @@ test("buildInstagramAuthUrl uses Facebook Login for Business dialog with config_
     assert.equal(u.searchParams.get("scope"), null);
   }));
 
-test("exchangeInstagramCode calls GET graph.facebook.com oauth/access_token and returns null expiry for SUAT", () =>
+test("exchangeInstagramCode calls POST graph.facebook.com oauth/access_token without secrets in URL and returns null expiry for SUAT", () =>
   withMetaTestConfig(async () => {
     let calledUrl = "";
     let calledMethod = "";
+    let calledBody = "";
     const out = await exchangeInstagramCode("code-123", async (input, init) => {
       calledUrl = String(input);
       calledMethod = init?.method ?? "GET";
+      calledBody = String(init?.body ?? "");
       return new Response(JSON.stringify({ access_token: "SUAT_TOKEN", token_type: "bearer" }), {
         status: 200
       });
     });
-    assert.equal(calledMethod, "GET");
+    assert.equal(calledMethod, "POST");
     const u = new URL(calledUrl);
     assert.equal(u.origin, "https://graph.facebook.com");
     assert.equal(u.pathname, "/v26.0/oauth/access_token");
-    assert.equal(u.searchParams.get("client_id"), "meta-app-123");
-    assert.equal(u.searchParams.get("client_secret"), "meta-secret-xyz");
-    assert.equal(u.searchParams.get("code"), "code-123");
+    assert.equal(u.searchParams.get("client_secret"), null);
+    assert.equal(u.searchParams.get("code"), null);
+    const params = new URLSearchParams(calledBody);
+    assert.equal(params.get("client_id"), "meta-app-123");
+    assert.equal(params.get("client_secret"), "meta-secret-xyz");
+    assert.equal(params.get("code"), "code-123");
     assert.equal(out.accessToken, "SUAT_TOKEN");
     assert.equal(out.expiresIn, null);
 

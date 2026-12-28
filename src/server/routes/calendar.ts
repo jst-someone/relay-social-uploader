@@ -223,7 +223,8 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
 // POST /api/calendar/posts/:id/publish-now
 calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
   const id = String(req.params.id);
-  // Strip native provider scheduling fields when remote_id IS NULL so immediate publish actually publishes now
+  // Strip native provider scheduling fields and switch YouTube to public even if already uploaded
+  // so publish-now genuinely publishes immediately instead of re-parking (#9).
   const updated = await query(
     `UPDATE platform_posts
      SET status = 'queued',
@@ -233,9 +234,13 @@ calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
          locked_at = NULL,
          lock_token = NULL,
          metadata_json = CASE
-           WHEN remote_id IS NULL AND platform = 'youtube' AND metadata_json ? 'publishAt'
-             THEN jsonb_set(metadata_json, '{publishAt}', 'null'::jsonb)
-           WHEN remote_id IS NULL AND platform = 'facebook' AND metadata_json->>'videoState' = 'SCHEDULED'
+           WHEN platform = 'youtube' AND (metadata_json ? 'publishAt' OR metadata_json->>'privacyStatus' = 'private')
+             THEN jsonb_set(
+                    jsonb_set(metadata_json, '{publishAt}', 'null'::jsonb),
+                    '{privacyStatus}',
+                    '"public"'::jsonb
+                  )
+           WHEN platform = 'facebook' AND metadata_json->>'videoState' = 'SCHEDULED'
              THEN jsonb_set(
                     jsonb_set(metadata_json, '{videoState}', '"PUBLISHED"'::jsonb),
                     '{scheduledPublishTime}',

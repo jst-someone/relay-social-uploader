@@ -504,8 +504,16 @@ videosRouter.post("/:id/publish", async (req, res) => {
         t.metadata.description = nextDesc;
       }
     } else if (t.platform === "tiktok" && typeof t.metadata.caption === "string") {
+      const origLen = t.metadata.caption.trim().length;
       const trimmed = composePlatformCaption(t.metadata.caption, [], "tiktok");
       t.metadata.caption = trimmed.caption;
+      if (trimmed.droppedHashtags > 0) {
+        warnings.push(
+          `TikTok caption limit (2200 chars): kept ${trimmed.usedHashtags} of ${trimmed.totalHashtags} hashtags.`
+        );
+      } else if (trimmed.caption.length < origLen) {
+        warnings.push("TikTok caption was trimmed to fit the 2200-character limit.");
+      }
     }
   }
 
@@ -619,6 +627,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
   // A quota 429 or token failure blocks only that IG account (not the other platforms in the batch).
   const blockedIgAccountIds = new Set<string>();
   const blockedErrors: string[] = [];
+  const blockedResults: PublishTargetResult[] = [];
   for (const e of dedupedTargets) {
     if (e.platform !== "instagram") continue;
     const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
@@ -644,12 +653,34 @@ videosRouter.post("/:id/publish", async (req, res) => {
         blockedIgAccountIds.add(e.accountId);
         blockedErrors.push(msg);
         warnings.push(msg);
+        blockedResults.push({
+          accountId: e.accountId,
+          platform: e.platform,
+          accountName: acc.name,
+          accountUsername: acc.username,
+          status: "blocked",
+          postId: null,
+          postStatus: null,
+          publishedUrl: null,
+          error: msg
+        });
       }
     } catch (err) {
       const msg = `${accLabel}: Instagram account token or connection check failed (${err instanceof Error ? err.message : "error"}). Reconnect it before publishing.`;
       blockedIgAccountIds.add(e.accountId);
       blockedErrors.push(msg);
       warnings.push(msg);
+      blockedResults.push({
+        accountId: e.accountId,
+        platform: e.platform,
+        accountName: acc.name,
+        accountUsername: acc.username,
+        status: "blocked",
+        postId: null,
+        postStatus: null,
+        publishedUrl: null,
+        error: msg
+      });
     }
   }
 
@@ -659,6 +690,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
     res.status(isQuota ? 429 : 400).json({
       error: blockedErrors[0],
       errors: blockedErrors,
+      results: blockedResults,
       code: isQuota ? "IG_PUBLISHING_LIMIT_REACHED" : "IG_ACCOUNT_BLOCKED"
     });
     return;
@@ -666,7 +698,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
 
   const txResult = await withTransaction(async (client) => {
     const createdRows: PostDbRow[] = [];
-    const results: PublishTargetResult[] = [];
+    const results: PublishTargetResult[] = [...blockedResults];
 
     for (const e of eligibleTargets) {
       const acc = accMap.get(e.accountId)!;
@@ -865,38 +897,75 @@ function isB2NotFoundError(err: unknown): boolean {
 
 videosRouter.delete("/:id", async (req, res) => {
   const id = String(req.params.id);
-  const force = req.query.force === "1";
-  const existing = await query<{
-    storage_key: string;
-    cover_key: string | null;
-    r2_deleted_at: Date | null;
-    keep: boolean;
-  }>(`SELECT storage_key, cover_key, r2_deleted_at, keep FROM videos WHERE id = $1`, [id]);
-  if (existing.rowCount === 0) {
-    res.status(404).json({ error: "Video not found." });
-    return;
-  }
-  if (!force) {
-    const active = await query<{ status: string }>(
+  const lockedRow = await withTransaction(async (client) => {
+    const existing = await client.query<{
+      storage_key: string;
+      cover_key: string | null;
+      r2_deleted_at: Date | null;
+      keep: boolean;
+      upload_status: string;
+    }>(
+      `SELECT storage_key, cover_key, r2_deleted_at, keep, upload_status FROM videos WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (existing.rowCount === 0) return { kind: "not_found" as const };
+    const active = await client.query<{ status: string }>(
       `SELECT status
        FROM platform_posts
        WHERE video_id = $1
          AND (
-           status IN ('queued', 'scheduled', 'uploading', 'processing')
-           OR (locked_at IS NOT NULL AND locked_at >= NOW() - interval '5 minutes')
+           status IN ('queued', 'scheduled', 'uploading', 'processing', 'paused')
+           OR (locked_at IS NOT NULL AND locked_at >= NOW() - interval '6 minutes')
          )`,
       [id]
     );
     if ((active.rowCount ?? 0) > 0) {
-      const states = Array.from(new Set(active.rows.map((r) => r.status))).join(", ");
-      res.status(409).json({
-        error: `Cannot delete while posts are active (${states}). Cancel or pause those posts first.`
-      });
-      return;
+      return {
+        kind: "busy" as const,
+        states: Array.from(new Set(active.rows.map((r) => r.status))).join(", ")
+      };
     }
+    // Mark deleting under lock so new publish/auto-cleanup cannot race during B2 removal
+    await client.query(
+      `UPDATE videos SET upload_status = 'deleting', updated_at = NOW() WHERE id = $1`,
+      [id]
+    );
+    return { kind: "ok" as const, row: existing.rows[0] };
+  });
+
+  if (lockedRow.kind === "not_found") {
+    res.status(404).json({ error: "Video not found." });
+    return;
   }
-  const row = existing.rows[0];
+  if (lockedRow.kind === "busy") {
+    res.status(409).json({
+      error: `Cannot delete while posts are active or paused (${lockedRow.states}). Cancel those posts first.`
+    });
+    return;
+  }
+
+  const row = lockedRow.row;
   if (isR2Configured() && !row.r2_deleted_at) {
+    // Delete COVER FIRST so a cover-delete error never deletes the main video or sets r2_deleted_at (#5)
+    if (row.cover_key) {
+      try {
+        await deleteObjectWithTimeout(row.cover_key);
+      } catch (err) {
+        if (!isB2NotFoundError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await query(
+            `UPDATE videos SET upload_status = 'delete_failed', probe_error = $2, updated_at = NOW() WHERE id = $1`,
+            [id, `Cover delete failed: ${msg}`]
+          ).catch(() => undefined);
+          res.status(502).json({
+            error: `Failed to delete cover image from Backblaze B2 (${msg}). Video was kept intact as delete_failed so you can retry delete or restore.`
+          });
+          return;
+        }
+      }
+      await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [id]).catch(() => undefined);
+    }
+
     try {
       await deleteObjectWithTimeout(row.storage_key);
     } catch (err) {
@@ -907,29 +976,53 @@ videosRouter.delete("/:id", async (req, res) => {
           [id, `Backblaze B2 delete failed: ${msg}`]
         ).catch(() => undefined);
         res.status(502).json({
-          error: `Failed to delete video from Backblaze B2 (${msg}). Record kept as delete_failed so you can retry.`
+          error: `Failed to delete video from Backblaze B2 (${msg}). Record kept as delete_failed so you can retry delete or restore.`
         });
         return;
-      }
-    }
-    if (row.cover_key) {
-      try {
-        await deleteObjectWithTimeout(row.cover_key);
-      } catch (err) {
-        if (!isB2NotFoundError(err)) {
-          const msg = err instanceof Error ? err.message : String(err);
-          await query(
-            `UPDATE videos SET r2_deleted_at = COALESCE(r2_deleted_at, NOW()), upload_status = 'delete_failed', probe_error = $2, updated_at = NOW() WHERE id = $1`,
-            [id, `Cover delete failed: ${msg}`]
-          ).catch(() => undefined);
-          res.status(502).json({
-            error: `Video file deleted from B2, but cover delete failed (${msg}). Record kept for retry.`
-          });
-          return;
-        }
       }
     }
   }
   await query(`DELETE FROM videos WHERE id = $1`, [id]);
   res.json({ ok: true, b2Deleted: isR2Configured() && !row.r2_deleted_at });
+});
+
+// Restore a delete_failed video back to 'uploaded' after confirming the object still exists in B2 (#5)
+videosRouter.post("/:id/restore", async (req, res) => {
+  const id = String(req.params.id);
+  const rowRes = await query<{
+    storage_key: string;
+    upload_status: string;
+    r2_deleted_at: Date | null;
+  }>(`SELECT storage_key, upload_status, r2_deleted_at FROM videos WHERE id = $1`, [id]);
+  if (rowRes.rowCount === 0) {
+    res.status(404).json({ error: "Video not found." });
+    return;
+  }
+  const row = rowRes.rows[0];
+  if (row.r2_deleted_at || row.upload_status !== "delete_failed") {
+    res.status(409).json({
+      error: `Only videos in delete_failed state with intact B2 storage can be restored (current: ${row.upload_status}).`
+    });
+    return;
+  }
+  if (!isR2Configured()) {
+    res.status(503).json({ error: "Backblaze B2 is not configured." });
+    return;
+  }
+  const { headObject } = await import("../storage.js");
+  try {
+    await headObject(row.storage_key);
+  } catch (err) {
+    if (isB2NotFoundError(err)) {
+      res.status(409).json({ error: "Video object no longer exists in Backblaze B2 and cannot be restored." });
+      return;
+    }
+    res.status(503).json({ error: "Temporary Backblaze B2 error verifying video existence. Please retry." });
+    return;
+  }
+  await query(
+    `UPDATE videos SET upload_status = 'uploaded', probe_error = NULL, updated_at = NOW() WHERE id = $1 AND upload_status = 'delete_failed'`,
+    [id]
+  );
+  res.json({ ok: true, uploadStatus: "uploaded" });
 });

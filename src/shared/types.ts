@@ -137,10 +137,12 @@ export interface PublishTargetResult {
     | "previously_failed"
     | "draft_exists"
     | "needs_check_exists"
-    | "active_exists";
+    | "active_exists"
+    | "blocked";
   postId: string | null;
   postStatus: PostStatus | null;
   publishedUrl: string | null;
+  error?: string | null;
 }
 
 export interface PublishPayload {

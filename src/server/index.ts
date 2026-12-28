@@ -84,10 +84,32 @@ async function main() {
   app.use(legalRouter);
 
   // Gate API and internal cron routes until startup migrations/recovery complete
-  const requireReady: express.RequestHandler = (_req, res, next) => {
+  const requireReady: express.RequestHandler = (req, res, next) => {
     const state = getReadinessState();
     if (state === "ready") {
       next();
+      return;
+    }
+    if (state === "starting" && /^\/oauth\/[^/]+\/callback$/i.test(req.path)) {
+      void (async () => {
+        const deadline = Date.now() + 15_000;
+        while (getReadinessState() === "starting" && Date.now() < deadline) {
+          await new Promise((r) => setTimeout(r, 250));
+        }
+        if (getReadinessState() === "ready") {
+          next();
+          return;
+        }
+        res.setHeader("Retry-After", "5");
+        res.status(503).type("html").send(
+          `<!doctype html><html><head><meta charset="utf-8"><meta http-equiv="refresh" content="5"><title>Starting Relay Studio…</title></head>` +
+            `<body style="font-family:system-ui,sans-serif;padding:2rem;text-align:center;">` +
+            `<h2>Relay Studio is finishing startup</h2>` +
+            `<p>This page will retry completing your account connection in 5 seconds.</p>` +
+            `<p><button onclick="location.reload()">Retry now</button></p>` +
+            `</body></html>`
+        );
+      })();
       return;
     }
     if (state === "starting") {

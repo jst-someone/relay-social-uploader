@@ -179,6 +179,10 @@ function AppShell() {
     browserNotifsEnabledRef.current = enabled;
   }, []);
 
+  const [pendingPublishWarnings, setPendingPublishWarnings] = useState<{
+    videoId: string;
+    warnings: string[];
+  } | null>(null);
   const notifErrorShownRef = useRef(false);
 
   const loadNotifications = useCallback(async () => {
@@ -598,7 +602,10 @@ function AppShell() {
               displayTimezone={displayTimezone}
               initialVideoId={route.reuseVideoId}
               onClearInitialVideo={() => setRoute({ page: "compose", reuseVideoId: null })}
-              onPublished={(videoId) => navigate({ page: "video", videoId })}
+              onPublished={(videoId, warnings) => {
+                setPendingPublishWarnings(warnings && warnings.length > 0 ? { videoId, warnings } : null);
+                navigate({ page: "video", videoId });
+              }}
               onGoConnections={() => navigate({ page: "connections" })}
             />
           )}
@@ -633,7 +640,18 @@ function AppShell() {
               onTimezoneChanged={setDisplayTimezone}
             />
           )}
-          {route.page === "video" && <VideoStatusPage videoId={route.videoId} onBack={() => navigate({ page: "history" })} />}
+          {route.page === "video" && (
+            <VideoStatusPage
+              videoId={route.videoId}
+              initialWarnings={
+                pendingPublishWarnings?.videoId === route.videoId
+                  ? pendingPublishWarnings.warnings
+                  : undefined
+              }
+              onDismissWarnings={() => setPendingPublishWarnings(null)}
+              onBack={() => navigate({ page: "history" })}
+            />
+          )}
           {route.page === "notfound" && (
             <div className="mx-auto max-w-md py-20 text-center space-y-4">
               <p className="font-mono text-xs uppercase tracking-widest text-ink-muted">404</p>

@@ -16,7 +16,6 @@ export const DEFAULT_LOCK_TIMEOUT_MS = 15_000;
 export const DEFAULT_MIGRATION_STATEMENT_TIMEOUT_MS = 60_000;
 
 let poolInstance: pg.Pool | null = null;
-let warnedPoolerForSessionLock = false;
 
 function stripSslModeOnly(rawUrl: string): string {
   try {
@@ -269,10 +268,9 @@ export async function withAdvisoryLock<T>(
 
   if (options.mode === "session" && !options.clientFactory && !options.pool) {
     const targetUrl = getDedicatedDatabaseUrl();
-    if (!warnedPoolerForSessionLock && isPoolerUrl(targetUrl)) {
-      warnedPoolerForSessionLock = true;
-      console.warn(
-        `[db] WARNING: Session advisory lock "${options.name}" is using a -pooler. URL. Set DIRECT_DATABASE_URL to your non-pooled Neon endpoint to guarantee lock safety.`
+    if (isPoolerUrl(targetUrl)) {
+      throw new Error(
+        `Session advisory lock "${options.name}" cannot safely run on a pooled (-pooler.) DATABASE_URL. Set DIRECT_DATABASE_URL to your non-pooled Neon endpoint.`
       );
     }
   }

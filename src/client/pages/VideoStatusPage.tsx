@@ -35,14 +35,19 @@ function isActiveStatus(s: PlatformPostDTO["status"]): boolean {
 
 export function VideoStatusPage({
   videoId,
+  initialWarnings,
+  onDismissWarnings,
   onBack
 }: {
   videoId: string;
+  initialWarnings?: string[];
+  onDismissWarnings?: () => void;
   onBack: () => void;
 }) {
   const { notify } = useToast();
   const [video, setVideo] = useState<VideoDTO | null>(null);
   const [loading, setLoading] = useState(true);
+  const [warningsDismissed, setWarningsDismissed] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [checkedItems, setCheckedItems] = useState<Record<string, boolean>>({});
@@ -161,6 +166,32 @@ export function VideoStatusPage({
           </button>
         </div>
       </div>
+
+      {initialWarnings && initialWarnings.length > 0 && !warningsDismissed && (
+        <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 px-4 py-3 text-xs text-amber-300 space-y-1.5">
+          <div className="flex items-start justify-between gap-2">
+            <div className="flex items-center gap-2 font-semibold text-amber-400">
+              <AlertTriangle className="h-4 w-4 shrink-0" />
+              <span>Publish warnings ({initialWarnings.length})</span>
+            </div>
+            <button
+              type="button"
+              onClick={() => {
+                setWarningsDismissed(true);
+                onDismissWarnings?.();
+              }}
+              className="text-amber-300 hover:text-amber-200 text-[11px] font-medium shrink-0"
+            >
+              Dismiss
+            </button>
+          </div>
+          <ul className="list-disc pl-5 space-y-1">
+            {initialWarnings.map((w, i) => (
+              <li key={i}>{w}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {hasActiveJobs && (
         <div className="flex items-start gap-3 rounded-xl border border-amber-500/25 bg-amber-500/10 px-4 py-3 text-xs text-amber-300">

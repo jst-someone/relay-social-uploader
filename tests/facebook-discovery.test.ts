@@ -10,13 +10,17 @@ import {
 function withFbTestConfig(fn: () => Promise<void> | void) {
   const prevFb = { ...config.facebook };
   const prevUrl = config.appUrl;
+  const prevBiz = process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT;
   config.appUrl = "https://relay-studio.onrender.com";
   config.facebook.appId = "meta-app-123";
   config.facebook.appSecret = "meta-secret-xyz";
   config.facebook.graphVersion = "v26.0";
+  process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT = "true";
   const restore = () => {
     config.facebook = prevFb;
     config.appUrl = prevUrl;
+    if (prevBiz === undefined) delete process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT;
+    else process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT = prevBiz;
   };
   try {
     const out = fn();
@@ -31,15 +35,18 @@ function withFbTestConfig(fn: () => Promise<void> | void) {
   }
 }
 
-test("FACEBOOK_SCOPES and buildFacebookAuthUrl include business_management", () =>
+test("FACEBOOK_SCOPES includes business_management and buildFacebookAuthUrl requests it only when opted in", () =>
   withFbTestConfig(() => {
     assert.ok(FACEBOOK_SCOPES.includes("pages_show_list"));
     assert.ok(FACEBOOK_SCOPES.includes("pages_read_engagement"));
     assert.ok(FACEBOOK_SCOPES.includes("pages_manage_posts"));
     assert.ok(FACEBOOK_SCOPES.includes("business_management"));
-    const u = new URL(buildFacebookAuthUrl("state-1"));
-    const scopes = (u.searchParams.get("scope") ?? "").split(",");
-    assert.ok(scopes.includes("business_management"));
+    const optedIn = new URL(buildFacebookAuthUrl("state-1"));
+    assert.ok((optedIn.searchParams.get("scope") ?? "").split(",").includes("business_management"));
+
+    delete process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT;
+    const defaultUrl = new URL(buildFacebookAuthUrl("state-2"));
+    assert.ok(!(defaultUrl.searchParams.get("scope") ?? "").split(",").includes("business_management"));
   }));
 
 test("discovers portfolio-only Page via /me/businesses owned_pages when /me/accounts is empty", () =>

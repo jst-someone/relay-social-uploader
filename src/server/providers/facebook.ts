@@ -19,10 +19,10 @@ export const FACEBOOK_OPTIONAL_SCOPES = ["business_management"];
 export const FACEBOOK_SCOPES = [...FACEBOOK_CORE_SCOPES, ...FACEBOOK_OPTIONAL_SCOPES];
 
 export function getFacebookRequestScopes(): string[] {
-  if (process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT === "false") {
-    return [...FACEBOOK_CORE_SCOPES];
+  if (process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT === "true") {
+    return [...FACEBOOK_SCOPES];
   }
-  return [...FACEBOOK_SCOPES];
+  return [...FACEBOOK_CORE_SCOPES];
 }
 
 const TOKEN_TIMEOUT_MS = 20_000;
@@ -32,7 +32,16 @@ const MAX_DEBUG_TARGETS = 50;
 const MAX_TOKEN_RECOVERY = 50;
 const MAX_GRAPH_PAGES = 10;
 const DISCOVERY_CONCURRENCY = 4;
-const DISCOVERY_DEADLINE_MS = 60_000;
+const DISCOVERY_DEADLINE_MS = 50_000; // <60s so OAuth callback finishes promptly
+
+function remainingFetchTimeoutMs(deadlineMs: number, maxMs = TOKEN_TIMEOUT_MS): number {
+  return Math.max(250, Math.min(maxMs, deadlineMs - Date.now()));
+}
+
+function makeDeadlineSignal(deadlineMs: number): AbortSignal {
+  const remaining = Math.max(1, deadlineMs - Date.now());
+  return AbortSignal.timeout(remaining);
+}
 
 async function runWithConcurrency<T>(
   items: T[],
@@ -188,21 +197,43 @@ async function fetchPagedGraphList(
   initialUrl: string,
   accessToken: string,
   fetchFn: typeof fetch,
-  errorCode: string
+  errorCode: string,
+  deadlineMs?: number,
+  onDeadline?: () => void
 ): Promise<unknown[]> {
   const out: unknown[] = [];
   let nextUrl: string | null = initialUrl;
   let pageCount = 0;
 
   while (nextUrl && pageCount < MAX_GRAPH_PAGES) {
+    if (deadlineMs != null && Date.now() >= deadlineMs) {
+      onDeadline?.();
+      break;
+    }
     if (!isAllowedGraphNextUrl(nextUrl)) break;
     pageCount++;
-    const { res, text } = await fetchTextWithTimeout(
-      nextUrl,
-      { headers: { Authorization: `Bearer ${accessToken}` } },
-      TOKEN_TIMEOUT_MS,
-      fetchFn
-    );
+    let res: Response;
+    let text: string;
+    try {
+      const timeoutMs = deadlineMs != null ? remainingFetchTimeoutMs(deadlineMs) : TOKEN_TIMEOUT_MS;
+      const result = await fetchTextWithTimeout(
+        nextUrl,
+        {
+          headers: { Authorization: `Bearer ${accessToken}` },
+          ...(deadlineMs != null ? { signal: makeDeadlineSignal(deadlineMs) } : {})
+        },
+        timeoutMs,
+        fetchFn
+      );
+      res = result.res;
+      text = result.text;
+    } catch (err) {
+      if (deadlineMs != null && Date.now() >= deadlineMs) {
+        onDeadline?.();
+        return out;
+      }
+      throw err;
+    }
     if (!res.ok) throw classifyHttpError(res.status, text, errorCode);
 
     const data = safeJsonParse<{
@@ -324,7 +355,9 @@ export async function fetchFacebookPagesDetailed(
       accountsUrl.toString(),
       userAccessToken,
       fetchFn,
-      "FB_PAGES_FETCH_FAILED"
+      "FB_PAGES_FETCH_FAILED",
+      deadlineMs,
+      () => diagnostics.warnings.push("Discovery deadline reached while scanning /me/accounts (partial results returned).")
     );
     for (const raw of rawItems) {
       const parsed = parsePageCandidate(raw);
@@ -348,9 +381,10 @@ export async function fetchFacebookPagesDetailed(
         {
           headers: {
             Authorization: `Bearer ${config.facebook.appId}|${config.facebook.appSecret}`
-          }
+          },
+          signal: makeDeadlineSignal(deadlineMs)
         },
-        TOKEN_TIMEOUT_MS,
+        remainingFetchTimeoutMs(deadlineMs),
         fetchFn
       );
       if (dbgRes.ok) {
@@ -404,8 +438,11 @@ export async function fetchFacebookPagesDetailed(
               nodeUrl.searchParams.set("fields", PAGE_FIELDS);
               const { res: nodeRes, text: nodeText } = await fetchTextWithTimeout(
                 nodeUrl.toString(),
-                { headers: { Authorization: `Bearer ${userAccessToken}` } },
-                TOKEN_TIMEOUT_MS,
+                {
+                  headers: { Authorization: `Bearer ${userAccessToken}` },
+                  signal: makeDeadlineSignal(deadlineMs)
+                },
+                remainingFetchTimeoutMs(deadlineMs),
                 fetchFn
               );
               if (!nodeRes.ok) {
@@ -440,8 +477,8 @@ export async function fetchFacebookPagesDetailed(
     }
   }
 
-  // Source 3: Optional Business Portfolio owned_pages & client_pages via /me/businesses
-  if (Date.now() < deadlineMs && process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT !== "false") {
+  // Source 3: Opt-in Business Portfolio owned_pages & client_pages via /me/businesses
+  if (Date.now() < deadlineMs && process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT === "true") {
     try {
       const bizUrl = new URL(`${graphBase()}/me/businesses`);
       bizUrl.searchParams.set("fields", "id,name");
@@ -450,7 +487,9 @@ export async function fetchFacebookPagesDetailed(
         bizUrl.toString(),
         userAccessToken,
         fetchFn,
-        "FB_BUSINESSES_FETCH_FAILED"
+        "FB_BUSINESSES_FETCH_FAILED",
+        deadlineMs,
+        () => diagnostics.warnings.push("Discovery deadline reached while scanning /me/businesses (partial results returned).")
       );
       const bizIds: string[] = [];
       for (const rawBiz of bizItems) {
@@ -486,7 +525,9 @@ export async function fetchFacebookPagesDetailed(
               edgeUrl.toString(),
               userAccessToken,
               fetchFn,
-              `FB_${edge.toUpperCase()}_FAILED`
+              `FB_${edge.toUpperCase()}_FAILED`,
+              deadlineMs,
+              () => diagnostics.warnings.push(`Discovery deadline reached while scanning /${bizId}/${edge} (partial results returned).`)
             );
             for (const raw of rawPages) {
               const parsed = parsePageCandidate(raw);
@@ -509,8 +550,8 @@ export async function fetchFacebookPagesDetailed(
         `business_management optional lookup skipped: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
       );
     }
-  } else if (process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT === "false") {
-    diagnostics.warnings.push("business_management disabled by FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT=false.");
+  } else if (process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT !== "true") {
+    diagnostics.warnings.push("business_management opt-in is off (set FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT=true to scan Business Portfolios).");
   }
 
   diagnostics.uniqueDiscovered = merged.size;
@@ -530,8 +571,11 @@ export async function fetchFacebookPagesDetailed(
         tokUrl.searchParams.set("fields", "access_token");
         const { res: tokRes, text: tokText } = await fetchTextWithTimeout(
           tokUrl.toString(),
-          { headers: { Authorization: `Bearer ${userAccessToken}` } },
-          TOKEN_TIMEOUT_MS,
+          {
+            headers: { Authorization: `Bearer ${userAccessToken}` },
+            signal: makeDeadlineSignal(deadlineMs)
+          },
+          remainingFetchTimeoutMs(deadlineMs),
           fetchFn
         );
         if (!tokRes.ok) {

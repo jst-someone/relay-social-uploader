@@ -100,7 +100,7 @@ test("C4, C6, C7, C12, C14, C15, C17, C24: structural reliability invariants hol
   assert.ok(authRoutes.includes("memIsLocked"));
 
   const runner = fs.readFileSync(path.resolve("src/server/jobs/runner.ts"), "utf8");
-  assert.ok(runner.includes("MAX_HEARTBEAT_FAILURES = 2"));
+  assert.ok(runner.includes("MAX_HEARTBEAT_FAILURES = 4"));
 
   const indexSrc = fs.readFileSync(path.resolve("src/server/index.ts"), "utf8");
   assert.ok(indexSrc.includes("Promise.allSettled(["));

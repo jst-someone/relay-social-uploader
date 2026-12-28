@@ -23,10 +23,10 @@ import { publishToTikTok } from "../providers/tiktok.js";
 
 export const MAX_JOB_ATTEMPTS = 5;
 export const MAX_PROCESSING_POLLS = 120; // ~20 min at 10s poll intervals
-export const STALE_LOCK_MINUTES = 5;
+export const STALE_LOCK_MINUTES = 6;
 export const LOCK_HEARTBEAT_MS = 60_000;
 const STORAGE_OP_TIMEOUT_MS = 30_000;
-const MAX_HEARTBEAT_FAILURES = 2;
+const MAX_HEARTBEAT_FAILURES = 4;
 
 async function withAbortableTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,
@@ -536,20 +536,24 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
     try {
       outcome = await dispatchToProvider(job.platform, buildCtx(accessToken));
     } catch (firstErr) {
-      // If a long upload crossed token expiry mid-flight (401 or Meta code 190/TikTok access_token_invalid), refresh once and resume
+      // If a long upload crossed token expiry mid-flight (401 or Meta code 190/TikTok access_token_invalid),
+      // refresh once (YT/TikTok) or re-read fresh token after reconnect (FB/IG) and resume cleanly once.
       if (
         firstErr instanceof ProviderError &&
         (firstErr.httpStatus === 401 || firstErr.needsReconnect) &&
-        job.platform !== "facebook" &&
-        job.platform !== "instagram" &&
         !lockAbort.signal.aborted
       ) {
         const stale = accessToken;
+        const isMetaStatic = job.platform === "facebook" || job.platform === "instagram";
         const refreshed = await getValidToken(job.social_account_id, {
-          forceRefresh: true,
+          forceRefresh: !isMetaStatic,
           staleAccessToken: stale,
           signal: lockAbort.signal
         });
+        if (isMetaStatic && refreshed.accessToken === stale) {
+          // No newer token was saved via reconnect; fail fast instead of duplicating/spamming Meta
+          throw firstErr;
+        }
         account = refreshed.account;
         accessToken = refreshed.accessToken;
         const latest = await query<{

@@ -195,11 +195,14 @@ export async function runR2Cleanup(): Promise<number> {
         }
       });
     } catch (lockErr) {
-      await recordLog(
-        "warn",
-        "cleanup",
-        `Skipped abandoned multipart sweep (lock client unavailable): ${lockErr instanceof Error ? lockErr.message : lockErr}`
-      ).catch(() => undefined);
+      const msg = `Skipped abandoned multipart sweep (lock client unavailable): ${lockErr instanceof Error ? lockErr.message : lockErr}`;
+      await recordLog("warn", "cleanup", msg).catch(() => undefined);
+      const { createNotification } = await import("../notifications.js");
+      await createNotification({
+        kind: "failure",
+        title: "Cleanup lock unavailable",
+        message: msg
+      }).catch(() => undefined);
     }
   }
 
@@ -457,22 +460,19 @@ export async function runR2Cleanup(): Promise<number> {
           () => undefined
         );
       } else {
-        await query(
-          `UPDATE videos
-           SET r2_deleted_at = NOW(), upload_status = 'deleted', cover_key = NULL, updated_at = NOW()
-           WHERE id = $1 AND r2_deleted_at IS NULL`,
-          [row.id]
-        ).catch((recErr) => {
-          console.error(
-            `[cleanup] Failed to record r2_deleted_at for ${row.id} after B2 delete:`,
-            recErr instanceof Error ? recErr.message : recErr
-          );
-        });
+        // NEVER override keep=TRUE or newly created active posts (#13). Leave in 'deleting' and alert.
         await recordLog(
           "error",
           "cleanup",
-          `Video ${row.id} changed eligibility while deleting its B2 object — marked deleted/r2_deleted_at to avoid dangling media references.`
+          `CRITICAL: Video ${row.id} changed eligibility (keep=TRUE or new post) while its B2 object was being deleted. Left in deleting state for manual reconciliation instead of force-marking deleted.`
         ).catch(() => undefined);
+        const { createNotification } = await import("../notifications.js");
+        await createNotification({
+          kind: "failure",
+          title: "Cleanup conflict — check video",
+          message: `Video ${row.id} was pinned or re-queued during auto-cleanup. Verify its B2 object before publishing or deleting.`,
+          videoId: row.id
+        }).catch(() => undefined);
       }
     } catch (err) {
       await recordLog(

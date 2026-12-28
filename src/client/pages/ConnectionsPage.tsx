@@ -191,7 +191,20 @@ export function ConnectionsPage({
     }
     setDisconnectingId(acc.id);
     try {
-      const res = await api.disconnectAccount(acc.id);
+      let res: { ok: boolean; warning?: string };
+      try {
+        res = await api.disconnectAccount(acc.id);
+      } catch (firstErr) {
+        const msg = firstErr instanceof Error ? firstErr.message : "";
+        if (msg.includes("post history record")) {
+          if (!confirm(`${msg}\n\nClick OK to permanently delete that history and disconnect ${label}.`)) {
+            return;
+          }
+          res = await api.disconnectAccount(acc.id, true);
+        } else {
+          throw firstErr;
+        }
+      }
       if (res?.warning) {
         notify(`Disconnected ${label}. ${res.warning}`, "info");
       } else {
