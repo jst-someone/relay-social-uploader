@@ -318,6 +318,7 @@ export function ComposePage({
   const [showReview, setShowReview] = useState(false);
   const [publishing, setPublishing] = useState(false);
   const [publishResults, setPublishResults] = useState<PublishTargetResult[] | null>(null);
+  const [confirmNeedsCheck, setConfirmNeedsCheck] = useState(false);
   const coverGenRef = useRef(0);
 
   useEffect(() => {
@@ -690,15 +691,64 @@ export function ComposePage({
       }
 
       setUpload((prev) => ({ ...prev, phase: "probing" }));
-      const complete = await api.completeUpload(
-        init.videoId,
-        completedParts,
-        localProbeRef.current ?? undefined
-      );
+      // Mark complete sent BEFORE the request so a lost/timed-out response never auto-aborts a finished upload
       initializedVideoId = null;
+      let complete: Awaited<ReturnType<typeof api.completeUpload>> | null = null;
+      let lastCompleteErr: unknown = null;
+      for (let attempt = 1; attempt <= 3; attempt++) {
+        try {
+          complete = await api.completeUpload(
+            init.videoId,
+            completedParts,
+            localProbeRef.current ?? undefined
+          );
+          break;
+        } catch (compErr) {
+          lastCompleteErr = compErr;
+          const isClientError =
+            compErr instanceof ApiError && compErr.status >= 400 && compErr.status < 500 && compErr.status !== 409 && compErr.status !== 429;
+          if (isClientError || attempt >= 3) break;
+          await new Promise<void>((resolve) => setTimeout(resolve, 1000 * attempt));
+        }
+      }
+      if (!complete) {
+        // Check whether the server already finalized it before reporting an error
+        const check = await api.getVideo(init.videoId).catch(() => null);
+        if (check?.video.uploadStatus === "uploaded") {
+          setProbe({
+            durationSec: check.video.durationSec,
+            width: check.video.width,
+            height: check.video.height,
+            fps: check.video.fps,
+            videoCodec: check.video.videoCodec,
+            audioCodec: check.video.audioCodec,
+            sizeBytes: check.video.sizeBytes,
+            mimeType: check.video.mimeType
+          });
+          setProbeError(check.video.probeError);
+          if (check.video.validation && Object.keys(check.video.validation).length === 4) {
+            setValidation(check.video.validation as ValidationMap);
+          }
+          setUpload((prev) => ({ ...prev, phase: "ready", videoId: init.videoId }));
+          notify("Upload completed on the server.", "success");
+          return;
+        }
+        throw lastCompleteErr instanceof Error ? lastCompleteErr : new Error("Upload completion failed.");
+      }
+
       setProbe(complete.probe);
       setProbeError(complete.probeError);
       setValidation(complete.validation);
+      const completeStatus = (complete as { uploadStatus?: string }).uploadStatus;
+      if (completeStatus === "needs_probe") {
+        const msg =
+          complete.probeError ||
+          "Video inspection could not verify codec/duration/resolution. Quarantined as needs_probe and blocked from publishing.";
+        setUpload((prev) => ({ ...prev, phase: "error", videoId: init.videoId, error: msg }));
+        notify(msg, "error");
+        return;
+      }
+
       setUpload((prev) => ({ ...prev, phase: "ready", videoId: init.videoId }));
       const pending = pendingCoverRef.current as {
         blob: Blob;
@@ -710,9 +760,9 @@ export function ComposePage({
         void uploadCoverBlobForVideo(init.videoId, pending.blob, pending.previewUrl, pending.contentType);
       }
       if (complete.probeError) {
-        notify("Upload complete — server video inspection skipped; using browser metadata.", "info");
+        notify(`Upload complete with probe note: ${complete.probeError}`, "info");
       } else {
-        notify("Upload complete & validated with FFprobe.", "success");
+        notify("Upload complete & validated.", "success");
       }
     } catch (err) {
       if (initializedVideoId) {
@@ -835,7 +885,11 @@ export function ComposePage({
     return Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000;
   }, [scheduleMode, scheduleLocal, localTz]);
 
-  const handleConfirmPublish = async (allowRepublish = false, onlyAccountIds?: string[]) => {
+  const handleConfirmPublish = async (
+    allowRepublish = false,
+    onlyAccountIds?: string[],
+    confirmNeedsCheckRepublish = false
+  ) => {
     if (!upload.videoId) return;
     let scheduledForUtc: string | null = null;
     if (scheduleMode === "schedule") {
@@ -909,6 +963,7 @@ export function ComposePage({
         keep: keepVideo,
         scheduledFor: scheduledForUtc,
         allowRepublish,
+        confirmNeedsCheckRepublish,
         targets
       });
 
@@ -917,7 +972,14 @@ export function ComposePage({
       }
 
       const results = res.results ?? [];
-      const alreadyPub = results.filter((r) => r.status === "already_published");
+      const priorNonActive = results.filter(
+        (r) =>
+          r.status === "already_published" ||
+          r.status === "previously_failed" ||
+          r.status === "draft_exists" ||
+          r.status === "needs_check_exists"
+      );
+      const needsCheckHits = results.filter((r) => r.status === "needs_check_exists");
       const activeExists = results.filter((r) => r.status === "active_exists");
       const formatResultLabel = (r: PublishTargetResult) =>
         formatAccountCompactLabel({
@@ -926,22 +988,29 @@ export function ComposePage({
           username: r.accountUsername
         });
 
-      if (!allowRepublish && alreadyPub.length > 0) {
+      if ((!allowRepublish && priorNonActive.length > 0) || needsCheckHits.length > 0) {
+        setConfirmNeedsCheck(false);
         setPublishResults(results);
-        if (res.createdCount > 0) {
+        if (needsCheckHits.length > 0) {
           notify(
-            `Queued ${res.createdCount} account(s). ${alreadyPub.length} account(s) were already published — confirm below to post again.`,
+            `Caution: ${needsCheckHits.map(formatResultLabel).join(", ")} has a needs_check post that may already be live. Check and resolve before reposting.`,
+            "info"
+          );
+        } else if (res.createdCount > 0) {
+          notify(
+            `Queued ${res.createdCount} account(s). Review ${priorNonActive.length} account(s) with prior posts below.`,
             "info"
           );
         } else {
           notify(
-            `Already published to ${alreadyPub.map(formatResultLabel).join(", ")}. Confirm below if you want to post again.`,
+            `Prior post(s) found for ${priorNonActive.map(formatResultLabel).join(", ")}. Review below before continuing.`,
             "info"
           );
         }
         return;
       }
 
+      setConfirmNeedsCheck(false);
       setPublishResults(null);
       setShowReview(false);
       if (res.createdCount === 0) {
@@ -2128,11 +2197,17 @@ export function ComposePage({
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 sm:px-5 py-3.5 sm:py-4">
               <div className="min-w-0">
                 <h2 className="text-sm sm:text-base font-semibold text-ink">
-                  {publishResults ? "Already published to some accounts" : `Review exact text before ${scheduleMode === "schedule" ? "scheduling" : "publishing"}`}
+                  {publishResults
+                    ? publishResults.some((r) => r.status === "needs_check_exists")
+                      ? "Check existing posts before reposting"
+                      : "Existing posts found for some accounts"
+                    : `Review exact text before ${scheduleMode === "schedule" ? "scheduling" : "publishing"}`}
                 </h2>
                 <p className="text-xs text-ink-secondary">
                   {publishResults
-                    ? "Choose whether to keep existing posts or explicitly post again."
+                    ? publishResults.some((r) => r.status === "needs_check_exists")
+                      ? "One or more accounts have a needs_check post that may already be live. Check and resolve first."
+                      : "Choose whether to keep existing posts, retry failed attempts, or explicitly post again."
                     : scheduleMode === "schedule" && scheduleLocal
                     ? (() => {
                         const utcMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
@@ -2148,6 +2223,7 @@ export function ComposePage({
                 type="button"
                 disabled={publishing}
                 onClick={() => {
+                  setConfirmNeedsCheck(false);
                   setPublishResults(null);
                   setShowReview(false);
                 }}
@@ -2160,38 +2236,63 @@ export function ComposePage({
 
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
               {publishResults && (
-                <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
-                  {publishResults.map((r) => (
-                    <div key={r.accountId} className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 text-ink min-w-0">
-                        <PlatformIcon platform={r.platform} className="h-3.5 w-3.5 shrink-0" />
-                        <span className="font-medium truncate">
-                          {formatAccountCompactLabel({
-                            platform: r.platform,
-                            name: r.accountName,
-                            username: r.accountUsername
-                          })}
+                <div className="space-y-2.5 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
+                  {publishResults.map((r) => {
+                    const statusLabel =
+                      r.status === "created"
+                        ? `Queued (${r.postStatus})`
+                        : r.status === "active_exists"
+                        ? `Already active (${r.postStatus})`
+                        : r.status === "previously_failed"
+                        ? "Previous attempt failed"
+                        : r.status === "draft_exists"
+                        ? "Draft already sent"
+                        : r.status === "needs_check_exists"
+                        ? "May already be live (needs_check)"
+                        : "Already published";
+                    const tone =
+                      r.status === "needs_check_exists" || r.status === "previously_failed"
+                        ? "text-rose-300 font-medium"
+                        : "text-ink-muted";
+                    return (
+                      <div key={r.accountId} className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="inline-flex items-center gap-2 text-ink min-w-0">
+                          <PlatformIcon platform={r.platform} className="h-3.5 w-3.5 shrink-0" />
+                          <span className="font-medium truncate">
+                            {formatAccountCompactLabel({
+                              platform: r.platform,
+                              name: r.accountName,
+                              username: r.accountUsername
+                            })}
+                          </span>
+                          <span className={`${tone} shrink-0`}>{statusLabel}</span>
                         </span>
-                        <span className="text-ink-muted shrink-0">
-                          {r.status === "created"
-                            ? `Queued (${r.postStatus})`
-                            : r.status === "active_exists"
-                            ? `Already active (${r.postStatus})`
-                            : `Already ${r.postStatus ?? "published"}`}
-                        </span>
+                        {r.publishedUrl && (
+                          <a
+                            href={r.publishedUrl}
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-amber-300 underline hover:text-amber-200 shrink-0"
+                          >
+                            View existing
+                          </a>
+                        )}
+                      </div>
+                    );
+                  })}
+                  {publishResults.some((r) => r.status === "needs_check_exists") && (
+                    <label className="mt-2 flex items-start gap-2 rounded-lg border border-rose-500/30 bg-rose-500/10 p-2.5 text-[11px] text-rose-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmNeedsCheck}
+                        onChange={(e) => setConfirmNeedsCheck(e.target.checked)}
+                        className="mt-0.5 accent-rose-500"
+                      />
+                      <span>
+                        I checked the target platform and confirmed this post is <strong>NOT already live</strong>. Allow posting again.
                       </span>
-                      {r.publishedUrl && (
-                        <a
-                          href={r.publishedUrl}
-                          target="_blank"
-                          rel="noreferrer"
-                          className="text-amber-300 underline hover:text-amber-200 shrink-0"
-                        >
-                          View existing
-                        </a>
-                      )}
-                    </div>
-                  ))}
+                    </label>
+                  )}
                 </div>
               )}
 
@@ -2265,9 +2366,20 @@ export function ComposePage({
 
             <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 border-t border-border px-4 sm:px-5 py-3.5 bg-surface-elevated safe-pb">
               {publishResults ? (() => {
-                const alreadyPubIds = publishResults
+                const failedIds = publishResults
+                  .filter((r) => r.status === "previously_failed")
+                  .map((r) => r.accountId);
+                const draftIds = publishResults
+                  .filter((r) => r.status === "draft_exists")
+                  .map((r) => r.accountId);
+                const publishedIds = publishResults
                   .filter((r) => r.status === "already_published")
                   .map((r) => r.accountId);
+                const needsCheckIds = publishResults
+                  .filter((r) => r.status === "needs_check_exists")
+                  .map((r) => r.accountId);
+                const hasNeedsCheck = needsCheckIds.length > 0;
+                const safeRepublishIds = [...failedIds, ...draftIds, ...publishedIds];
                 return (
                   <>
                     <button
@@ -2275,25 +2387,47 @@ export function ComposePage({
                       disabled={publishing}
                       onClick={() => {
                         const vid = upload.videoId;
+                        setConfirmNeedsCheck(false);
                         setPublishResults(null);
                         setShowReview(false);
-                        if (vid && publishResults.some((r) => r.status === "created")) {
+                        if (vid && (hasNeedsCheck || publishResults.some((r) => r.status === "created"))) {
                           onPublished(vid);
                         }
                       }}
-                      className="studio-btn-secondary text-xs"
+                      className={hasNeedsCheck ? "studio-btn-primary text-xs" : "studio-btn-secondary text-xs"}
                     >
-                      {publishResults.some((r) => r.status === "created") ? "View queued posts" : "Cancel"}
+                      {hasNeedsCheck
+                        ? "Check & resolve first"
+                        : publishResults.some((r) => r.status === "created")
+                        ? "View queued posts"
+                        : "Cancel"}
                     </button>
-                    {alreadyPubIds.length > 0 && (
+                    {safeRepublishIds.length > 0 && !hasNeedsCheck && (
                       <button
                         type="button"
                         disabled={publishing || uploadingCover}
-                        onClick={() => void handleConfirmPublish(true, alreadyPubIds)}
+                        onClick={() => void handleConfirmPublish(true, safeRepublishIds, false)}
                         className="studio-btn-primary text-xs"
                       >
                         {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                        Post again ({alreadyPubIds.length})
+                        {publishedIds.length === 0 && draftIds.length === 0
+                          ? `Retry failed (${failedIds.length})`
+                          : failedIds.length === 0 && publishedIds.length === 0
+                          ? `Send draft again (${draftIds.length})`
+                          : `Post again (${safeRepublishIds.length})`}
+                      </button>
+                    )}
+                    {hasNeedsCheck && (
+                      <button
+                        type="button"
+                        disabled={publishing || uploadingCover || !confirmNeedsCheck}
+                        onClick={() =>
+                          void handleConfirmPublish(true, [...safeRepublishIds, ...needsCheckIds], true)
+                        }
+                        className="studio-btn-secondary text-xs border-rose-500/40 text-rose-300 disabled:opacity-40"
+                      >
+                        {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                        Confirmed not live — post again ({safeRepublishIds.length + needsCheckIds.length})
                       </button>
                     )}
                   </>

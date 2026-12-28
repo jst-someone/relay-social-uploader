@@ -396,19 +396,66 @@ function resolveDefaultMigrationsDir(): string {
   return path.resolve(MODULE_DIR, "../../migrations");
 }
 
+export async function withSharedSessionLockClient<T>(
+  fn: (withLock: <R>(name: string, key: AdvisoryLockKey, work: () => Promise<R>) => Promise<AdvisoryLockResult<R>>) => Promise<T>,
+  clientFactory?: () => Promise<AdvisoryLockClient>
+): Promise<T> {
+  const client = clientFactory ? await clientFactory() : await createDedicatedClient();
+  try {
+    const withLock = async <R>(
+      name: string,
+      key: AdvisoryLockKey,
+      work: () => Promise<R>
+    ): Promise<AdvisoryLockResult<R>> => {
+      const trySql = buildTryLockSql(key, "session");
+      const res = await client.query<{ ok: boolean }>(trySql.sql, trySql.params);
+      if (!res.rows[0]?.ok) return { acquired: false };
+      try {
+        const value = await work();
+        return { acquired: true, value };
+      } finally {
+        try {
+          const unlockSql = buildLockSql(key, "session", "unlock");
+          const unlockRes = await client.query<{ ok: boolean }>(unlockSql.sql, unlockSql.params);
+          if (!unlockRes.rows[0]?.ok) {
+            console.warn(
+              `[db] WARNING: pg_advisory_unlock returned false for lock "${name}" (${describeKey(key)}).`
+            );
+          }
+        } catch (unlockErr) {
+          console.warn(
+            `[db] WARNING: Failed to unlock "${name}" (${describeKey(key)}): ${unlockErr instanceof Error ? unlockErr.message : unlockErr}.`
+          );
+        }
+      }
+    };
+    return await fn(withLock);
+  } finally {
+    await destroyClient(client);
+  }
+}
+
 export interface RunMigrationsOptions {
   lockTimeoutMs?: number;
   statementTimeoutMs?: number;
+  maxLockRetries?: number;
   clientFactory?: () => Promise<AdvisoryLockClient>;
 }
 
+const DEFAULT_MIGRATION_LOCK_TIMEOUT_MS = 60_000;
+
+function hasConcurrentIndexStatement(sql: string): boolean {
+  return /\bCREATE\s+(?:UNIQUE\s+)?INDEX\s+CONCURRENTLY\b/i.test(sql);
+}
+
 /**
- * Runs pending SQL migrations inside a single transaction guarded by a
- * transaction-scoped advisory lock (`pg_advisory_xact_lock`) on a dedicated
- * non-pooled connection that is ALWAYS destroyed afterwards.
- *
- * Bounded by `lock_timeout` (default 15s) and `statement_timeout` (default 60s)
- * so deploys can never hang silently waiting on a stale advisory lock.
+ * Runs pending SQL migrations guarded by a dedicated non-pooled advisory lock
+ * (always destroyed in finally).
+ * - Waits up to `lockTimeoutMs` (default 60s) with bounded retries on 55P03 so
+ *   concurrent deploys wait cleanly instead of crashing.
+ * - Executes EACH migration in its own transaction (unless it contains
+ *   CREATE INDEX CONCURRENTLY, which runs outside a transaction) so a failure
+ *   in one migration never rolls back earlier applied migrations.
  */
 export async function runMigrations(
   migrationsDir?: string,
@@ -419,17 +466,33 @@ export async function runMigrations(
     .filter((f) => f.endsWith(".sql"))
     .sort();
 
-  const lockResult = await withAdvisoryLock(
-    {
-      name: "migrations",
-      key: { kind: "int", id: MIGRATION_ADVISORY_LOCK_ID },
-      mode: "xact",
-      tryOnly: false,
-      lockTimeoutMs: options?.lockTimeoutMs ?? DEFAULT_LOCK_TIMEOUT_MS,
-      statementTimeoutMs: options?.statementTimeoutMs ?? DEFAULT_MIGRATION_STATEMENT_TIMEOUT_MS,
-      clientFactory: options?.clientFactory ?? (() => createDedicatedClient())
-    },
-    async (client) => {
+  const lockTimeoutMs = Math.max(
+    100,
+    Math.floor(
+      options?.lockTimeoutMs ??
+        (Number(process.env.MIGRATION_LOCK_TIMEOUT_MS) || DEFAULT_MIGRATION_LOCK_TIMEOUT_MS)
+    )
+  );
+  const statementTimeoutMs = Math.max(
+    100,
+    Math.floor(
+      options?.statementTimeoutMs ??
+        (Number(process.env.MIGRATION_STATEMENT_TIMEOUT_MS) || 180_000)
+    )
+  );
+  const maxLockRetries = Math.max(0, Math.floor(options?.maxLockRetries ?? 3));
+
+  const runOnce = async (): Promise<string[]> => {
+    const client = options?.clientFactory
+      ? await options.clientFactory()
+      : await createDedicatedClient();
+    let lockAcquired = false;
+    try {
+      await client.query(`SET lock_timeout = '${lockTimeoutMs}ms'`);
+      await client.query(`SET statement_timeout = '${statementTimeoutMs}ms'`);
+      await client.query(`SELECT pg_advisory_lock($1)`, [MIGRATION_ADVISORY_LOCK_ID]);
+      lockAcquired = true;
+
       const newlyApplied: string[] = [];
       await client.query(
         `CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -446,15 +509,79 @@ export async function runMigrations(
       for (const file of files) {
         if (applied.has(file)) continue;
         const sql = await fs.readFile(path.join(dir, file), "utf8");
-        await client.query(sql);
-        await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [file]);
+        if (hasConcurrentIndexStatement(sql)) {
+          await client.query(sql);
+          await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [file]);
+        } else {
+          let txOpen = false;
+          try {
+            await client.query("BEGIN");
+            txOpen = true;
+            await client.query(`SET LOCAL lock_timeout = '${lockTimeoutMs}ms'`);
+            await client.query(`SET LOCAL statement_timeout = '${statementTimeoutMs}ms'`);
+            await client.query(sql);
+            await client.query("INSERT INTO schema_migrations (version) VALUES ($1)", [file]);
+            await client.query("COMMIT");
+            txOpen = false;
+          } catch (migErr) {
+            if (txOpen) {
+              await client.query("ROLLBACK").catch(() => undefined);
+            }
+            const msg = migErr instanceof Error ? migErr.message : String(migErr);
+            throw new Error(`Migration ${file} failed: ${msg}`);
+          }
+        }
         newlyApplied.push(file);
       }
       return newlyApplied;
+    } catch (err) {
+      throw formatTimeoutError(
+        err,
+        {
+          name: "migrations",
+          key: { kind: "int", id: MIGRATION_ADVISORY_LOCK_ID },
+          mode: "session"
+        },
+        lockTimeoutMs
+      );
+    } finally {
+      if (lockAcquired) {
+        try {
+          const unlockRes = await client.query<{ ok: boolean }>(
+            `SELECT pg_advisory_unlock($1) AS ok`,
+            [MIGRATION_ADVISORY_LOCK_ID]
+          );
+          if (!unlockRes.rows[0]?.ok) {
+            console.warn("[db] WARNING: pg_advisory_unlock returned false for migrations lock; destroying connection.");
+          }
+        } catch (unlockErr) {
+          console.warn(
+            "[db] WARNING: Failed to unlock migrations lock; destroying connection:",
+            unlockErr instanceof Error ? unlockErr.message : unlockErr
+          );
+        }
+      }
+      await destroyClient(client);
     }
-  );
+  };
 
-  return lockResult.acquired ? lockResult.value : [];
+  for (let attempt = 0; attempt <= maxLockRetries; attempt++) {
+    try {
+      return await runOnce();
+    } catch (err) {
+      const code = (err as { code?: string })?.code;
+      if (code === "55P03" && attempt < maxLockRetries) {
+        const delayMs = Math.min(10_000, 1500 * Math.pow(2, attempt));
+        console.warn(
+          `[db] Migration lock busy (attempt ${attempt + 1}/${maxLockRetries + 1}); retrying in ${delayMs}ms...`
+        );
+        await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
+        continue;
+      }
+      throw err;
+    }
+  }
+  return [];
 }
 
 export async function closePool(): Promise<void> {

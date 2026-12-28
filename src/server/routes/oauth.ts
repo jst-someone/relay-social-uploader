@@ -427,7 +427,7 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
     {
       name: `oauth-pending:${parsed.data.selectionId}`,
       key: { kind: "text", value: `pending:${parsed.data.selectionId}` },
-      mode: "session",
+      mode: "xact",
       tryOnly: true
     },
     async () => {
@@ -545,7 +545,7 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
     {
       name: `oauth-pending:${parsed.data.selectionId}`,
       key: { kind: "text", value: `pending:${parsed.data.selectionId}` },
-      mode: "session",
+      mode: "xact",
       tryOnly: true
     },
     async () => {

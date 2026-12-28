@@ -173,7 +173,7 @@ export const api = {
       body: JSON.stringify(payload)
     }),
   deleteVideo: (videoId: string) =>
-    request<{ ok: boolean }>(`/api/videos/${videoId}`, { method: "DELETE" }),
+    request<{ ok: boolean; b2Deleted?: boolean }>(`/api/videos/${videoId}`, { method: "DELETE" }),
 
   retryPost: (postId: string, fresh = false) =>
     request<{ ok: boolean }>(`/api/posts/${postId}/retry`, {

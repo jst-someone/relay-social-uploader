@@ -26,8 +26,8 @@ test("describeFfprobeExit classifies SIGKILL, SIGSEGV, null code, and non-zero e
   assert.equal(badFile.message, "Invalid data found when processing input");
 });
 
-test("validateVideoForPlatforms keeps platforms compatible with probeWarning while blocking on hard probeError", () => {
-  const info = {
+test("validateVideoForPlatforms blocks missing codec/metadata and hard probeError (A6)", () => {
+  const incomplete = {
     durationSec: 30,
     width: 1080,
     height: 1920,
@@ -38,16 +38,16 @@ test("validateVideoForPlatforms keeps platforms compatible with probeWarning whi
     mimeType: "video/mp4"
   };
 
-  const warned = validateVideoForPlatforms(info, null, {
+  const incompleteRes = validateVideoForPlatforms(incomplete, null, {
     probeWarning: "Server video inspection skipped (SIGKILL); using browser metadata."
   });
   for (const p of ["youtube", "instagram", "facebook", "tiktok"] as const) {
-    assert.equal(warned[p].compatible, true);
-    assert.equal(warned[p].blockers.length, 0);
-    assert.ok(warned[p].warnings.some((w) => w.includes("browser metadata")));
+    assert.equal(incompleteRes[p].compatible, false);
+    assert.ok(incompleteRes[p].blockers.some((b) => b.includes("video codec")));
+    assert.ok(incompleteRes[p].warnings.some((w) => w.includes("browser metadata")));
   }
 
-  const blocked = validateVideoForPlatforms(info, "File does not appear to contain a valid video stream.");
+  const blocked = validateVideoForPlatforms(incomplete, "File does not appear to contain a valid video stream.");
   for (const p of ["youtube", "instagram", "facebook", "tiktok"] as const) {
     assert.equal(blocked[p].compatible, false);
     assert.ok(blocked[p].blockers.length > 0);

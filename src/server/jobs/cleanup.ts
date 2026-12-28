@@ -1,8 +1,7 @@
 import { config } from "../config.js";
-import { query } from "../db.js";
+import { query, withSharedSessionLockClient } from "../db.js";
 import { recordLog } from "../logger.js";
 import { deleteObject, isR2Configured, listObjectsPageByPrefix } from "../storage.js";
-import { withUploadVideoLock } from "../routes/uploads.js";
 
 /**
  * Checks whether an S3/B2 error means the object is already gone (idempotent delete).
@@ -82,7 +81,8 @@ export async function runR2Cleanup(): Promise<number> {
   if (!isR2Configured()) return 0;
 
   // Always reap abandoned multipart uploads inactive for >24 hours,
-  // taking the same 64-bit upload lock so a live >24h completion is never aborted mid-flight.
+  // reusing ONE dedicated lock connection across the batch (always destroyed after)
+  // so cleanup never opens 50 sequential Neon connections.
   const abandoned = await query<{ id: string; storage_key: string; multipart_upload_id: string }>(
     `SELECT id, storage_key, multipart_upload_id
      FROM videos
@@ -92,41 +92,57 @@ export async function runR2Cleanup(): Promise<number> {
      LIMIT 50`
   ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string; multipart_upload_id: string }> }));
 
-  for (const row of abandoned.rows) {
+  if (abandoned.rows.length > 0) {
     try {
-      await withUploadVideoLock(row.id, async () => {
+      await withSharedSessionLockClient(async (withLock) => {
         const { abortMultipartUpload } = await import("../storage.js");
-        try {
-          await withB2Abortable(
-            (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id, signal),
-            `abortMultipartUpload(${row.id})`
-          );
-        } catch (err) {
-          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
-          const alreadyGone =
-            e?.name === "NoSuchUpload" ||
-            e?.Code === "NoSuchUpload" ||
-            e?.$metadata?.httpStatusCode === 404;
-          if (!alreadyGone) throw err;
-        }
+        for (const row of abandoned.rows) {
+          try {
+            await withLock(
+              `upload:${row.id}`,
+              { kind: "text", value: `upload:${row.id}` },
+              async () => {
+                try {
+                  await withB2Abortable(
+                    (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id, signal),
+                    `abortMultipartUpload(${row.id})`
+                  );
+                } catch (err) {
+                  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+                  const alreadyGone =
+                    e?.name === "NoSuchUpload" ||
+                    e?.Code === "NoSuchUpload" ||
+                    e?.$metadata?.httpStatusCode === 404;
+                  if (!alreadyGone) throw err;
+                }
 
-        const upd = await query(
-          `UPDATE videos
-           SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
-           WHERE id = $1 AND upload_status = 'uploading' AND multipart_upload_id = $2`,
-          [row.id, row.multipart_upload_id]
-        );
-        if (upd.rowCount) {
-          await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
+                const upd = await query(
+                  `UPDATE videos
+                   SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
+                   WHERE id = $1 AND upload_status = 'uploading' AND multipart_upload_id = $2`,
+                  [row.id, row.multipart_upload_id]
+                );
+                if (upd.rowCount) {
+                  await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
+                }
+              }
+            );
+          } catch (err) {
+            await recordLog(
+              "warn",
+              "cleanup",
+              `Failed to reap abandoned multipart upload for video ${row.id} (will retry next cycle): ${
+                err instanceof Error ? err.message : err
+              }`
+            ).catch(() => undefined);
+          }
         }
       });
-    } catch (err) {
+    } catch (lockErr) {
       await recordLog(
         "warn",
         "cleanup",
-        `Failed to reap abandoned multipart upload for video ${row.id} (will retry next cycle): ${
-          err instanceof Error ? err.message : err
-        }`
+        `Skipped abandoned multipart sweep (lock client unavailable): ${lockErr instanceof Error ? lockErr.message : lockErr}`
       ).catch(() => undefined);
     }
   }

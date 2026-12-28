@@ -207,7 +207,7 @@ test("withAdvisoryLock formats Postgres 55P03 lock_timeout with lock name and ke
   assert.equal(mock.getEndCalls(), 1);
 });
 
-test("runMigrations uses pg_advisory_xact_lock with timeouts on a dedicated client and destroys it", async () => {
+test("runMigrations uses per-migration transactions under dedicated advisory lock with timeouts and destroys client (A3)", async () => {
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "relay-mig-test-"));
   try {
     fs.writeFileSync(path.join(tmpDir, "001_test.sql"), "CREATE TABLE t (id INT);");
@@ -224,12 +224,13 @@ test("runMigrations uses pg_advisory_xact_lock with timeouts on a dedicated clie
 
     assert.deepEqual(applied, ["001_test.sql"]);
     const sqls = mock.queries.map((q) => q.sql);
-    assert.equal(sqls[0], "BEGIN");
-    assert.equal(sqls[1], "SET LOCAL lock_timeout = '5000ms'");
-    assert.equal(sqls[2], "SET LOCAL statement_timeout = '20000ms'");
-    assert.equal(sqls[3], "SELECT pg_advisory_xact_lock($1) AS ok");
-    assert.deepEqual(mock.queries[3].params, [MIGRATION_ADVISORY_LOCK_ID]);
-    assert.equal(sqls[sqls.length - 1], "COMMIT");
+    assert.equal(sqls[0], "SET lock_timeout = '5000ms'");
+    assert.equal(sqls[1], "SET statement_timeout = '20000ms'");
+    assert.equal(sqls[2], "SELECT pg_advisory_lock($1)");
+    assert.deepEqual(mock.queries[2].params, [MIGRATION_ADVISORY_LOCK_ID]);
+    assert.ok(sqls.includes("BEGIN"));
+    assert.ok(sqls.includes("COMMIT"));
+    assert.equal(sqls[sqls.length - 1], "SELECT pg_advisory_unlock($1) AS ok");
     assert.equal(mock.getEndCalls(), 1);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });

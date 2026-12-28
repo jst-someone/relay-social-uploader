@@ -14,7 +14,14 @@ export type PostStatus =
 
 export type AccountStatus = "connected" | "needs_reconnect";
 
-export type UploadStatus = "uploading" | "uploaded" | "deleting" | "failed" | "deleted";
+export type UploadStatus =
+  | "uploading"
+  | "uploaded"
+  | "deleting"
+  | "needs_probe"
+  | "delete_failed"
+  | "failed"
+  | "deleted";
 
 export interface SocialAccountDTO {
   id: string;
@@ -123,7 +130,13 @@ export interface PublishTargetResult {
   platform: Platform;
   accountName: string;
   accountUsername?: string | null;
-  status: "created" | "already_published" | "active_exists";
+  status:
+    | "created"
+    | "already_published"
+    | "previously_failed"
+    | "draft_exists"
+    | "needs_check_exists"
+    | "active_exists";
   postId: string | null;
   postStatus: PostStatus | null;
   publishedUrl: string | null;
@@ -132,6 +145,7 @@ export interface PublishTargetResult {
 export interface PublishPayload {
   scheduledFor?: string | null;
   allowRepublish?: boolean;
+  confirmNeedsCheckRepublish?: boolean;
   targets?: PublishTargetItem[];
   // Backwards-compatible legacy shape
   platforms?: {

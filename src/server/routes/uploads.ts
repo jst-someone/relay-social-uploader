@@ -115,8 +115,8 @@ uploadsRouter.post("/", async (req, res) => {
     await query(
       `INSERT INTO videos (
          id, title, default_caption, original_filename, storage_key, mime_type, size_bytes,
-         multipart_upload_id, upload_status, folder_id, tags, file_hash, keep
-       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'uploading',$9,$10::text[],$11,$12)`,
+         part_size_bytes, multipart_upload_id, upload_status, folder_id, tags, file_hash, keep
+       ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,'uploading',$10,$11::text[],$12,$13)`,
       [
         videoId,
         title ?? null,
@@ -125,6 +125,7 @@ uploadsRouter.post("/", async (req, res) => {
         storageKey,
         normalizedMime,
         sizeBytes,
+        partSize,
         uploadId,
         folderId ?? null,
         (tags ?? []).map((t) => t.trim()).filter(Boolean),
@@ -171,8 +172,9 @@ uploadsRouter.post("/:id/parts", async (req, res) => {
     storage_key: string;
     multipart_upload_id: string | null;
     size_bytes: string | number;
+    part_size_bytes: string | number | null;
   }>(
-    `SELECT storage_key, multipart_upload_id, size_bytes
+    `SELECT storage_key, multipart_upload_id, size_bytes, part_size_bytes
      FROM videos WHERE id = $1 AND upload_status = 'uploading'`,
     [String(req.params.id)]
   );
@@ -186,7 +188,11 @@ uploadsRouter.post("/:id/parts", async (req, res) => {
     res.status(404).json({ error: "Active multipart upload not found." });
     return;
   }
-  const maxPart = Math.max(1, Math.ceil(Number(row.size_bytes) / DEFAULT_PART_SIZE_BYTES));
+  const effectivePartSize =
+    row.part_size_bytes && Number(row.part_size_bytes) > 0
+      ? Number(row.part_size_bytes)
+      : DEFAULT_PART_SIZE_BYTES;
+  const maxPart = Math.max(1, Math.ceil(Number(row.size_bytes) / effectivePartSize));
   if (parsed.data.partNumbers.some((n) => n > maxPart)) {
     res.status(400).json({ error: `Part numbers must be between 1 and ${maxPart}.` });
     return;
@@ -250,6 +256,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     upload_status: string;
     mime_type: string;
     size_bytes: string | number;
+    part_size_bytes: string | number | null;
     duration_sec: string | number | null;
     width: number | null;
     height: number | null;
@@ -259,7 +266,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     probe_error: string | null;
     validation_json: Record<string, unknown>;
   }>(
-    `SELECT id, storage_key, multipart_upload_id, upload_status, mime_type, size_bytes,
+    `SELECT id, storage_key, multipart_upload_id, upload_status, mime_type, size_bytes, part_size_bytes,
             duration_sec, width, height, fps, video_codec, audio_codec, probe_error, validation_json
      FROM videos WHERE id = $1`,
     [id]
@@ -270,11 +277,12 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
   }
   const row = rowRes.rows[0];
 
-  // Idempotent replay: if upload already completed, return the stored result instead of erroring
-  if (row.upload_status === "uploaded" && !row.multipart_upload_id) {
+  // Idempotent replay: if upload already completed (or quarantined for probing), return stored result
+  if ((row.upload_status === "uploaded" || row.upload_status === "needs_probe") && !row.multipart_upload_id) {
     res.json({
       ok: true,
       videoId: id,
+      uploadStatus: row.upload_status,
       probe: {
         durationSec: row.duration_sec !== null ? Number(row.duration_sec) : null,
         width: row.width,
@@ -296,8 +304,12 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     return;
   }
 
-  // Verify part contiguity (1..N with no duplicates or gaps)
-  const expectedParts = Math.max(1, Math.ceil(Number(row.size_bytes) / DEFAULT_PART_SIZE_BYTES));
+  // Verify part contiguity (1..N with no duplicates or gaps) using stored per-upload part_size_bytes
+  const effectivePartSize =
+    row.part_size_bytes && Number(row.part_size_bytes) > 0
+      ? Number(row.part_size_bytes)
+      : DEFAULT_PART_SIZE_BYTES;
+  const expectedParts = Math.max(1, Math.ceil(Number(row.size_bytes) / effectivePartSize));
   const sortedNums = parsed.data.parts.map((p) => p.partNumber).sort((a, b) => a - b);
   if (sortedNums.length !== expectedParts) {
     res.status(400).json({
@@ -358,7 +370,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     return;
   }
 
-  // Server-side FFprobe validation streaming straight from Backblaze B2 presigned GET URL
+  // Server-side inspection (pure-JS MP4/MOV probe first, then FFprobe) straight from private Backblaze B2
   let probeInfo = {
     durationSec: null as number | null,
     width: null as number | null,
@@ -370,43 +382,39 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     mimeType: row.mime_type
   };
   let probeError: string | null = null;
-  let probeWarning: string | null = null;
+  let needsProbe = false;
 
   try {
     const signedUrl = await getPresignedGetUrl(row.storage_key, 900);
     probeInfo = await probeVideoUrl(signedUrl, actualSize, row.mime_type);
     if (!probeInfo.videoCodec || !probeInfo.width || !probeInfo.height || probeInfo.durationSec == null) {
       probeError = "File does not appear to contain a valid video stream.";
+      needsProbe = true;
     }
   } catch (err) {
     const { redactSecrets } = await import("../logger.js");
     const msg = redactSecrets(err instanceof Error ? err.message : "Failed to inspect video metadata.");
     probeError = msg;
+    needsProbe = true;
     if (err instanceof FfprobeUnavailableError) {
-      // Server binary was killed (e.g. Render 512 MB OOM SIGKILL), timed out, or failed to spawn.
-      // Do NOT permanently block publishing a valid upload — fall back to browser metadata with a warning.
       const cp = parsed.data.clientProbe;
       if (cp) {
         if (cp.durationSec != null) probeInfo.durationSec = Number(cp.durationSec.toFixed(2));
         if (cp.width != null) probeInfo.width = cp.width;
         if (cp.height != null) probeInfo.height = cp.height;
       }
-      probeWarning = `Server video inspection skipped (${msg}); using browser metadata. Double-check codec/FPS if a platform rejects it.`;
-      console.warn(`[probe] Video ${id} ffprobe unavailable, falling back to browser metadata:`, msg);
+      console.warn(`[probe] Video ${id} quarantined as needs_probe (server probe unavailable):`, msg);
     } else {
       console.warn(`[probe] Video ${id} probe error:`, msg);
     }
   }
 
-  const validation = validateVideoForPlatforms(
-    probeInfo,
-    probeWarning ? null : probeError,
-    probeWarning ? { probeWarning } : undefined
-  );
+  const validation = validateVideoForPlatforms(probeInfo, probeError);
+  const nextUploadStatus = needsProbe ? "needs_probe" : "uploaded";
 
   const updRes = await query(
     `UPDATE videos
-     SET upload_status = 'uploaded',
+     SET upload_status = $11,
          multipart_upload_id = NULL,
          size_bytes = $2,
          duration_sec = $3,
@@ -429,13 +437,14 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
       probeInfo.videoCodec,
       probeInfo.audioCodec,
       probeError,
-      JSON.stringify(validation)
+      JSON.stringify(validation),
+      nextUploadStatus
     ]
   );
 
   if (!updRes.rowCount) {
     const latest = await query<{ upload_status: string }>(`SELECT upload_status FROM videos WHERE id = $1`, [id]);
-    if (latest.rows[0]?.upload_status !== "uploaded") {
+    if (latest.rows[0]?.upload_status !== "uploaded" && latest.rows[0]?.upload_status !== "needs_probe") {
       res.status(409).json({
         error: "Upload was aborted or expired before completion could be recorded."
       });
@@ -444,6 +453,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     res.json({
       ok: true,
       videoId: id,
+      uploadStatus: latest.rows[0]?.upload_status ?? nextUploadStatus,
       probe: probeInfo,
       probeError,
       validation
@@ -454,6 +464,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
   res.json({
     ok: true,
     videoId: id,
+    uploadStatus: nextUploadStatus,
     probe: probeInfo,
     probeError,
     validation
@@ -471,8 +482,9 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
       storage_key: string;
       multipart_upload_id: string | null;
       upload_status: string;
+      size_bytes: string | number;
     }>(
-      `SELECT storage_key, multipart_upload_id, upload_status FROM videos WHERE id = $1`,
+      `SELECT storage_key, multipart_upload_id, upload_status, size_bytes FROM videos WHERE id = $1`,
       [id]
     );
     if (rowRes.rowCount === 0) {
@@ -480,10 +492,23 @@ uploadsRouter.post("/:id/abort", async (req, res) => {
       return;
     }
     const row = rowRes.rows[0];
-    // Never destroy an already-uploaded video on a stray abort request
+    // Never destroy an already-uploaded or quarantined video on a stray abort request
     if (row.upload_status !== "uploading") {
-      res.json({ ok: true, skipped: true });
+      res.json({ ok: true, skipped: true, uploadStatus: row.upload_status });
       return;
+    }
+    // Check if B2 already completed the object before aborting (prevents orphaned completed object / lost upload)
+    if (isR2Configured()) {
+      const existingObj = await withRouteB2Timeout(
+        (signal) => headObject(row.storage_key, signal),
+        "headObject(abortGuard)"
+      ).catch(() => null);
+      if (existingObj && existingObj.sizeBytes > 0 && existingObj.sizeBytes === Number(row.size_bytes)) {
+        res.status(409).json({
+          error: "Upload already finished storing in Backblaze B2; refusing to abort."
+        });
+        return;
+      }
     }
     if (row.multipart_upload_id) {
       try {

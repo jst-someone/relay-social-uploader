@@ -327,6 +327,7 @@ const publishSchema = z.object({
   keep: z.boolean().optional(),
   scheduledFor: z.string().datetime().nullable().optional(),
   allowRepublish: z.boolean().optional(),
+  confirmNeedsCheckRepublish: z.boolean().optional(),
   targets: z
     .array(
       z.object({
@@ -362,6 +363,12 @@ videosRouter.post("/:id/publish", async (req, res) => {
     return;
   }
   const video = videoRes.rows[0];
+  if (video.upload_status === "needs_probe") {
+    res.status(400).json({
+      error: "Video inspection could not verify codec/duration/resolution (quarantined as needs_probe). Re-upload or inspect before publishing."
+    });
+    return;
+  }
   if (video.upload_status !== "uploaded") {
     res.status(400).json({ error: "Video upload is not complete yet." });
     return;
@@ -576,6 +583,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
   }
 
   const allowRepublish = Boolean(parsed.data.allowRepublish);
+  const confirmNeedsCheckRepublish = Boolean(parsed.data.confirmNeedsCheckRepublish);
 
   // Check existing posts before running external IG quota calls so already-published
   // targets don't get falsely blocked by quota when merely reporting "already_published".
@@ -684,12 +692,34 @@ videosRouter.post("/:id/publish", async (req, res) => {
       }
 
       if (prior && !allowRepublish) {
+        const priorStatus: PublishTargetResult["status"] =
+          prior.status === "failed"
+            ? "previously_failed"
+            : prior.status === "draft_sent"
+            ? "draft_exists"
+            : prior.status === "needs_check"
+            ? "needs_check_exists"
+            : "already_published";
         results.push({
           accountId: e.accountId,
           platform: e.platform,
           accountName: acc.name,
           accountUsername: acc.username,
-          status: "already_published",
+          status: priorStatus,
+          postId: prior.id,
+          postStatus: prior.status,
+          publishedUrl: prior.published_url
+        });
+        continue;
+      }
+
+      if (prior?.status === "needs_check" && !confirmNeedsCheckRepublish) {
+        results.push({
+          accountId: e.accountId,
+          platform: e.platform,
+          accountName: acc.name,
+          accountUsername: acc.username,
+          status: "needs_check_exists",
           postId: prior.id,
           postStatus: prior.status,
           publishedUrl: prior.published_url
@@ -786,6 +816,17 @@ async function deleteObjectWithTimeout(key: string): Promise<void> {
   }
 }
 
+function isB2NotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    e.name === "NoSuchKey" ||
+    e.name === "NotFound" ||
+    e.Code === "NoSuchKey" ||
+    e.$metadata?.httpStatusCode === 404
+  );
+}
+
 videosRouter.delete("/:id", async (req, res) => {
   const id = String(req.params.id);
   const force = req.query.force === "1";
@@ -800,26 +841,59 @@ videosRouter.delete("/:id", async (req, res) => {
     return;
   }
   if (!force) {
-    const active = await query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt
+    const active = await query<{ status: string }>(
+      `SELECT status
        FROM platform_posts
        WHERE video_id = $1
-         AND locked_at IS NOT NULL
-         AND locked_at >= NOW() - interval '5 minutes'`,
+         AND (
+           status IN ('queued', 'scheduled', 'uploading', 'processing')
+           OR (locked_at IS NOT NULL AND locked_at >= NOW() - interval '5 minutes')
+         )`,
       [id]
     );
-    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+    if ((active.rowCount ?? 0) > 0) {
+      const states = Array.from(new Set(active.rows.map((r) => r.status))).join(", ");
       res.status(409).json({
-        error: "An upload is currently running for this video. Wait for it to finish before deleting."
+        error: `Cannot delete while posts are active (${states}). Cancel or pause those posts first.`
       });
       return;
     }
   }
   const row = existing.rows[0];
   if (isR2Configured() && !row.r2_deleted_at) {
-    await deleteObjectWithTimeout(row.storage_key).catch(() => undefined);
-    if (row.cover_key) await deleteObjectWithTimeout(row.cover_key).catch(() => undefined);
+    try {
+      await deleteObjectWithTimeout(row.storage_key);
+    } catch (err) {
+      if (!isB2NotFoundError(err)) {
+        const msg = err instanceof Error ? err.message : String(err);
+        await query(
+          `UPDATE videos SET upload_status = 'delete_failed', probe_error = $2, updated_at = NOW() WHERE id = $1`,
+          [id, `Backblaze B2 delete failed: ${msg}`]
+        ).catch(() => undefined);
+        res.status(502).json({
+          error: `Failed to delete video from Backblaze B2 (${msg}). Record kept as delete_failed so you can retry.`
+        });
+        return;
+      }
+    }
+    if (row.cover_key) {
+      try {
+        await deleteObjectWithTimeout(row.cover_key);
+      } catch (err) {
+        if (!isB2NotFoundError(err)) {
+          const msg = err instanceof Error ? err.message : String(err);
+          await query(
+            `UPDATE videos SET r2_deleted_at = COALESCE(r2_deleted_at, NOW()), upload_status = 'delete_failed', probe_error = $2, updated_at = NOW() WHERE id = $1`,
+            [id, `Cover delete failed: ${msg}`]
+          ).catch(() => undefined);
+          res.status(502).json({
+            error: `Video file deleted from B2, but cover delete failed (${msg}). Record kept for retry.`
+          });
+          return;
+        }
+      }
+    }
   }
   await query(`DELETE FROM videos WHERE id = $1`, [id]);
-  res.json({ ok: true });
+  res.json({ ok: true, b2Deleted: isR2Configured() && !row.r2_deleted_at });
 });

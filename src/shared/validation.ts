@@ -249,6 +249,17 @@ export function validateVideoForPlatforms(
       result[p].warnings.push(options.probeWarning);
     }
   }
+  const missingFields: string[] = [];
+  if (durationSec == null) missingFields.push("duration");
+  if (width == null || height == null) missingFields.push("resolution");
+  if (!videoCodec) missingFields.push("video codec");
+  if (missingFields.length > 0 && !probeError) {
+    for (const p of Object.keys(result) as Platform[]) {
+      result[p].blockers.push(
+        `Video metadata incomplete (missing ${missingFields.join(", ")}). Re-upload or inspect before publishing.`
+      );
+    }
+  }
   const vCodec = (videoCodec ?? "").toLowerCase();
   const aCodec = (audioCodec ?? "").toLowerCase();
   const isVerticalOrSquare = width && height ? height >= width : true;

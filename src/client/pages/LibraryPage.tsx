@@ -122,11 +122,15 @@ export function LibraryPage({
     }
     setDeletingId(video.id);
     try {
-      await api.deleteVideo(video.id);
-      notify(`Deleted "${label}".`, "success");
+      const res = await api.deleteVideo(video.id);
+      notify(
+        res.b2Deleted ? `Deleted "${label}" from library and Backblaze B2.` : `Deleted "${label}" from library.`,
+        "success"
+      );
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to delete video.", "error");
+      await load();
     } finally {
       setDeletingId(null);
     }
@@ -144,6 +148,31 @@ export function LibraryPage({
     }
   };
 
+  const readLocalVideoMetadata = (file: File): Promise<{ durationSec?: number | null; width?: number | null; height?: number | null } | undefined> =>
+    new Promise((resolve) => {
+      const url = URL.createObjectURL(file);
+      const vid = document.createElement("video");
+      vid.preload = "metadata";
+      const finish = (meta?: { durationSec?: number | null; width?: number | null; height?: number | null }) => {
+        URL.revokeObjectURL(url);
+        resolve(meta);
+      };
+      const timer = setTimeout(() => finish(undefined), 5000);
+      vid.onloadedmetadata = () => {
+        clearTimeout(timer);
+        finish({
+          durationSec: Number.isFinite(vid.duration) ? Number(vid.duration.toFixed(2)) : null,
+          width: vid.videoWidth || null,
+          height: vid.videoHeight || null
+        });
+      };
+      vid.onerror = () => {
+        clearTimeout(timer);
+        finish(undefined);
+      };
+      vid.src = url;
+    });
+
   const handleBulkUpload = async (files: FileList) => {
     const arr = Array.from(files).filter((f) => f.type.startsWith("video/"));
     if (arr.length === 0) return;
@@ -156,11 +185,15 @@ export function LibraryPage({
     for (let i = 0; i < arr.length; i++) {
       const file = arr[i];
       let initializedVideoId: string | null = null;
+      let completeSent = false;
       setBulkQueue((prev) =>
         prev.map((it, idx) => (idx === i ? { ...it, status: "Hashing..." } : it))
       );
       try {
-        const hash = await computeFileSha256(file);
+        const [hash, clientProbe] = await Promise.all([
+          computeFileSha256(file),
+          readLocalVideoMetadata(file)
+        ]);
         const dup = hash ? await api.checkDuplicates(hash) : { matches: [] };
         if (dup.matches.length > 0) {
           notify(`Note: "${file.name}" matches an existing file (${dup.matches[0].title}).`, "info");
@@ -215,14 +248,16 @@ export function LibraryPage({
           parts.push({ partNumber: pNum, etag });
         }
 
-        await api.completeUpload(init.videoId, parts);
+        // Never auto-abort after completeUpload has been sent (prevents destroying a completed upload)
+        completeSent = true;
         initializedVideoId = null;
+        await api.completeUpload(init.videoId, parts, clientProbe);
         succeeded++;
         setBulkQueue((prev) =>
           prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Done" } : it))
         );
       } catch (err) {
-        if (initializedVideoId) {
+        if (initializedVideoId && !completeSent) {
           await api.abortUpload(initializedVideoId).catch(() => undefined);
         }
         failed++;
@@ -498,6 +533,22 @@ export function LibraryPage({
                             <span className="inline-flex items-center gap-0.5 rounded border border-emerald-500/25 bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-500">
                               <Pin className="h-2.5 w-2.5" />
                               Keep
+                            </span>
+                          )}
+                          {v.uploadStatus === "needs_probe" && (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded border border-amber-500/30 bg-amber-500/10 px-1.5 py-0.5 text-[10px] text-amber-400"
+                              title={v.probeError || "Server video inspection incomplete; quarantined from publishing."}
+                            >
+                              Needs probe
+                            </span>
+                          )}
+                          {v.uploadStatus === "delete_failed" && (
+                            <span
+                              className="inline-flex items-center gap-0.5 rounded border border-rose-500/30 bg-rose-500/10 px-1.5 py-0.5 text-[10px] text-rose-400"
+                              title={v.probeError || "Backblaze B2 delete failed; click trash icon to retry."}
+                            >
+                              Delete failed
                             </span>
                           )}
                           {isDup && (

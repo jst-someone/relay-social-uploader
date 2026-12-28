@@ -10,16 +10,55 @@ import {
 import type { FacebookMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
-export const FACEBOOK_SCOPES = [
+export const FACEBOOK_CORE_SCOPES = [
   "pages_show_list",
   "pages_read_engagement",
-  "pages_manage_posts",
-  "business_management"
+  "pages_manage_posts"
 ];
+export const FACEBOOK_OPTIONAL_SCOPES = ["business_management"];
+export const FACEBOOK_SCOPES = [...FACEBOOK_CORE_SCOPES, ...FACEBOOK_OPTIONAL_SCOPES];
+
+export function getFacebookRequestScopes(): string[] {
+  if (process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT === "false") {
+    return [...FACEBOOK_CORE_SCOPES];
+  }
+  return [...FACEBOOK_SCOPES];
+}
+
 const TOKEN_TIMEOUT_MS = 20_000;
 const PAGE_FIELDS = "id,name,access_token,category,picture{url},tasks";
-const MAX_BUSINESSES = 25;
+const MAX_BUSINESSES = 10;
+const MAX_DEBUG_TARGETS = 50;
+const MAX_TOKEN_RECOVERY = 50;
 const MAX_GRAPH_PAGES = 10;
+const DISCOVERY_CONCURRENCY = 4;
+const DISCOVERY_DEADLINE_MS = 60_000;
+
+async function runWithConcurrency<T>(
+  items: T[],
+  limit: number,
+  deadlineMs: number,
+  onTimeout: () => void,
+  worker: (item: T) => Promise<void>
+): Promise<void> {
+  if (items.length === 0) return;
+  let index = 0;
+  let timedOut = false;
+  const runners = Array.from({ length: Math.min(limit, items.length) }, async () => {
+    while (index < items.length) {
+      if (Date.now() >= deadlineMs) {
+        if (!timedOut) {
+          timedOut = true;
+          onTimeout();
+        }
+        return;
+      }
+      const item = items[index++];
+      await worker(item);
+    }
+  });
+  await Promise.all(runners);
+}
 
 function graphBase(): string {
   return `https://graph.facebook.com/${config.facebook.graphVersion}`;
@@ -30,7 +69,7 @@ export function buildFacebookAuthUrl(state: string): string {
     client_id: config.facebook.appId,
     redirect_uri: getRedirectUri("facebook"),
     response_type: "code",
-    scope: FACEBOOK_SCOPES.join(","),
+    scope: getFacebookRequestScopes().join(","),
     state
   });
   return `https://www.facebook.com/${config.facebook.graphVersion}/dialog/oauth?${params.toString()}`;
@@ -247,9 +286,11 @@ function hasPublishTask(tasks?: string[]): boolean {
 
 export async function fetchFacebookPagesDetailed(
   userAccessToken: string,
-  fetchFn: typeof fetch = fetch
+  fetchFn: typeof fetch = fetch,
+  options?: { deadlineMs?: number }
 ): Promise<{ pages: FacebookPageRecord[]; diagnostics: FacebookPageDiscoveryDiagnostics }> {
   const merged = new Map<string, DiscoveredPageCandidate>();
+  const deadlineMs = Date.now() + Math.max(100, options?.deadlineMs ?? DISCOVERY_DEADLINE_MS);
   const diagnostics: FacebookPageDiscoveryDiagnostics = {
     accountsCount: 0,
     debugTargetCount: 0,
@@ -289,7 +330,7 @@ export async function fetchFacebookPagesDetailed(
   }
 
   // Source 2: /debug_token granular_scopes target_ids (Pages selected on consent screen)
-  if (config.facebook.appId && config.facebook.appSecret) {
+  if (config.facebook.appId && config.facebook.appSecret && Date.now() < deadlineMs) {
     try {
       const debugUrl = new URL(`${graphBase()}/debug_token`);
       debugUrl.searchParams.set("input_token", userAccessToken);
@@ -336,38 +377,49 @@ export async function fetchFacebookPagesDetailed(
           }
         }
         diagnostics.debugTargetCount = targetIds.size;
-
-        for (const pageId of targetIds) {
-          if (merged.get(pageId)?.accessToken) continue;
-          try {
-            const nodeUrl = new URL(`${graphBase()}/${encodeURIComponent(pageId)}`);
-            nodeUrl.searchParams.set("fields", PAGE_FIELDS);
-            const { res: nodeRes, text: nodeText } = await fetchTextWithTimeout(
-              nodeUrl.toString(),
-              { headers: { Authorization: `Bearer ${userAccessToken}` } },
-              TOKEN_TIMEOUT_MS,
-              fetchFn
-            );
-            if (!nodeRes.ok) {
-              const classified = classifyHttpError(nodeRes.status, nodeText, "FB_PAGE_NODE_FAILED");
-              if (classified.needsReconnect) throw classified;
-              diagnostics.warnings.push(`GET /${pageId} failed (HTTP ${nodeRes.status})`);
-              continue;
-            }
-            const parsed = parsePageCandidate(
-              safeJsonParse<unknown>(nodeText, { code: "FB_PAGE_NODE_BAD_JSON", retryable: true })
-            );
-            if (parsed) {
-              diagnostics.directNodeCount++;
-              mergeCandidate(merged, parsed);
-            }
-          } catch (err) {
-            if (err instanceof ProviderError && err.needsReconnect) throw err;
-            diagnostics.warnings.push(
-              `GET /${pageId} error: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
-            );
-          }
+        const missingTargetIds = Array.from(targetIds)
+          .filter((pageId) => !merged.get(pageId)?.accessToken)
+          .slice(0, MAX_DEBUG_TARGETS);
+        if (targetIds.size > MAX_DEBUG_TARGETS) {
+          diagnostics.warnings.push(`debug_token returned ${targetIds.size} targets; capped scan at ${MAX_DEBUG_TARGETS}.`);
         }
+
+        await runWithConcurrency(
+          missingTargetIds,
+          DISCOVERY_CONCURRENCY,
+          deadlineMs,
+          () => diagnostics.warnings.push("Discovery deadline reached while scanning debug_token target Pages (partial results returned)."),
+          async (pageId) => {
+            try {
+              const nodeUrl = new URL(`${graphBase()}/${encodeURIComponent(pageId)}`);
+              nodeUrl.searchParams.set("fields", PAGE_FIELDS);
+              const { res: nodeRes, text: nodeText } = await fetchTextWithTimeout(
+                nodeUrl.toString(),
+                { headers: { Authorization: `Bearer ${userAccessToken}` } },
+                TOKEN_TIMEOUT_MS,
+                fetchFn
+              );
+              if (!nodeRes.ok) {
+                const classified = classifyHttpError(nodeRes.status, nodeText, "FB_PAGE_NODE_FAILED");
+                if (classified.needsReconnect) throw classified;
+                diagnostics.warnings.push(`GET /${pageId} failed (HTTP ${nodeRes.status})`);
+                return;
+              }
+              const parsed = parsePageCandidate(
+                safeJsonParse<unknown>(nodeText, { code: "FB_PAGE_NODE_BAD_JSON", retryable: true })
+              );
+              if (parsed) {
+                diagnostics.directNodeCount++;
+                mergeCandidate(merged, parsed);
+              }
+            } catch (err) {
+              if (err instanceof ProviderError && err.needsReconnect) throw err;
+              diagnostics.warnings.push(
+                `GET /${pageId} error: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+              );
+            }
+          }
+        );
       } else {
         diagnostics.warnings.push(`/debug_token returned HTTP ${dbgRes.status}`);
       }
@@ -379,94 +431,118 @@ export async function fetchFacebookPagesDetailed(
     }
   }
 
-  // Source 3: Business Portfolio owned_pages & client_pages via /me/businesses (requires business_management)
-  try {
-    const bizUrl = new URL(`${graphBase()}/me/businesses`);
-    bizUrl.searchParams.set("fields", "id,name");
-    bizUrl.searchParams.set("limit", "100");
-    const bizItems = await fetchPagedGraphList(
-      bizUrl.toString(),
-      userAccessToken,
-      fetchFn,
-      "FB_BUSINESSES_FETCH_FAILED"
-    );
-    const bizIds: string[] = [];
-    for (const rawBiz of bizItems) {
-      if (rawBiz && typeof rawBiz === "object") {
-        const b = rawBiz as { id?: unknown };
-        if (typeof b.id === "string" && b.id && !bizIds.includes(b.id)) {
-          bizIds.push(b.id);
-        }
-      }
-      if (bizIds.length >= MAX_BUSINESSES) break;
-    }
-    diagnostics.businessCount = bizIds.length;
-
-    for (const bizId of bizIds) {
-      for (const edge of ["owned_pages", "client_pages"] as const) {
-        try {
-          const edgeUrl = new URL(`${graphBase()}/${encodeURIComponent(bizId)}/${edge}`);
-          edgeUrl.searchParams.set("fields", PAGE_FIELDS);
-          edgeUrl.searchParams.set("limit", "100");
-          const rawPages = await fetchPagedGraphList(
-            edgeUrl.toString(),
-            userAccessToken,
-            fetchFn,
-            `FB_${edge.toUpperCase()}_FAILED`
-          );
-          for (const raw of rawPages) {
-            const parsed = parsePageCandidate(raw);
-            if (!parsed) continue;
-            if (edge === "owned_pages") diagnostics.ownedPagesCount++;
-            else diagnostics.clientPagesCount++;
-            mergeCandidate(merged, parsed);
+  // Source 3: Optional Business Portfolio owned_pages & client_pages via /me/businesses
+  if (Date.now() < deadlineMs && process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT !== "false") {
+    try {
+      const bizUrl = new URL(`${graphBase()}/me/businesses`);
+      bizUrl.searchParams.set("fields", "id,name");
+      bizUrl.searchParams.set("limit", "100");
+      const bizItems = await fetchPagedGraphList(
+        bizUrl.toString(),
+        userAccessToken,
+        fetchFn,
+        "FB_BUSINESSES_FETCH_FAILED"
+      );
+      const bizIds: string[] = [];
+      for (const rawBiz of bizItems) {
+        if (rawBiz && typeof rawBiz === "object") {
+          const b = rawBiz as { id?: unknown };
+          if (typeof b.id === "string" && b.id && !bizIds.includes(b.id)) {
+            bizIds.push(b.id);
           }
-        } catch (err) {
-          if (err instanceof ProviderError && err.needsReconnect) throw err;
-          diagnostics.warnings.push(
-            `/${bizId}/${edge} failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
-          );
         }
+        if (bizIds.length >= MAX_BUSINESSES) break;
       }
+      if (bizItems.length > MAX_BUSINESSES) {
+        diagnostics.warnings.push(`Found ${bizItems.length} businesses; capped scan at ${MAX_BUSINESSES}.`);
+      }
+      diagnostics.businessCount = bizIds.length;
+
+      const jobs: Array<{ bizId: string; edge: "owned_pages" | "client_pages" }> = [];
+      for (const bizId of bizIds) {
+        jobs.push({ bizId, edge: "owned_pages" });
+        jobs.push({ bizId, edge: "client_pages" });
+      }
+      await runWithConcurrency(
+        jobs,
+        DISCOVERY_CONCURRENCY,
+        deadlineMs,
+        () => diagnostics.warnings.push("Discovery deadline reached while scanning Business Portfolio Pages (partial results returned)."),
+        async ({ bizId, edge }) => {
+          try {
+            const edgeUrl = new URL(`${graphBase()}/${encodeURIComponent(bizId)}/${edge}`);
+            edgeUrl.searchParams.set("fields", PAGE_FIELDS);
+            edgeUrl.searchParams.set("limit", "100");
+            const rawPages = await fetchPagedGraphList(
+              edgeUrl.toString(),
+              userAccessToken,
+              fetchFn,
+              `FB_${edge.toUpperCase()}_FAILED`
+            );
+            for (const raw of rawPages) {
+              const parsed = parsePageCandidate(raw);
+              if (!parsed) continue;
+              if (edge === "owned_pages") diagnostics.ownedPagesCount++;
+              else diagnostics.clientPagesCount++;
+              mergeCandidate(merged, parsed);
+            }
+          } catch (err) {
+            if (err instanceof ProviderError && err.needsReconnect) throw err;
+            diagnostics.warnings.push(
+              `/${bizId}/${edge} failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+            );
+          }
+        }
+      );
+    } catch (err) {
+      if (err instanceof ProviderError && err.needsReconnect) throw err;
+      diagnostics.warnings.push(
+        `business_management optional lookup skipped: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+      );
     }
-  } catch (err) {
-    if (err instanceof ProviderError && err.needsReconnect) throw err;
-    diagnostics.warnings.push(
-      `/me/businesses skipped: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
-    );
+  } else if (process.env.FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT === "false") {
+    diagnostics.warnings.push("business_management disabled by FACEBOOK_INCLUDE_BUSINESS_MANAGEMENT=false.");
   }
 
   diagnostics.uniqueDiscovered = merged.size;
 
-  // Fallback: recover missing Page access_token via direct GET /{page-id}?fields=access_token
-  for (const candidate of merged.values()) {
-    if (candidate.accessToken) continue;
-    try {
-      const tokUrl = new URL(`${graphBase()}/${encodeURIComponent(candidate.id)}`);
-      tokUrl.searchParams.set("fields", "access_token");
-      const { res: tokRes, text: tokText } = await fetchTextWithTimeout(
-        tokUrl.toString(),
-        { headers: { Authorization: `Bearer ${userAccessToken}` } },
-        TOKEN_TIMEOUT_MS,
-        fetchFn
-      );
-      if (!tokRes.ok) {
-        const classified = classifyHttpError(tokRes.status, tokText, "FB_PAGE_TOKEN_FAILED");
-        if (classified.needsReconnect) throw classified;
-        continue;
+  // Fallback: recover missing Page access_token via bounded concurrent GET /{page-id}?fields=access_token
+  const candidatesNeedingToken = Array.from(merged.values())
+    .filter((c) => !c.accessToken)
+    .slice(0, MAX_TOKEN_RECOVERY);
+  await runWithConcurrency(
+    candidatesNeedingToken,
+    DISCOVERY_CONCURRENCY,
+    deadlineMs,
+    () => diagnostics.warnings.push("Discovery deadline reached while recovering missing Page tokens (partial results returned)."),
+    async (candidate) => {
+      try {
+        const tokUrl = new URL(`${graphBase()}/${encodeURIComponent(candidate.id)}`);
+        tokUrl.searchParams.set("fields", "access_token");
+        const { res: tokRes, text: tokText } = await fetchTextWithTimeout(
+          tokUrl.toString(),
+          { headers: { Authorization: `Bearer ${userAccessToken}` } },
+          TOKEN_TIMEOUT_MS,
+          fetchFn
+        );
+        if (!tokRes.ok) {
+          const classified = classifyHttpError(tokRes.status, tokText, "FB_PAGE_TOKEN_FAILED");
+          if (classified.needsReconnect) throw classified;
+          return;
+        }
+        const parsedTok = safeJsonParse<{ access_token?: unknown } | null>(tokText, {
+          code: "FB_PAGE_TOKEN_BAD_JSON",
+          retryable: true
+        });
+        if (parsedTok && typeof parsedTok.access_token === "string" && parsedTok.access_token) {
+          candidate.accessToken = parsedTok.access_token;
+          diagnostics.recoveredTokenCount++;
+        }
+      } catch (err) {
+        if (err instanceof ProviderError && err.needsReconnect) throw err;
       }
-      const parsedTok = safeJsonParse<{ access_token?: unknown } | null>(tokText, {
-        code: "FB_PAGE_TOKEN_BAD_JSON",
-        retryable: true
-      });
-      if (parsedTok && typeof parsedTok.access_token === "string" && parsedTok.access_token) {
-        candidate.accessToken = parsedTok.access_token;
-        diagnostics.recoveredTokenCount++;
-      }
-    } catch (err) {
-      if (err instanceof ProviderError && err.needsReconnect) throw err;
     }
-  }
+  );
 
   const pages: FacebookPageRecord[] = [];
   for (const candidate of merged.values()) {

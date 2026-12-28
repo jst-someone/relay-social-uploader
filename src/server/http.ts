@@ -205,52 +205,99 @@ export function coverMimeTypeFromKey(key: string | null | undefined): string {
  * Fails fast with a storage-specific non-retryable ProviderError instead of a
  * generic Meta fetch error.
  */
+async function cancelBodyWithTimeout(res: Response, timeoutMs = 3_000): Promise<void> {
+  const body = res.body;
+  if (!body || typeof body.cancel !== "function") return;
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    await Promise.race([
+      body.cancel().catch(() => undefined),
+      new Promise<void>((resolve) => {
+        timer = setTimeout(resolve, timeoutMs);
+        timer.unref?.();
+      })
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
 export async function preflightMediaUrl(
   url: string,
   expectedSizeBytes: number,
   fetchFn: typeof fetch = fetch,
   signal?: AbortSignal,
-  timeoutMs = 15_000
+  timeoutMs = 15_000,
+  maxAttempts = 3
 ): Promise<void> {
-  let res: Response;
-  try {
-    res = await fetchWithTimeout(
-      url,
-      {
-        method: "GET",
-        headers: { Range: "bytes=0-0" },
-        signal
-      },
-      timeoutMs,
-      fetchFn
-    );
-  } catch (err) {
-    if (signal?.aborted) {
-      throw new ProviderError({
-        code: "LOCK_LOST",
-        message: "Job lock lost during storage media preflight check.",
-        retryable: false
+  const attempts = Math.max(1, Math.min(5, Math.floor(maxAttempts)));
+  let res: Response | null = null;
+  let lastError: ProviderError | null = null;
+
+  for (let attempt = 1; attempt <= attempts; attempt++) {
+    try {
+      res = await fetchWithTimeout(
+        url,
+        {
+          method: "GET",
+          headers: { Range: "bytes=0-0" },
+          signal
+        },
+        timeoutMs,
+        fetchFn
+      );
+    } catch (err) {
+      if (signal?.aborted) {
+        throw new ProviderError({
+          code: "LOCK_LOST",
+          message: "Job lock lost during storage media preflight check.",
+          retryable: false
+        });
+      }
+      const msg = err instanceof Error ? err.message : "network error";
+      lastError = new ProviderError({
+        code: "STORAGE_MEDIA_UNREACHABLE",
+        message: `Storage media preflight check failed: ${msg}. Verify Backblaze B2 is reachable and the object exists.`,
+        retryable: true
       });
+      res = null;
+      if (attempt < attempts) {
+        await new Promise<void>((resolve) => setTimeout(resolve, Math.min(2000, 300 * attempt)));
+        continue;
+      }
+      throw lastError;
     }
-    const msg = err instanceof Error ? err.message : "network error";
-    throw new ProviderError({
-      code: "STORAGE_MEDIA_UNREACHABLE",
-      message: `Storage media preflight check failed: ${msg}. Verify Backblaze B2 is reachable and the object exists.`,
-      retryable: true
-    });
-  }
 
-  // Cancel body immediately so a server ignoring Range never streams the whole video into memory
-  await res.body?.cancel?.().catch(() => undefined);
+    // Cancel body with bounded timeout so a server ignoring Range never hangs or streams the whole video
+    await cancelBodyWithTimeout(res, 3_000);
 
-  if (res.status !== 200 && res.status !== 206) {
+    if (res.status === 200 || res.status === 206) {
+      break;
+    }
+
     const isTransient = res.status === 429 || res.status >= 500;
-    throw new ProviderError({
+    lastError = new ProviderError({
       code: "STORAGE_MEDIA_UNREACHABLE",
       message: `Storage media URL returned HTTP ${res.status} during preflight check. Confirm the video still exists in Backblaze B2.`,
       retryable: isTransient,
       httpStatus: res.status
     });
+    if (!isTransient || attempt >= attempts) {
+      throw lastError;
+    }
+    await new Promise<void>((resolve) => setTimeout(resolve, Math.min(2000, 300 * attempt)));
+    res = null;
+  }
+
+  if (!res) {
+    throw (
+      lastError ??
+      new ProviderError({
+        code: "STORAGE_MEDIA_UNREACHABLE",
+        message: "Storage media preflight check failed.",
+        retryable: true
+      })
+    );
   }
 
   const contentType = (res.headers?.get?.("content-type") ?? "").trim().toLowerCase();
