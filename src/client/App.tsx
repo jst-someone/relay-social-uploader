@@ -179,9 +179,12 @@ function AppShell() {
     browserNotifsEnabledRef.current = enabled;
   }, []);
 
+  const notifErrorShownRef = useRef(false);
+
   const loadNotifications = useCallback(async () => {
     try {
       const res = await api.listNotifications();
+      notifErrorShownRef.current = false;
       const list = Array.isArray(res.notifications) ? res.notifications : [];
       if (initialNotifsLoadedRef.current && browserNotifsEnabledRef.current) {
         if (typeof Notification !== "undefined" && Notification.permission === "granted") {
@@ -210,16 +213,21 @@ function AppShell() {
             for (const n of list) seenNotifIdsRef.current.add(n.id);
           }
         }
-      } else if (!initialNotifsLoadedRef.current) {
+      } else {
+        // Keep seen set synced while initial loading or browser alerts are disabled so enabling later doesn't flood old items (C23)
         for (const n of list) seenNotifIdsRef.current.add(n.id);
         initialNotifsLoadedRef.current = true;
       }
       setNotifications(list);
       setUnreadCount(typeof res.unreadCount === "number" ? res.unreadCount : 0);
-    } catch {
-      // ignore
+    } catch (err) {
+      if (!notifErrorShownRef.current) {
+        notifErrorShownRef.current = true;
+        console.warn("[notify] Failed to load notifications:", err instanceof Error ? err.message : err);
+        notify("Could not load notifications — alerts may be out of date.", "info");
+      }
     }
-  }, []);
+  }, [notify]);
 
   const checkSession = useCallback(async () => {
     try {
@@ -231,14 +239,17 @@ function AppShell() {
           browserNotifsEnabledRef.current = Boolean(r.settings.browserNotificationsEnabled);
           if (r.settings.timezone) setDisplayTimezone(r.settings.timezone);
         })
-        .catch(() => undefined);
+        .catch((err) => {
+          console.warn("[settings] Initial settings load failed; using defaults:", err instanceof Error ? err.message : err);
+          notify("Could not load saved settings — using temporary defaults until refreshed.", "error");
+        });
       await Promise.all([loadAccounts(), loadNotifications(), settingsPromise]);
     } catch {
       setConfigStatus(null);
     } finally {
       setAuthChecked(true);
     }
-  }, [loadAccounts, loadNotifications]);
+  }, [loadAccounts, loadNotifications, notify]);
 
   useEffect(() => {
     void checkSession();

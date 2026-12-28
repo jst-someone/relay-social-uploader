@@ -38,12 +38,26 @@ export function AiAssistantModal({
   const [outputTags, setOutputTags] = useState<string[]>([]);
 
   const [templates, setTemplates] = useState<TemplateDTO[]>([]);
+  const [templatesError, setTemplatesError] = useState<string | null>(null);
   const [tplName, setTplName] = useState("");
+
+  const loadTemplates = () => {
+    setTemplatesError(null);
+    api
+      .listTemplates()
+      .then((r) => {
+        setTemplates(r.templates);
+        setTemplatesError(null);
+      })
+      .catch((err) => {
+        setTemplatesError(err instanceof Error ? err.message : "Could not load saved templates.");
+      });
+  };
 
   useEffect(() => {
     if (!open) return;
     setTopic(defaultTopic);
-    api.listTemplates().then((r) => setTemplates(r.templates)).catch(() => undefined);
+    loadTemplates();
   }, [open, defaultTopic]);
 
   useEffect(() => {
@@ -252,7 +266,14 @@ export function AiAssistantModal({
           {/* Saved Templates */}
           <div className="space-y-2 border-t border-border pt-4">
             <p className="text-xs font-semibold text-ink">Saved templates ({templates.length})</p>
-            {templates.length === 0 ? (
+            {templatesError ? (
+              <div className="flex items-center justify-between gap-2 rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                <span>Could not load templates: {templatesError}</span>
+                <button type="button" onClick={loadTemplates} className="studio-btn-secondary py-1 px-2 text-[11px] shrink-0">
+                  Retry
+                </button>
+              </div>
+            ) : templates.length === 0 ? (
               <p className="text-xs text-ink-muted">No saved templates yet.</p>
             ) : (
               <div className="space-y-2">

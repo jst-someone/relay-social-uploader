@@ -305,7 +305,7 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                     )}
                     {unavailable && (
                       <span className="text-[10px] shrink-0">
-                        {active ? "(Remove — Reconnect)" : "(Reconnect)"}
+                        {active ? "(Remove — Reconnect in Connections)" : "(Reconnect in Connections to automate)"}
                       </span>
                     )}
                   </button>

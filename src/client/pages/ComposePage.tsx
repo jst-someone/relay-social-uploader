@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   UploadCloud,
   X,
@@ -117,9 +117,12 @@ export function ComposePage({
   const [validation, setValidation] = useState<ValidationMap | null>(null);
   const [fileHash, setFileHash] = useState<string | null>(null);
   const [duplicateMatches, setDuplicateMatches] = useState<Array<{ id: string; title: string; postedAccountIds: string[] }>>([]);
+  const [duplicateCheckError, setDuplicateCheckError] = useState<string | null>(null);
+  const [publishWarnings, setPublishWarnings] = useState<string[]>([]);
 
   // Library fields
   const [folders, setFolders] = useState<FolderDTO[]>([]);
+  const [foldersError, setFoldersError] = useState<string | null>(null);
   const [folderId, setFolderId] = useState<string>("");
   const [keepVideo, setKeepVideo] = useState(false);
 
@@ -178,12 +181,22 @@ export function ComposePage({
     return !isAccountExpired(a);
   };
 
-  useEffect(() => {
+  const loadFolders = useCallback(() => {
+    setFoldersError(null);
     api
       .listFolders()
-      .then((r) => setFolders(Array.isArray(r.folders) ? r.folders : []))
-      .catch(() => undefined);
+      .then((r) => {
+        setFolders(Array.isArray(r.folders) ? r.folders : []);
+        setFoldersError(null);
+      })
+      .catch((err) => {
+        setFoldersError(err instanceof Error ? err.message : "Could not load folders.");
+      });
   }, []);
+
+  useEffect(() => {
+    loadFolders();
+  }, [loadFolders]);
 
   const seenAccountIdsRef = useRef<Set<string>>(new Set());
 
@@ -652,7 +665,16 @@ export function ComposePage({
       const hash = await computeFileSha256(file);
       setFileHash(hash);
       if (hash) {
-        api.checkDuplicates(hash).then((r) => setDuplicateMatches(r.matches)).catch(() => undefined);
+        setDuplicateCheckError(null);
+        api
+          .checkDuplicates(hash)
+          .then((r) => {
+            setDuplicateMatches(r.matches);
+            setDuplicateCheckError(null);
+          })
+          .catch(() => {
+            setDuplicateCheckError("Duplicate check failed — verify manually before publishing.");
+          });
       }
 
       const init = await api.initUpload(file.name, file.size, resolvedMime, {
@@ -1003,7 +1025,9 @@ export function ComposePage({
       });
 
       if (res.warnings && res.warnings.length > 0) {
-        notify(res.warnings.slice(0, 3).join(" · "), "info");
+        setPublishWarnings(res.warnings);
+      } else {
+        setPublishWarnings([]);
       }
 
       const results = res.results ?? [];
@@ -1401,6 +1425,13 @@ export function ComposePage({
                   </div>
                 )}
 
+                {duplicateCheckError && (
+                  <div className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
+                    <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
+                    <span>{duplicateCheckError}</span>
+                  </div>
+                )}
+
                 {upload.error && (
                   <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 px-3 py-2 text-xs text-rose-400">
                     {upload.error}
@@ -1462,7 +1493,19 @@ export function ComposePage({
                     </option>
                   ))}
                 </select>
+                {foldersError && (
+                  <button
+                    type="button"
+                    onClick={loadFolders}
+                    className="text-[11px] font-medium text-amber-400 hover:underline shrink-0"
+                  >
+                    Retry folders
+                  </button>
+                )}
               </div>
+              {foldersError && (
+                <p className="text-[11px] text-amber-400">Could not load folders: {foldersError}</p>
+              )}
               <label className="inline-flex items-center gap-2 text-ink-secondary cursor-pointer sm:ml-auto">
                 <input type="checkbox" checked={keepVideo} onChange={(e) => setKeepVideo(e.target.checked)} className="accent-accent" />
                 <Pin className="h-3 w-3 shrink-0" />
@@ -1728,43 +1771,55 @@ export function ComposePage({
                 <div className="space-y-4">
                   <div className="space-y-1.5">
                     <label className="studio-label">Upload format</label>
-                    <div className="grid grid-cols-2 gap-1 rounded-lg bg-surface-muted p-0.5 text-xs">
-                      <button
-                        type="button"
-                        onClick={() => setYtOverride((p) => ({ ...p, uploadMode: "short" }))}
-                        className={`rounded-md py-1.5 font-medium transition-colors ${
-                          effectiveYtMode === "short" ? "bg-surface text-ink shadow-sm" : "text-ink-muted hover:text-ink"
-                        }`}
-                      >
-                        Shorts (default)
-                      </button>
-                      <button
-                        type="button"
-                        disabled={!isYouTubeOnlySelected}
-                        onClick={() => setYtOverride((p) => ({ ...p, uploadMode: "video" }))}
-                        className={`rounded-md py-1.5 font-medium transition-colors ${
-                          effectiveYtMode === "video"
-                            ? "bg-surface text-ink shadow-sm"
-                            : isYouTubeOnlySelected
-                            ? "text-ink-muted hover:text-ink"
-                            : "text-ink-muted/50 cursor-not-allowed"
-                        }`}
-                        title={
-                          isYouTubeOnlySelected
-                            ? "Publish as a standard YouTube video (does not add #Shorts)"
-                            : "Only available when publishing to YouTube alone"
-                        }
-                      >
-                        Video
-                      </button>
-                    </div>
-                    <p className="text-[11px] text-ink-muted">
-                      {isYouTubeOnlySelected
-                        ? effectiveYtMode === "short"
-                          ? "Defaults to Shorts and adds #Shorts automatically if missing."
-                          : "Standard Video mode — #Shorts will not be added."
-                        : "Defaults to Shorts. Select only YouTube as the publish target to unlock standard Video mode."}
-                    </p>
+                    {(() => {
+                      const isLandscape = Boolean(probe?.width && probe?.height && probe.width > probe.height);
+                      const isOverThreeMin = Boolean(probe?.durationSec != null && probe.durationSec > 180);
+                      const cannotBeShort = isLandscape || isOverThreeMin;
+                      return (
+                        <>
+                          <div className="grid grid-cols-2 gap-1 rounded-lg bg-surface-muted p-0.5 text-xs">
+                            <button
+                              type="button"
+                              onClick={() => setYtOverride((p) => ({ ...p, uploadMode: "short" }))}
+                              className={`rounded-md py-1.5 font-medium transition-colors ${
+                                effectiveYtMode === "short" && !cannotBeShort
+                                  ? "bg-surface text-ink shadow-sm"
+                                  : "text-ink-muted hover:text-ink"
+                              }`}
+                            >
+                              {cannotBeShort ? "Video (auto)" : "Shorts (default)"}
+                            </button>
+                            <button
+                              type="button"
+                              disabled={!isYouTubeOnlySelected}
+                              onClick={() => setYtOverride((p) => ({ ...p, uploadMode: "video" }))}
+                              className={`rounded-md py-1.5 font-medium transition-colors ${
+                                effectiveYtMode === "video" || cannotBeShort
+                                  ? "bg-surface text-ink shadow-sm"
+                                  : isYouTubeOnlySelected
+                                  ? "text-ink-muted hover:text-ink"
+                                  : "text-ink-muted/50 cursor-not-allowed"
+                              }`}
+                            >
+                              Video
+                            </button>
+                          </div>
+                          {cannotBeShort ? (
+                            <p className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-2.5 py-1.5 text-[11px] text-amber-300">
+                              This {isLandscape ? "landscape" : "over 3-minute"} video will publish as a regular YouTube video, not a Short.
+                            </p>
+                          ) : (
+                            <p className="text-[11px] text-ink-muted">
+                              {isYouTubeOnlySelected
+                                ? effectiveYtMode === "short"
+                                  ? "Defaults to Shorts and adds #Shorts automatically if missing."
+                                  : "Standard Video mode — #Shorts will not be added."
+                                : "Defaults to Shorts. Select only YouTube as the publish target to unlock standard Video mode."}
+                            </p>
+                          )}
+                        </>
+                      );
+                    })()}
                   </div>
                   <div className="space-y-1.5">
                     <div className="flex justify-between">
@@ -1859,7 +1914,11 @@ export function ComposePage({
                       Notify subscribers
                     </label>
                   </div>
-                  <ValidationMessages result={metaChecks.youtube} blockers={validation?.youtube.blockers} />
+                  <ValidationMessages
+                    result={metaChecks.youtube}
+                    blockers={validation?.youtube.blockers}
+                    videoWarnings={validation?.youtube.warnings}
+                  />
                 </div>
               )}
 
@@ -1919,7 +1978,11 @@ export function ComposePage({
                     <input type="checkbox" checked={igMeta.shareToFeed} onChange={(e) => setIgOverride((p) => ({ ...p, shareToFeed: e.target.checked }))} className="accent-accent" />
                     Also share Reel to profile grid feed
                   </label>
-                  <ValidationMessages result={metaChecks.instagram} blockers={validation?.instagram.blockers} />
+                  <ValidationMessages
+                    result={metaChecks.instagram}
+                    blockers={validation?.instagram.blockers}
+                    videoWarnings={validation?.instagram.warnings}
+                  />
                 </div>
               )}
 
@@ -1966,7 +2029,11 @@ export function ComposePage({
                       />
                     </div>
                   </div>
-                  <ValidationMessages result={metaChecks.facebook} blockers={validation?.facebook.blockers} />
+                  <ValidationMessages
+                    result={metaChecks.facebook}
+                    blockers={validation?.facebook.blockers}
+                    videoWarnings={validation?.facebook.warnings}
+                  />
                 </div>
               )}
 
@@ -2113,7 +2180,11 @@ export function ComposePage({
                       className="studio-input"
                     />
                   </div>
-                  <ValidationMessages result={metaChecks.tiktok} blockers={validation?.tiktok.blockers} />
+                  <ValidationMessages
+                    result={metaChecks.tiktok}
+                    blockers={validation?.tiktok.blockers}
+                    videoWarnings={validation?.tiktok.warnings}
+                  />
                 </div>
               )}
             </div>
@@ -2149,6 +2220,31 @@ export function ComposePage({
             selectedAccountId={previewAccountId}
             onSelectAccount={setPreviewAccountId}
           />
+
+          {/* Persistent server publish warnings (D4) */}
+          {publishWarnings.length > 0 && (
+            <div className="rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-300 space-y-2">
+              <div className="flex items-start justify-between gap-2">
+                <div className="flex items-center gap-1.5 font-semibold">
+                  <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                  <span>Publish warnings ({publishWarnings.length})</span>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setPublishWarnings([])}
+                  className="text-amber-300/80 hover:text-amber-200 p-0.5"
+                  aria-label="Dismiss warnings"
+                >
+                  <X className="h-3.5 w-3.5" />
+                </button>
+              </div>
+              <ul className="list-disc pl-4 space-y-1 text-[11px]">
+                {publishWarnings.map((w, i) => (
+                  <li key={i}>{w}</li>
+                ))}
+              </ul>
+            </div>
+          )}
 
           {/* Unified Schedule + Publish CTA */}
           <div className="studio-card p-4 space-y-3">
@@ -2510,9 +2606,18 @@ export function ComposePage({
   );
 }
 
-function ValidationMessages({ result, blockers }: { result: { errors: string[]; warnings: string[] }; blockers?: string[] }) {
-  const allErrors = [...(blockers ?? []), ...result.errors];
-  if (allErrors.length === 0 && result.warnings.length === 0) return null;
+function ValidationMessages({
+  result,
+  blockers,
+  videoWarnings
+}: {
+  result: { errors: string[]; warnings: string[] };
+  blockers?: string[];
+  videoWarnings?: string[];
+}) {
+  const allErrors = Array.from(new Set([...(blockers ?? []), ...result.errors]));
+  const allWarnings = Array.from(new Set([...(videoWarnings ?? []), ...result.warnings]));
+  if (allErrors.length === 0 && allWarnings.length === 0) return null;
   return (
     <div className="space-y-1.5">
       {allErrors.map((err, i) => (
@@ -2521,7 +2626,7 @@ function ValidationMessages({ result, blockers }: { result: { errors: string[]; 
           <span>{err}</span>
         </div>
       ))}
-      {result.warnings.map((w, i) => (
+      {allWarnings.map((w, i) => (
         <div key={`w-${i}`} className="flex items-start gap-2 rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 text-xs text-amber-300">
           <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
           <span>{w}</span>

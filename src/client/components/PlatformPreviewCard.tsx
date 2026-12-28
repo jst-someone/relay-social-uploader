@@ -114,6 +114,9 @@ export function PlatformPreviewCard({
                 title={`${PLATFORM_LABELS[p]}${enabledMap[p] ? "" : " (check issues)"}`}
               >
                 <PlatformIcon platform={p} className="h-3.5 w-3.5" />
+                {!enabledMap[p] && (
+                  <span className="text-[9px] font-medium text-amber-400">check issues</span>
+                )}
               </button>
             ))}
           </div>
