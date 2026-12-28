@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 
 const VERSION_V1 = "v1";
 const VERSION_V2 = "v2"; // v2 supports optional AAD binding
+const VERSION_V3 = "v3"; // v3 supports AAD + explicit keyId prefix for rotation
 const IV_BYTES = 12;
 const KEY_BYTES = 32;
 
@@ -19,7 +20,12 @@ export function parseEncryptionKey(raw: string): Buffer {
   );
 }
 
-export function encryptToken(plaintext: string, rawKey: string, aad?: string): string {
+export function encryptToken(
+  plaintext: string,
+  rawKey: string,
+  aad?: string,
+  keyId?: string
+): string {
   const key = parseEncryptionKey(rawKey);
   const iv = crypto.randomBytes(IV_BYTES);
   const cipher = crypto.createCipheriv("aes-256-gcm", key, iv);
@@ -28,22 +34,41 @@ export function encryptToken(plaintext: string, rawKey: string, aad?: string): s
   }
   const encrypted = Buffer.concat([cipher.update(plaintext, "utf8"), cipher.final()]);
   const tag = cipher.getAuthTag();
+  const effectiveKid = (keyId ?? process.env.TOKEN_ENC_KEY_ID ?? "").trim().replace(/:/g, "");
+  if (effectiveKid) {
+    return `${VERSION_V3}:${effectiveKid}:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+  }
   const ver = aad ? VERSION_V2 : VERSION_V1;
   return `${ver}:${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
+}
+
+export function getTokenKeyId(payload: string): string | null {
+  const parts = payload.split(":");
+  if (parts.length === 5 && parts[0] === VERSION_V3 && parts[1]) {
+    return parts[1];
+  }
+  return null;
 }
 
 function decryptWithSingleKey(payload: string, rawKey: string, aad?: string): string {
   const key = parseEncryptionKey(rawKey);
   const parts = payload.split(":");
-  if (parts.length !== 4 || (parts[0] !== VERSION_V1 && parts[0] !== VERSION_V2)) {
+  let ver: string;
+  let ivHex: string;
+  let tagHex: string;
+  let dataHex: string;
+  if (parts.length === 5 && parts[0] === VERSION_V3) {
+    [ver, , ivHex, tagHex, dataHex] = parts;
+  } else if (parts.length === 4 && (parts[0] === VERSION_V1 || parts[0] === VERSION_V2)) {
+    [ver, ivHex, tagHex, dataHex] = parts;
+  } else {
     throw new Error("Invalid encrypted token format.");
   }
-  const [ver, ivHex, tagHex, dataHex] = parts;
   const iv = Buffer.from(ivHex, "hex");
   const tag = Buffer.from(tagHex, "hex");
   const data = Buffer.from(dataHex, "hex");
   const decipher = crypto.createDecipheriv("aes-256-gcm", key, iv);
-  if (ver === VERSION_V2 && aad) {
+  if ((ver === VERSION_V2 || ver === VERSION_V3) && aad) {
     decipher.setAAD(Buffer.from(aad, "utf8"));
   }
   decipher.setAuthTag(tag);
@@ -52,8 +77,8 @@ function decryptWithSingleKey(payload: string, rawKey: string, aad?: string): st
 }
 
 /**
- * Decrypts a v1 or v2 token payload, trying the active key first and then any
- * comma-separated fallback keys in TOKEN_ENC_KEYS_OLD for zero-downtime key rotation.
+ * Decrypts a v1, v2, or v3 (keyId-tagged) token payload, trying the active key
+ * first and then any comma-separated fallback keys in TOKEN_ENC_KEYS_OLD.
  */
 export function decryptToken(payload: string, rawKey: string, aad?: string): string {
   const legacyKeys = (process.env.TOKEN_ENC_KEYS_OLD || "")

@@ -26,7 +26,7 @@ export const MAX_PROCESSING_POLLS = 120; // ~20 min at 10s poll intervals
 export const STALE_LOCK_MINUTES = 5;
 export const LOCK_HEARTBEAT_MS = 60_000;
 const STORAGE_OP_TIMEOUT_MS = 30_000;
-const MAX_HEARTBEAT_FAILURES = 3;
+const MAX_HEARTBEAT_FAILURES = 2;
 
 async function withAbortableTimeout<T>(
   fn: (signal: AbortSignal) => Promise<T>,

@@ -25,6 +25,41 @@ const loginLimiter = rateLimit({
   message: { error: "Too many login attempts. Try again in 15 minutes." }
 });
 
+// Bounded in-memory fallback so login rate limiting never fails open on DB errors (C24/#74)
+const memAttempts = new Map<string, { count: number; windowStart: number; lockedUntil: number }>();
+
+function memIsLocked(ipKey: string): boolean {
+  const entry = memAttempts.get(ipKey);
+  if (!entry) return false;
+  if (entry.lockedUntil > Date.now()) return true;
+  if (Date.now() - entry.windowStart > LOGIN_WINDOW_MS) {
+    memAttempts.delete(ipKey);
+  }
+  return false;
+}
+
+function memRecordFailure(ipKey: string): void {
+  const now = Date.now();
+  if (memAttempts.size > 1000) {
+    for (const [k, v] of memAttempts) {
+      if (now - v.windowStart > LOGIN_WINDOW_MS && v.lockedUntil <= now) memAttempts.delete(k);
+    }
+    if (memAttempts.size > 1000) {
+      const oldest = memAttempts.keys().next().value;
+      if (oldest) memAttempts.delete(oldest);
+    }
+  }
+  const prev = memAttempts.get(ipKey);
+  if (!prev || now - prev.windowStart > LOGIN_WINDOW_MS) {
+    memAttempts.set(ipKey, { count: 1, windowStart: now, lockedUntil: 0 });
+    return;
+  }
+  prev.count++;
+  if (prev.count >= LOGIN_MAX_ATTEMPTS) {
+    prev.lockedUntil = now + LOGIN_WINDOW_MS;
+  }
+}
+
 async function isIpLockedOut(ipKey: string): Promise<boolean> {
   try {
     const res = await query<{ locked_until: Date | null }>(
@@ -32,10 +67,10 @@ async function isIpLockedOut(ipKey: string): Promise<boolean> {
       [ipKey]
     );
     const locked = res.rows[0]?.locked_until;
-    return Boolean(locked && locked.getTime() > Date.now());
+    return Boolean((locked && locked.getTime() > Date.now()) || memIsLocked(ipKey));
   } catch (err) {
-    console.warn("[auth] DB rate-limit read skipped:", err instanceof Error ? err.message : err);
-    return false;
+    console.warn("[auth] DB rate-limit read failed; using in-memory fallback:", err instanceof Error ? err.message : err);
+    return memIsLocked(ipKey);
   }
 }
 
@@ -63,11 +98,13 @@ async function recordFailedAttempt(ipKey: string): Promise<void> {
       [ipKey, LOGIN_MAX_ATTEMPTS]
     );
   } catch (err) {
-    console.warn("[auth] DB rate-limit write skipped:", err instanceof Error ? err.message : err);
+    console.warn("[auth] DB rate-limit write failed; recording in-memory fallback:", err instanceof Error ? err.message : err);
+    memRecordFailure(ipKey);
   }
 }
 
 async function clearLoginAttempts(ipKey: string): Promise<void> {
+  memAttempts.delete(ipKey);
   await query(`DELETE FROM login_attempts WHERE ip_key = $1`, [ipKey]).catch(() => undefined);
 }
 

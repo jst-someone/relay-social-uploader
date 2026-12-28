@@ -31,28 +31,44 @@ function stripSslModeOnly(rawUrl: string): string {
 export function resolveDbSslConfig(
   databaseUrl: string,
   env: NodeJS.ProcessEnv = process.env
-): { connectionString: string; ssl?: { rejectUnauthorized: boolean; checkServerIdentity?: () => undefined } } {
+): {
+  connectionString: string;
+  ssl?: { rejectUnauthorized: boolean; checkServerIdentity?: () => undefined };
+  mode: string;
+} {
   const modeMatch = databaseUrl.match(/[?&]sslmode=([^&]+)/i);
   const explicitMode = modeMatch?.[1]?.toLowerCase();
 
   // Explicit sslmode=disable should NOT be forced into TLS
   if (explicitMode === "disable") {
-    return { connectionString: databaseUrl };
+    return { connectionString: databaseUrl, mode: "disable" };
   }
   const hasCertParams = /[?&](sslcert|sslkey|sslrootcert)=/i.test(databaseUrl);
   const useSsl =
     env.DB_SSL === "true" ||
-    (explicitMode !== undefined && ["require", "verify-full", "verify-ca"].includes(explicitMode)) ||
+    (explicitMode !== undefined &&
+      ["require", "verify-full", "verify-ca", "prefer", "allow"].includes(explicitMode)) ||
     (!explicitMode && (databaseUrl.includes("supabase") || databaseUrl.includes("neon.tech")));
 
   if (!useSsl) {
-    return { connectionString: databaseUrl };
+    return { connectionString: databaseUrl, mode: "plain" };
   }
   // If client-cert / private-CA params are present, let pg honor them directly
-  if (hasCertParams && env.DB_SSL_REJECT_UNAUTHORIZED !== "false") {
-    return { connectionString: databaseUrl };
+  if (hasCertParams && (env.DB_SSL_REJECT_UNAUTHORIZED !== "false" || explicitMode === "verify-full")) {
+    return { connectionString: databaseUrl, mode: explicitMode || "cert-params" };
   }
-  const rejectUnauthorized = env.DB_SSL_REJECT_UNAUTHORIZED !== "false";
+  const requestedInsecure = env.DB_SSL_REJECT_UNAUTHORIZED === "false";
+  if (requestedInsecure && explicitMode === "verify-full") {
+    console.warn(
+      "[db] Ignoring DB_SSL_REJECT_UNAUTHORIZED=false because DATABASE_URL explicitly requests sslmode=verify-full."
+    );
+  }
+  const rejectUnauthorized =
+    explicitMode === "verify-full"
+      ? true
+      : explicitMode === "prefer" || explicitMode === "allow"
+      ? !requestedInsecure
+      : !requestedInsecure;
   // pg parses sslmode= from connectionString and overrides explicit ssl options,
   // which would silently ignore DB_SSL_REJECT_UNAUTHORIZED=false. Strip only sslmode.
   // For verify-ca, verify the CA chain without rejecting hostname mismatch.
@@ -62,9 +78,19 @@ export function resolveDbSslConfig(
       ? { checkServerIdentity: () => undefined }
       : {})
   };
+  const effectiveMode = !rejectUnauthorized
+    ? "tls-no-verify"
+    : explicitMode === "verify-ca"
+    ? "verify-ca"
+    : explicitMode === "verify-full"
+    ? "verify-full"
+    : explicitMode === "prefer" || explicitMode === "allow"
+    ? explicitMode
+    : "verify-full-default";
   return {
     connectionString: stripSslModeOnly(databaseUrl),
-    ssl
+    ssl,
+    mode: effectiveMode
   };
 }
 
@@ -73,7 +99,8 @@ export function getPool(): pg.Pool {
     if (!config.databaseUrl) {
       throw new Error("DATABASE_URL is not configured.");
     }
-    const { connectionString, ssl } = resolveDbSslConfig(config.databaseUrl);
+    const { connectionString, ssl, mode } = resolveDbSslConfig(config.databaseUrl);
+    console.log(`[db] Effective TLS mode: ${mode}`);
     poolInstance = new Pool({
       connectionString,
       max: 10,

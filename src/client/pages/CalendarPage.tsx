@@ -636,6 +636,7 @@ export function CalendarPage({
               )}
               <button
                 type="button"
+                disabled={actionBusy}
                 onClick={() => {
                   const vid = selected.videoId;
                   setSelected(null);

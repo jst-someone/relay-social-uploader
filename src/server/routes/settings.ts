@@ -253,21 +253,31 @@ settingsRouter.post("/restore", async (req, res) => {
     for (const s of payload.scheduleSlots ?? []) {
       if (!s || !s.time_of_day || !/^([01]\d|2[0-3]):[0-5]\d$/.test(s.time_of_day)) {
         restored.skippedInvalidSlots++;
+        warnings.push("Skipped an invalid schedule slot (bad time_of_day).");
         continue;
       }
       const tz = s.timezone || "UTC";
       if (!isValidTimeZone(tz)) {
         restored.skippedInvalidSlots++;
+        warnings.push(`Skipped schedule slot ${s.time_of_day} with invalid timezone "${tz}".`);
         continue;
       }
+      const platforms = Array.isArray(s.platforms) && s.platforms.length > 0
+        ? [...s.platforms].sort()
+        : ["facebook", "instagram", "tiktok", "youtube"];
+      const enabled = s.enabled !== false;
       const ins = await client.query(
         `INSERT INTO schedule_slots (label, day_of_week, time_of_day, timezone, platforms, enabled)
          SELECT $1, $2, $3, $4, $5::text[], $6
          WHERE NOT EXISTS (
            SELECT 1 FROM schedule_slots
-           WHERE day_of_week IS NOT DISTINCT FROM $2 AND time_of_day = $3 AND timezone = $4
+           WHERE day_of_week IS NOT DISTINCT FROM $2
+             AND time_of_day = $3
+             AND timezone = $4
+             AND enabled = $6
+             AND (SELECT array_agg(p ORDER BY p) FROM unnest(platforms) p) = (SELECT array_agg(p ORDER BY p) FROM unnest($5::text[]) p)
          )`,
-        [s.label ?? null, s.day_of_week ?? null, s.time_of_day, tz, s.platforms ?? ["youtube", "instagram", "facebook", "tiktok"], s.enabled !== false]
+        [s.label ?? null, s.day_of_week ?? null, s.time_of_day, tz, platforms, enabled]
       );
       if (ins.rowCount) restored.scheduleSlots += ins.rowCount;
     }
@@ -276,36 +286,71 @@ settingsRouter.post("/restore", async (req, res) => {
     if (Array.isArray(payload.automationRules) && payload.automationRules.length > 0) {
       const fRows = await client.query<{ id: string; name: string }>(`SELECT id, name FROM folders`);
       const tRows = await client.query<{ id: string; name: string }>(`SELECT id, name FROM templates`);
-      const sRows = await client.query<{ id: string; day_of_week: number | null; time_of_day: string; timezone: string }>(
-        `SELECT id, day_of_week, time_of_day, timezone FROM schedule_slots`
-      );
+      const sRows = await client.query<{
+        id: string;
+        day_of_week: number | null;
+        time_of_day: string;
+        timezone: string;
+        platforms: string[];
+        enabled: boolean;
+      }>(`SELECT id, day_of_week, time_of_day, timezone, platforms, enabled FROM schedule_slots`);
       const folderIdByName = new Map(fRows.rows.map((r) => [r.name.trim().toLowerCase(), r.id]));
-      const templateIdByName = new Map(tRows.rows.map((r) => [r.name.trim().toLowerCase(), r.id]));
-      const slotIdByKey = new Map(
-        sRows.rows.map((r) => [`${r.day_of_week ?? "*"}|${r.time_of_day}|${r.timezone}`, r.id])
-      );
+      const templateIdByName = new Map<string, string>();
+      const ambiguousTemplates = new Set<string>();
+      for (const r of tRows.rows) {
+        const key = r.name.trim().toLowerCase();
+        if (templateIdByName.has(key)) {
+          ambiguousTemplates.add(key);
+        } else {
+          templateIdByName.set(key, r.id);
+        }
+      }
+      const slotIdByKey = new Map<string, string>();
+      for (const r of sRows.rows) {
+        const baseKey = `${r.day_of_week ?? "*"}|${r.time_of_day}|${r.timezone}`;
+        const fullKey = `${baseKey}|${[...(r.platforms ?? [])].sort().join(",")}|${r.enabled ? "1" : "0"}`;
+        slotIdByKey.set(fullKey, r.id);
+        if (!slotIdByKey.has(baseKey)) slotIdByKey.set(baseKey, r.id);
+      }
 
       for (const r of payload.automationRules) {
-        if (!r || typeof r.name !== "string" || !r.name.trim() || typeof r.folder_name !== "string") {
+        if (!r || typeof r.name !== "string" || !r.name.trim()) {
           restored.skippedAutomationRules++;
+          warnings.push("Skipped an automation rule with a missing name.");
+          continue;
+        }
+        if (typeof r.folder_name !== "string" || !r.folder_name.trim()) {
+          restored.skippedAutomationRules++;
+          warnings.push(`Skipped legacy automation rule "${r.name}" because it has no folder_name (recreate it manually).`);
           continue;
         }
         const folderId = folderIdByName.get(r.folder_name.trim().toLowerCase());
         if (!folderId) {
           restored.skippedAutomationRules++;
+          warnings.push(`Skipped automation rule "${r.name}": folder "${r.folder_name}" was not found.`);
           continue;
         }
-        const templateId =
-          typeof r.template_name === "string"
-            ? templateIdByName.get(r.template_name.trim().toLowerCase()) ?? null
-            : null;
+        let templateId: string | null = null;
+        if (typeof r.template_name === "string" && r.template_name.trim()) {
+          const tKey = r.template_name.trim().toLowerCase();
+          if (ambiguousTemplates.has(tKey)) {
+            warnings.push(`Automation rule "${r.name}": template name "${r.template_name}" matched multiple templates; attach one manually.`);
+          } else {
+            templateId = templateIdByName.get(tKey) ?? null;
+          }
+        }
         const slotIds = Array.isArray(r.slot_keys)
           ? r.slot_keys
-              .map((k) =>
-                k && typeof k.time_of_day === "string"
-                  ? slotIdByKey.get(`${k.day_of_week ?? "*"}|${k.time_of_day}|${k.timezone || "UTC"}`)
-                  : undefined
-              )
+              .map((k) => {
+                if (!k || typeof k.time_of_day !== "string") return undefined;
+                const baseKey = `${k.day_of_week ?? "*"}|${k.time_of_day}|${k.timezone || "UTC"}`;
+                const rec = k as { platforms?: string[]; enabled?: boolean };
+                if (Array.isArray(rec.platforms) || typeof rec.enabled === "boolean") {
+                  const fullKey = `${baseKey}|${[...(rec.platforms ?? [])].sort().join(",")}|${rec.enabled === false ? "0" : "1"}`;
+                  return slotIdByKey.get(fullKey) ?? slotIdByKey.get(baseKey);
+                }
+                return slotIdByKey.get(baseKey);
+              })
               .filter((id): id is string => Boolean(id))
           : [];
         const ins = await client.query(
@@ -325,7 +370,12 @@ settingsRouter.post("/restore", async (req, res) => {
             slotIds
           ]
         );
-        if (ins.rowCount) restored.automationRules += ins.rowCount;
+        if (ins.rowCount) {
+          restored.automationRules += ins.rowCount;
+        } else {
+          restored.skippedAutomationRules++;
+          warnings.push(`Skipped duplicate automation rule "${r.name.trim()}" (already exists).`);
+        }
       }
     }
   });

@@ -249,7 +249,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
         name: a.name,
         username: a.username,
         avatarUrl: a.avatarUrl,
-        accessTokenEnc: encryptToken(tokens.accessToken, config.tokenEncKey)
+        accessTokenEnc: encryptToken(tokens.accessToken, config.tokenEncKey, `pending:instagram:${a.id}`)
       }));
       const pickRes = await query<{ id: string }>(
         `INSERT INTO pending_fb_selections (session_id_hash, user_token_enc, user_expires_at, pages_json, expires_at)
@@ -257,7 +257,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
          RETURNING id`,
         [
           stateRow.session_id_hash,
-          encryptToken(tokens.accessToken, config.tokenEncKey),
+          encryptToken(tokens.accessToken, config.tokenEncKey, "pending:instagram:user"),
           expiresAt ? expiresAt.toISOString() : null,
           JSON.stringify(encAccounts),
           new Date(Date.now() + STATE_TTL_MS).toISOString()
@@ -336,7 +336,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
       name: p.name,
       category: p.category,
       pictureUrl: p.pictureUrl ?? null,
-      accessTokenEnc: encryptToken(p.accessToken, config.tokenEncKey)
+      accessTokenEnc: encryptToken(p.accessToken, config.tokenEncKey, `pending:facebook:${p.id}`)
     }));
 
     const pickRes = await query<{ id: string }>(
@@ -345,7 +345,7 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
        RETURNING id`,
       [
         stateRow.session_id_hash,
-        encryptToken(fb.userAccessToken, config.tokenEncKey),
+        encryptToken(fb.userAccessToken, config.tokenEncKey, "pending:facebook:user"),
         fb.expiresIn ? new Date(Date.now() + fb.expiresIn * 1000).toISOString() : null,
         JSON.stringify(encPages),
         new Date(Date.now() + STATE_TTL_MS).toISOString()
@@ -446,7 +446,7 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
         name: chosen.name,
         username: chosen.category ?? null,
         avatarUrl: chosen.pictureUrl ?? null,
-        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
+        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey, `pending:facebook:${chosen.id}`),
         refreshToken: null,
         expiresAt: null,
         refreshExpiresAt: null,
@@ -571,7 +571,7 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
         name: chosen.name,
         username: chosen.username,
         avatarUrl: chosen.avatarUrl ?? null,
-        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
+        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey, `pending:instagram:${chosen.id}`),
         refreshToken: null,
         expiresAt: result.rows[0].user_expires_at,
         refreshExpiresAt: null,

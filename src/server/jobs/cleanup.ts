@@ -1,7 +1,13 @@
 import { config } from "../config.js";
 import { query, withSharedSessionLockClient } from "../db.js";
 import { recordLog } from "../logger.js";
-import { deleteObject, isR2Configured, listObjectsPageByPrefix } from "../storage.js";
+import {
+  deleteObject,
+  headObject,
+  isR2Configured,
+  listMultipartUploads,
+  listObjectsPageByPrefix
+} from "../storage.js";
 
 /**
  * Checks whether an S3/B2 error means the object is already gone (idempotent delete).
@@ -46,16 +52,66 @@ async function withB2Abortable<T>(
 /**
  * Recovers rows stranded in upload_status='deleting' after a crash or DB blip:
  * - If r2_deleted_at is already set, normalize upload_status to 'deleted'.
- * - Otherwise restore to 'uploaded' so cleanup (or manual retry) can re-evaluate safely.
+ * - Otherwise reconcile against B2 via headObject so we never restore a dangling
+ *   'uploaded' row pointing at an already-deleted object.
+ * - On transient B2 errors, leave the row in 'deleting' to retry next cycle.
  */
 export async function recoverStrandedDeletingVideos(): Promise<void> {
   await query(
     `UPDATE videos
-     SET upload_status = CASE WHEN r2_deleted_at IS NOT NULL THEN 'deleted' ELSE 'uploaded' END,
-         updated_at = NOW()
+     SET upload_status = 'deleted', updated_at = NOW()
      WHERE upload_status = 'deleting'
+       AND r2_deleted_at IS NOT NULL
        AND updated_at < NOW() - interval '30 minutes'`
   ).catch(() => undefined);
+
+  if (!isR2Configured()) return;
+
+  const stranded = await query<{ id: string; storage_key: string }>(
+    `SELECT id, storage_key
+     FROM videos
+     WHERE upload_status = 'deleting'
+       AND r2_deleted_at IS NULL
+       AND updated_at < NOW() - interval '30 minutes'
+     LIMIT 50`
+  ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string }> }));
+
+  for (const row of stranded.rows) {
+    try {
+      await withB2Abortable(
+        (signal) => headObject(row.storage_key, signal),
+        `headObject(recover ${row.id})`,
+        15_000
+      );
+      // Object still exists in B2 -> safe to restore to 'uploaded'
+      await query(
+        `UPDATE videos
+         SET upload_status = 'uploaded', updated_at = NOW()
+         WHERE id = $1 AND upload_status = 'deleting' AND r2_deleted_at IS NULL`,
+        [row.id]
+      ).catch(() => undefined);
+    } catch (err) {
+      if (isNotFoundError(err)) {
+        // Object is already gone from B2 -> mark deleted instead of dangling 'uploaded'
+        await query(
+          `UPDATE videos
+           SET upload_status = 'deleted', r2_deleted_at = NOW(), cover_key = NULL, updated_at = NOW()
+           WHERE id = $1 AND upload_status = 'deleting'`,
+          [row.id]
+        ).catch(() => undefined);
+        await recordLog(
+          "warn",
+          "cleanup",
+          `Recovered stranded deleting video ${row.id} as deleted (B2 object no longer exists).`
+        ).catch(() => undefined);
+      } else {
+        console.warn(
+          `[cleanup] Could not verify B2 existence for stranded deleting video ${row.id}; will retry:`,
+          err instanceof Error ? err.message : err
+        );
+      }
+    }
+  }
 }
 
 /**
@@ -145,6 +201,51 @@ export async function runR2Cleanup(): Promise<number> {
         `Skipped abandoned multipart sweep (lock client unavailable): ${lockErr instanceof Error ? lockErr.message : lockErr}`
       ).catch(() => undefined);
     }
+  }
+
+  // Sweep B2 directly for untracked orphan multipart uploads (e.g. createMultipartUpload timed out then landed)
+  try {
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    const activeUploads = await withB2Abortable(
+      (signal) => listMultipartUploads("videos/", 100, signal),
+      "listMultipartUploads(videos/)"
+    );
+    const staleUploads = activeUploads.filter(
+      (u) => u.initiated && u.initiated.getTime() < cutoffMs
+    );
+    if (staleUploads.length > 0) {
+      const uploadIds = staleUploads.map((u) => u.uploadId);
+      const trackedRes = await query<{ multipart_upload_id: string }>(
+        `SELECT multipart_upload_id FROM videos WHERE multipart_upload_id = ANY($1::text[])`,
+        [uploadIds]
+      );
+      const trackedIds = new Set(trackedRes.rows.map((r) => r.multipart_upload_id));
+      const { abortMultipartUpload } = await import("../storage.js");
+      for (const orphan of staleUploads) {
+        if (trackedIds.has(orphan.uploadId)) continue;
+        try {
+          await withB2Abortable(
+            (signal) => abortMultipartUpload(orphan.key, orphan.uploadId, signal),
+            `abortMultipartUpload(untracked ${orphan.key})`
+          );
+          await recordLog(
+            "info",
+            "cleanup",
+            `Aborted untracked orphan multipart upload for key ${orphan.key}.`
+          ).catch(() => undefined);
+        } catch (err) {
+          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+          if (e?.name !== "NoSuchUpload" && e?.Code !== "NoSuchUpload" && e?.$metadata?.httpStatusCode !== 404) {
+            console.warn(
+              `[cleanup] Failed to abort untracked multipart upload ${orphan.key}:`,
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[cleanup] Untracked multipart sweep skipped:", err instanceof Error ? err.message : err);
   }
 
   // Always reap orphaned cover images (>24h old and not referenced by any video.cover_key), paginating across all pages
@@ -332,10 +433,8 @@ export async function runR2Cleanup(): Promise<number> {
         );
       } catch (err) {
         if (!isNotFoundError(err)) {
-          await query(
-            `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
-            [row.id]
-          );
+          // Leave row as 'deleting' so recoverStrandedDeletingVideos reconciles via headObject
+          // rather than restoring 'uploaded' over a timed-out delete that may have landed on B2.
           throw err;
         }
       }
@@ -376,14 +475,10 @@ export async function runR2Cleanup(): Promise<number> {
         ).catch(() => undefined);
       }
     } catch (err) {
-      await query(
-        `UPDATE videos SET upload_status = 'uploaded', updated_at = NOW() WHERE id = $1 AND upload_status = 'deleting'`,
-        [candidate.id]
-      ).catch(() => undefined);
       await recordLog(
         "error",
         "cleanup",
-        `Failed to delete Backblaze B2 objects for video ${candidate.id} (will retry next cycle): ${
+        `Failed to delete Backblaze B2 objects for video ${candidate.id} (will reconcile via headObject): ${
           err instanceof Error ? err.message : err
         }`
       ).catch(() => undefined);

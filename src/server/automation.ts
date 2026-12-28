@@ -65,6 +65,11 @@ async function logStallThrottled(key: string, message: string): Promise<void> {
   pruneCooldownMap(stallLogCooldown, nowMs);
   stallLogCooldown.set(key, nowMs + INVALID_METADATA_COOLDOWN_MS);
   await recordLog("warn", "automation", message).catch(() => undefined);
+  await createNotification({
+    kind: "automation",
+    title: "Automation needs attention",
+    message
+  }).catch(() => undefined);
 }
 
 /**
@@ -222,6 +227,12 @@ export async function runAutomationTick(): Promise<number> {
           [rule.folder_id, accRes.rows.map((a) => a.id), cooledIds]
         );
         if (vidRes.rows.length === 0) continue;
+        if (vidRes.rows.length === 100) {
+          await logStallThrottled(
+            `candidate-cap:${rule.id}`,
+            `Rule "${rule.name}": more than 100 unposted videos matched in folder; scanning the oldest 100 first.`
+          );
+        }
 
         // Check AI-review pause FIRST so paused drafts never reserve/waste live schedule slots
         const requiresReviewPause = rule.use_ai && !rule.allow_unreviewed_ai;
@@ -229,11 +240,13 @@ export async function runAutomationTick(): Promise<number> {
         let nextSlot: Date | null = null;
         const perPlatformSlot = new Map<Platform, Date | null>();
         if (!requiresReviewPause) {
-          // If user explicitly picked specific slots that are all disabled/missing now, log & wait
-          if (rule.slot_ids.length > 0 && slots.length === 0) {
+          // Never silently queue immediately when no enabled slots exist — pause & notify explicitly (C14)
+          if (slots.length === 0) {
             await logStallThrottled(
               `slot-disabled:${rule.id}`,
-              `Rule "${rule.name}" paused: all selected schedule slots are disabled or missing.`
+              rule.slot_ids.length > 0
+                ? `Rule "${rule.name}" paused: all selected schedule slots are disabled or missing.`
+                : `Rule "${rule.name}" paused: no enabled schedule slots exist. Add or enable a slot in Calendar & Slots.`
             );
             continue;
           }

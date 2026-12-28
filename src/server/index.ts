@@ -178,21 +178,24 @@ async function main() {
     stopJobRunner();
     for (const t of timers) clearInterval(t);
     timers = [];
+    // Stop accepting new HTTP requests first (3s max)
     await Promise.race([
       new Promise<void>((resolve) => server.close(() => resolve())),
-      new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+      new Promise<void>((resolve) => setTimeout(resolve, 3_000))
     ]);
-    await waitForRunnerIdle(10_000);
-    await waitForInternalTicksIdle(10_000);
-    if (activeBgTasks.size > 0) {
-      await Promise.race([
-        Promise.allSettled(Array.from(activeBgTasks)),
-        new Promise<void>((resolve) => setTimeout(resolve, 10_000))
-      ]);
-    }
+    // Drain runner, internal ticks, and background jobs concurrently within 20s
+    await Promise.race([
+      Promise.allSettled([
+        waitForRunnerIdle(20_000),
+        waitForInternalTicksIdle(20_000),
+        ...Array.from(activeBgTasks)
+      ]),
+      new Promise<void>((resolve) => setTimeout(resolve, 20_000))
+    ]);
+    // Close DB pool within 4s (worst-case total ~27s < 30s Render grace)
     await Promise.race([
       closePool().catch(() => undefined),
-      new Promise<void>((resolve) => setTimeout(resolve, 5_000))
+      new Promise<void>((resolve) => setTimeout(resolve, 4_000))
     ]);
     process.exit(exitCode);
   };

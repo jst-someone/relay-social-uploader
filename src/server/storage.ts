@@ -8,11 +8,21 @@ import {
   GetObjectCommand,
   PutObjectCommand,
   DeleteObjectCommand,
-  ListObjectsV2Command
+  ListObjectsV2Command,
+  ListMultipartUploadsCommand
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Readable } from "node:stream";
 import { config, isB2EndpointRegionConsistent } from "./config.js";
+
+const DEFAULT_S3_OP_TIMEOUT_MS = 60_000;
+const DEFAULT_S3_STREAM_TIMEOUT_MS = 120_000;
+
+function withS3TimeoutSignal(abortSignal?: AbortSignal, timeoutMs = DEFAULT_S3_OP_TIMEOUT_MS): AbortSignal {
+  const timeoutSignal = AbortSignal.timeout(timeoutMs);
+  if (!abortSignal) return timeoutSignal;
+  return AbortSignal.any([abortSignal, timeoutSignal]);
+}
 
 export const DEFAULT_PART_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB parts (S3/B2 minimum; more resilient on mobile/flaky networks)
 
@@ -70,7 +80,7 @@ export async function createMultipartUpload(
       Key: key,
       ContentType: contentType
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
   );
   if (!res.UploadId) {
     throw new Error("Backblaze B2 did not return an UploadId.");
@@ -120,7 +130,7 @@ export async function completeMultipartUpload(
       UploadId: uploadId,
       MultipartUpload: { Parts: sorted }
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
   );
 }
 
@@ -135,7 +145,7 @@ export async function abortMultipartUpload(
       Key: key,
       UploadId: uploadId
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
   );
 }
 
@@ -148,7 +158,7 @@ export async function headObject(
       Bucket: config.b2.bucket,
       Key: key
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
   );
   return {
     sizeBytes: Number(res.ContentLength ?? 0),
@@ -183,7 +193,7 @@ export async function getObjectRangeStream(
       Key: key,
       Range: `bytes=${start}-${endInclusive}`
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal, DEFAULT_S3_STREAM_TIMEOUT_MS) }
   );
   if (!res.Body) {
     throw new Error(`Backblaze B2 returned empty body for range ${start}-${endInclusive}`);
@@ -195,23 +205,20 @@ export async function getObjectRangeStream(
 }
 
 export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): Promise<Buffer> {
+  const effectiveSignal = withS3TimeoutSignal(abortSignal, DEFAULT_S3_STREAM_TIMEOUT_MS);
   const res = await getB2Client().send(
     new GetObjectCommand({
       Bucket: config.b2.bucket,
       Key: key
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: effectiveSignal }
   );
   if (!res.Body) {
     throw new Error(`Backblaze B2 returned empty body for key ${key}`);
   }
-  if (!abortSignal) {
-    const bytes = await res.Body.transformToByteArray();
-    return Buffer.from(bytes);
-  }
-  if (abortSignal.aborted) {
+  if (effectiveSignal.aborted) {
     (res.Body as { destroy?: () => void }).destroy?.();
-    throw abortSignal.reason ?? new Error("Storage buffer read aborted.");
+    throw effectiveSignal.reason ?? new Error("Storage buffer read aborted.");
   }
   let onAbort: (() => void) | undefined;
   try {
@@ -220,14 +227,14 @@ export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): P
       new Promise<never>((_, reject) => {
         onAbort = () => {
           (res.Body as { destroy?: () => void }).destroy?.();
-          reject(abortSignal.reason ?? new Error("Storage buffer read aborted."));
+          reject(effectiveSignal.reason ?? new Error("Storage buffer read aborted."));
         };
-        abortSignal.addEventListener("abort", onAbort, { once: true });
+        effectiveSignal.addEventListener("abort", onAbort, { once: true });
       })
     ]);
     return Buffer.from(bytes);
   } finally {
-    if (onAbort) abortSignal.removeEventListener("abort", onAbort);
+    if (onAbort) effectiveSignal.removeEventListener("abort", onAbort);
   }
 }
 
@@ -250,7 +257,7 @@ export async function deleteObject(key: string, abortSignal?: AbortSignal): Prom
       Bucket: config.b2.bucket,
       Key: key
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
   );
 }
 
@@ -279,7 +286,7 @@ export async function listObjectsPageByPrefix(
       MaxKeys: maxKeys,
       ...(continuationToken ? { ContinuationToken: continuationToken } : {})
     }),
-    abortSignal ? { abortSignal } : undefined
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
   );
   const items: Array<{ key: string; lastModified: Date | null }> = [];
   for (const obj of res.Contents ?? []) {
@@ -291,4 +298,30 @@ export async function listObjectsPageByPrefix(
     items,
     nextContinuationToken: res.IsTruncated ? res.NextContinuationToken : undefined
   };
+}
+
+export async function listMultipartUploads(
+  prefix = "videos/",
+  maxUploads = 100,
+  abortSignal?: AbortSignal
+): Promise<Array<{ key: string; uploadId: string; initiated: Date | null }>> {
+  const res = await getB2Client().send(
+    new ListMultipartUploadsCommand({
+      Bucket: config.b2.bucket,
+      Prefix: prefix,
+      MaxUploads: maxUploads
+    }),
+    { abortSignal: withS3TimeoutSignal(abortSignal) }
+  );
+  const uploads: Array<{ key: string; uploadId: string; initiated: Date | null }> = [];
+  for (const u of res.Uploads ?? []) {
+    if (u.Key && u.UploadId) {
+      uploads.push({
+        key: u.Key,
+        uploadId: u.UploadId,
+        initiated: u.Initiated ?? null
+      });
+    }
+  }
+  return uploads;
 }

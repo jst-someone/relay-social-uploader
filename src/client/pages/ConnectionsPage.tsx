@@ -350,8 +350,8 @@ export function ConnectionsPage({
                   <div className="space-y-2.5">
                     {platformAccounts.map((account) => {
                       const autoRefreshable =
-                        card.platform === "youtube" ||
-                        card.platform === "tiktok";
+                        (card.platform === "youtube" || card.platform === "tiktok") &&
+                        account.hasRefreshToken !== false;
                       const refreshExpired =
                         autoRefreshable &&
                         account.refreshExpiresAt !== null &&

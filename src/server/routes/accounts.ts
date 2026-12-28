@@ -23,6 +23,7 @@ interface AccountDbRow {
   default_ai_generated: boolean;
   expires_at: Date | null;
   refresh_expires_at: Date | null;
+  has_refresh_token?: boolean;
   scopes: string | null;
   last_error: string | null;
   updated_at: Date;
@@ -40,6 +41,7 @@ function toDto(row: AccountDbRow): SocialAccountDTO {
     defaultAiGenerated: Boolean(row.default_ai_generated),
     expiresAt: row.expires_at ? row.expires_at.toISOString() : null,
     refreshExpiresAt: row.refresh_expires_at ? row.refresh_expires_at.toISOString() : null,
+    hasRefreshToken: row.has_refresh_token,
     scopes: row.scopes,
     lastError: row.last_error,
     updatedAt: row.updated_at.toISOString()
@@ -49,7 +51,9 @@ function toDto(row: AccountDbRow): SocialAccountDTO {
 accountsRouter.get("/", async (_req, res) => {
   const result = await query<AccountDbRow>(
     `SELECT id, platform, platform_account_id, name, username, avatar_url,
-            status, default_ai_generated, expires_at, refresh_expires_at, scopes, last_error, updated_at
+            status, default_ai_generated, expires_at, refresh_expires_at,
+            (refresh_token_enc IS NOT NULL) AS has_refresh_token,
+            scopes, last_error, updated_at
      FROM social_accounts
      ORDER BY platform ASC, updated_at DESC`
   );
@@ -96,41 +100,58 @@ accountsRouter.get("/:id/tiktok-creator-info", async (req, res) => {
 accountsRouter.post("/:id/disconnect", async (req, res) => {
   const id = String(req.params.id);
   const force = req.query.force === "1";
+  const confirmHistoryDelete = req.query.confirmHistoryDelete === "1";
 
-  const preCheck = await query<{
-    id: string;
-    platform: string;
-    platform_account_id: string;
-    access_token_enc: string;
-    refresh_token_enc: string | null;
-  }>(
-    `SELECT id, platform, platform_account_id, access_token_enc, refresh_token_enc FROM social_accounts WHERE id = $1`,
-    [id]
-  );
+  if (force && !confirmHistoryDelete) {
+    res.status(400).json({
+      error: "Force disconnect requires explicit confirmation (confirmHistoryDelete=1) because it may interrupt an active job and remove associated post history."
+    });
+    return;
+  }
 
-  if (preCheck.rowCount === 0) {
+  const { withTransaction } = await import("../db.js");
+  const preOutcome = await withTransaction(async (client) => {
+    const preCheck = await client.query<{
+      id: string;
+      platform: string;
+      platform_account_id: string;
+      access_token_enc: string;
+      refresh_token_enc: string | null;
+    }>(
+      `SELECT id, platform, platform_account_id, access_token_enc, refresh_token_enc
+       FROM social_accounts WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (preCheck.rowCount === 0) return { status: "not_found" as const };
+    if (!force) {
+      const active = await client.query<{ cnt: string }>(
+        `SELECT COUNT(*)::text AS cnt
+         FROM platform_posts
+         WHERE social_account_id = $1
+           AND locked_at IS NOT NULL
+           AND locked_at >= NOW() - interval '5 minutes'`,
+        [id]
+      );
+      if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+        return { status: "busy" as const };
+      }
+    }
+    return { status: "ok" as const, row: preCheck.rows[0] };
+  });
+
+  if (preOutcome.status === "not_found") {
     res.status(404).json({ error: "Account not found." });
     return;
   }
-  if (!force) {
-    const active = await query<{ cnt: string }>(
-      `SELECT COUNT(*)::text AS cnt
-       FROM platform_posts
-       WHERE social_account_id = $1
-         AND locked_at IS NOT NULL
-         AND locked_at >= NOW() - interval '5 minutes'`,
-      [id]
-    );
-    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
-      res.status(409).json({
-        error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
-      });
-      return;
-    }
+  if (preOutcome.status === "busy") {
+    res.status(409).json({
+      error: "An upload is currently running on this account. Wait for it to finish before disconnecting."
+    });
+    return;
   }
 
-  // Attempt remote revocation BEFORE deleting local credentials
-  const preRow = preCheck.rows[0];
+  // Attempt remote revocation BEFORE deleting local credentials (only after busy check passed)
+  const preRow = preOutcome.row;
   const tokenAad = `${preRow.platform}:${preRow.platform_account_id}`;
   let revokeWarning: string | undefined;
   if (preRow.platform === "youtube") {
@@ -192,7 +213,6 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       "Meta does not revoke Page/SUAT tokens via this disconnect action. Remove Relay Studio in Meta Business Integrations if you want to revoke access remotely.";
   }
 
-  const { withTransaction } = await import("../db.js");
   const outcome = await withTransaction(async (client) => {
     const existing = await client.query<{ id: string }>(
       `SELECT id FROM social_accounts WHERE id = $1 FOR UPDATE`,

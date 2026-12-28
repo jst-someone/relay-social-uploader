@@ -617,17 +617,51 @@ async function withRouteB2Timeout<T>(
   }
 }
 
+const MAX_TRACKED_COVER_TOKENS = 2000;
+const latestCoverJtiByVideo = new Map<string, string>();
+const consumedCoverJtis = new Map<string, number>();
+
+function trackLatestCoverJti(videoId: string, jti: string): void {
+  if (latestCoverJtiByVideo.size >= MAX_TRACKED_COVER_TOKENS) {
+    const oldest = latestCoverJtiByVideo.keys().next().value;
+    if (oldest) latestCoverJtiByVideo.delete(oldest);
+  }
+  latestCoverJtiByVideo.set(videoId, jti);
+}
+
+function consumeCoverJti(videoId: string, jti: string, expiresAtMs: number): void {
+  if (consumedCoverJtis.size >= MAX_TRACKED_COVER_TOKENS) {
+    const now = Date.now();
+    for (const [k, exp] of consumedCoverJtis) {
+      if (exp < now) consumedCoverJtis.delete(k);
+    }
+    if (consumedCoverJtis.size >= MAX_TRACKED_COVER_TOKENS) {
+      const oldest = consumedCoverJtis.keys().next().value;
+      if (oldest) consumedCoverJtis.delete(oldest);
+    }
+  }
+  consumedCoverJtis.set(jti, expiresAtMs);
+  if (latestCoverJtiByVideo.get(videoId) === jti) {
+    latestCoverJtiByVideo.delete(videoId);
+  }
+}
+
 export function signCoverToken(
   videoId: string,
   coverKey: string,
   contentType: string,
   secret: string,
-  expiresAtMs = Date.now() + COVER_TOKEN_TTL_MS
+  expiresAtMs = Date.now() + COVER_TOKEN_TTL_MS,
+  jti?: string
 ): string {
-  const payload = Buffer.from(
-    JSON.stringify({ v: videoId, k: coverKey, t: contentType, e: expiresAtMs }),
-    "utf8"
-  ).toString("base64url");
+  const payloadObj: { v: string; k: string; t: string; e: number; j?: string } = {
+    v: videoId,
+    k: coverKey,
+    t: contentType,
+    e: expiresAtMs
+  };
+  if (jti) payloadObj.j = jti;
+  const payload = Buffer.from(JSON.stringify(payloadObj), "utf8").toString("base64url");
   const sig = crypto.createHmac("sha256", secret).update(payload).digest("base64url");
   return `${payload}.${sig}`;
 }
@@ -638,7 +672,7 @@ export function verifyCoverToken(
   coverKey: string,
   secret: string,
   nowMs = Date.now()
-): { valid: boolean; contentType?: string; reason?: string } {
+): { valid: boolean; contentType?: string; jti?: string; expiresAtMs?: number; reason?: string } {
   const parts = token.split(".");
   if (parts.length !== 2 || !parts[0] || !parts[1]) {
     return { valid: false, reason: "Malformed cover confirmation token." };
@@ -655,6 +689,7 @@ export function verifyCoverToken(
       k?: string;
       t?: string;
       e?: number;
+      j?: string;
     };
     if (parsed.v !== videoId || parsed.k !== coverKey || typeof parsed.t !== "string") {
       return { valid: false, reason: "Cover token does not match this video or key." };
@@ -662,7 +697,12 @@ export function verifyCoverToken(
     if (typeof parsed.e !== "number" || nowMs > parsed.e) {
       return { valid: false, reason: "Cover upload token expired. Please upload the cover again." };
     }
-    return { valid: true, contentType: parsed.t };
+    return {
+      valid: true,
+      contentType: parsed.t,
+      jti: typeof parsed.j === "string" ? parsed.j : undefined,
+      expiresAtMs: parsed.e
+    };
   } catch {
     return { valid: false, reason: "Unreadable cover confirmation token." };
   }
@@ -706,11 +746,13 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
 
   const { config } = await import("../config.js");
   const ext = parsed.data.contentType === "image/png" ? "png" : parsed.data.contentType === "image/webp" ? "webp" : "jpg";
-  // Use a unique UUID key per upload + HMAC-signed expiring token; never overwrite DB
-  // or delete the previous cover until POST /:id/cover/confirm verifies bytes and token.
+  // Use a unique UUID key per upload + HMAC-signed expiring single-use latest-only token;
+  // never overwrite DB or delete the previous cover until POST /:id/cover/confirm verifies bytes and token.
   const coverKey = `covers/${id}-${crypto.randomUUID()}.${ext}`;
-  const coverToken = signCoverToken(id, coverKey, parsed.data.contentType, config.sessionSecret);
-  const uploadUrl = await getPresignedPutUrl(coverKey, parsed.data.contentType, 900);
+  const jti = crypto.randomUUID();
+  const coverToken = signCoverToken(id, coverKey, parsed.data.contentType, config.sessionSecret, undefined, jti);
+  trackLatestCoverJti(id, jti);
+  const uploadUrl = await getPresignedPutUrl(coverKey, parsed.data.contentType, 300);
 
   res.json({ coverKey, coverToken, uploadUrl });
 });
@@ -734,6 +776,18 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
   if (!tokCheck.valid) {
     res.status(400).json({ error: tokCheck.reason || "Invalid cover confirmation token." });
     return;
+  }
+  if (tokCheck.jti) {
+    const consumedExp = consumedCoverJtis.get(tokCheck.jti);
+    if (consumedExp && consumedExp > Date.now()) {
+      res.status(409).json({ error: "This cover confirmation token has already been used." });
+      return;
+    }
+    const latest = latestCoverJtiByVideo.get(id);
+    if (latest && latest !== tokCheck.jti) {
+      res.status(409).json({ error: "A newer cover upload has started for this video. Confirm the latest cover instead." });
+      return;
+    }
   }
 
   const rowRes = await query<{ cover_key: string | null; upload_status: string }>(
@@ -846,6 +900,10 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
   });
   if (typeof prevKey === "symbol") return;
 
+  if (tokCheck.jti && tokCheck.expiresAtMs) {
+    consumeCoverJti(id, tokCheck.jti, tokCheck.expiresAtMs);
+  }
+
   if (prevKey && prevKey !== newKey && isR2Configured()) {
     await withRouteB2Timeout((signal) => deleteObject(prevKey, signal), "deleteObject(prevCover)").catch(() => undefined);
   }
@@ -869,6 +927,7 @@ uploadsRouter.delete("/:id/cover", async (req, res) => {
     res.status(404).json({ error: "Video not found." });
     return;
   }
+  latestCoverJtiByVideo.delete(id);
   if (cleared.coverKey && isR2Configured()) {
     await withRouteB2Timeout((signal) => deleteObject(cleared.coverKey!, signal), "deleteObject(clearCover)").catch(() => undefined);
   }

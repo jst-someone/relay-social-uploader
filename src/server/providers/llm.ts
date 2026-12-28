@@ -112,11 +112,11 @@ function parseRetryAfterMs(headerVal: string | null): number | null {
   const trimmed = headerVal.trim();
   const seconds = Number(trimmed);
   if (Number.isFinite(seconds) && seconds >= 0) {
-    return Math.min(10_000, Math.max(500, Math.round(seconds * 1000)));
+    return Math.min(30_000, Math.max(500, Math.round(seconds * 1000)));
   }
   const dateMs = Date.parse(trimmed);
   if (Number.isFinite(dateMs)) {
-    return Math.min(10_000, Math.max(500, dateMs - Date.now()));
+    return Math.min(30_000, Math.max(500, dateMs - Date.now()));
   }
   return null;
 }
@@ -137,20 +137,22 @@ async function fetchLlmWithRetry(
 ): Promise<{ res: Response; textBody: string }> {
   const maxAttempts = 3;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
-    let retryDelayMs = 800 * attempt;
+    let retryDelayMs = 800 * attempt + Math.floor(Math.random() * 400);
     try {
       const result = await fetchLlmOnce(url, init, fetchFn);
       if ((result.res.status !== 429 && result.res.status < 500) || attempt === maxAttempts) {
         return result;
       }
-      retryDelayMs = parseRetryAfterMs(result.res.headers?.get?.("retry-after") ?? null) ?? retryDelayMs;
+      const headerDelay = parseRetryAfterMs(result.res.headers?.get?.("retry-after") ?? null);
+      retryDelayMs = (headerDelay ?? 800 * attempt) + Math.floor(Math.random() * 400);
     } catch (err) {
       const msg = err instanceof Error ? err.message.toLowerCase() : "";
-      const transient =
-        msg.includes("timed out") ||
-        msg.includes("abort") ||
-        msg.includes("fetch failed") ||
-        msg.includes("econnreset");
+      if (msg.includes("timed out") || msg.includes("abort")) {
+        throw new Error(
+          `LLM request timed out (${err instanceof Error ? err.message : "timeout"}). Not retried automatically because the request may already have been processed/billed — please retry manually.`
+        );
+      }
+      const transient = msg.includes("fetch failed") || msg.includes("econnreset");
       if (!transient || attempt === maxAttempts) {
         throw err;
       }

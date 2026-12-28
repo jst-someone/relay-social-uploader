@@ -207,12 +207,23 @@ export async function probeVideoUrl(
     [width, height] = [height, width];
   }
 
-  const formatName = (parsed.format?.format_name ?? "").toLowerCase();
+  const formatName = (parsed.format?.format_name ?? "").toLowerCase().trim();
   const isKnownVideoContainer =
-    !formatName ||
+    Boolean(formatName) &&
     /(mov|mp4|m4a|3gp|3g2|mj2|matroska|webm|mpeg|avi|flv|asf|ogg)/.test(formatName);
   if (!isKnownVideoContainer) {
-    throw new Error(`Unsupported or non-video container format "${formatName}".`);
+    throw new Error(`Unsupported or missing container format "${formatName || "empty"}".`);
+  }
+  const normMime = mimeType.toLowerCase().split(";")[0].trim();
+  if (
+    (normMime === "video/webm" && !/(webm|matroska)/.test(formatName)) ||
+    (normMime === "video/x-matroska" && !/(matroska|webm)/.test(formatName)) ||
+    (["video/mp4", "video/quicktime", "video/x-m4v", "video/3gpp"].includes(normMime) &&
+      !/(mov|mp4|m4a|3gp|3g2|mj2)/.test(formatName))
+  ) {
+    throw new Error(
+      `Container format "${formatName}" does not match declared MIME type "${normMime}".`
+    );
   }
 
   return {

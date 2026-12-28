@@ -34,6 +34,7 @@ export interface SocialAccountDTO {
   defaultAiGenerated: boolean;
   expiresAt: string | null;
   refreshExpiresAt: string | null;
+  hasRefreshToken?: boolean;
   scopes: string | null;
   lastError: string | null;
   updatedAt: string;

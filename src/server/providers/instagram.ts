@@ -194,6 +194,11 @@ export async function fetchInstagramAccounts(
       nextUrl = null;
     }
   }
+  if (nextUrl && pageCount >= 10) {
+    console.warn(
+      `[instagram] Account discovery pagination stopped after ${pageCount} pages (${accountsById.size} accounts loaded); additional pages were truncated.`
+    );
+  }
 
   // Step 2: Inspect /debug_token to verify is_valid + instagram_content_publish scope,
   // and as fallback to discover target_ids if assigned_instagram_accounts returned none.

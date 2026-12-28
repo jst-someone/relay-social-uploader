@@ -335,6 +335,10 @@ export function validateVideoForPlatforms(
     if (fps < 24 || fps > 60) {
       result.facebook.blockers.push(`Frame rate (${fps} fps) must be between 24 and 60 fps for FB Reels.`);
     }
+  } else {
+    result.instagram.warnings.push("Frame rate (FPS) could not be determined. Verify video is 23–60 fps for IG Reels.");
+    result.facebook.warnings.push("Frame rate (FPS) could not be determined. Verify video is 24–60 fps for FB Reels.");
+    result.tiktok.warnings.push("Frame rate (FPS) could not be determined. Verify video is 23–60 fps for TikTok.");
   }
 
   // Resolution / aspect checks
