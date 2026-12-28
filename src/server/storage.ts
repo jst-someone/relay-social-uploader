@@ -7,7 +7,8 @@ import {
   HeadObjectCommand,
   GetObjectCommand,
   PutObjectCommand,
-  DeleteObjectCommand
+  DeleteObjectCommand,
+  ListObjectsV2Command
 } from "@aws-sdk/client-s3";
 import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Readable } from "node:stream";
@@ -247,4 +248,26 @@ export async function deleteObject(key: string, abortSignal?: AbortSignal): Prom
     }),
     abortSignal ? { abortSignal } : undefined
   );
+}
+
+export async function listObjectsByPrefix(
+  prefix: string,
+  maxKeys = 200,
+  abortSignal?: AbortSignal
+): Promise<Array<{ key: string; lastModified: Date | null }>> {
+  const res = await getB2Client().send(
+    new ListObjectsV2Command({
+      Bucket: config.b2.bucket,
+      Prefix: prefix,
+      MaxKeys: maxKeys
+    }),
+    abortSignal ? { abortSignal } : undefined
+  );
+  const out: Array<{ key: string; lastModified: Date | null }> = [];
+  for (const obj of res.Contents ?? []) {
+    if (obj.Key) {
+      out.push({ key: obj.Key, lastModified: obj.LastModified ?? null });
+    }
+  }
+  return out;
 }

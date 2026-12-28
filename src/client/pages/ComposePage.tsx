@@ -1477,12 +1477,15 @@ export function ComposePage({
                   return (
                     <label
                       key={acc.id}
-                      className="flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-elevated px-2.5 py-2 text-xs cursor-pointer"
+                      className={`flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-elevated px-2.5 py-2 text-xs ${
+                        !acctReady && !checked ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
+                      }`}
                     >
                       <span className="flex items-center gap-2 min-w-0">
                         <input
                           type="checkbox"
                           checked={checked}
+                          disabled={!acctReady && !checked}
                           onChange={() => toggleAccount(acc.id)}
                           className="accent-accent"
                         />

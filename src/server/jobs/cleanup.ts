@@ -1,7 +1,7 @@
 import { config } from "../config.js";
 import { query } from "../db.js";
 import { recordLog } from "../logger.js";
-import { deleteObject, isR2Configured } from "../storage.js";
+import { deleteObject, isR2Configured, listObjectsByPrefix } from "../storage.js";
 
 /**
  * Checks whether an S3/B2 error means the object is already gone (idempotent delete).
@@ -77,17 +77,7 @@ export async function runR2Cleanup(): Promise<number> {
 
   if (!isR2Configured()) return 0;
 
-  const settingsRes = await query<{
-    value_json: { autoCleanupEnabled?: boolean; autoCleanupDays?: number };
-  }>(`SELECT value_json FROM app_settings WHERE key = 'general'`);
-  const settings = settingsRes.rows[0]?.value_json;
-
-  // Per spec: auto-cleanup is optional (off by default unless enabled)
-  if (!settings?.autoCleanupEnabled) {
-    return 0;
-  }
-
-  // Reap abandoned multipart uploads inactive for >24 hours (without holding DB lock during B2 HTTP)
+  // Always reap abandoned multipart uploads inactive for >24 hours (without holding DB lock during B2 HTTP)
   const abandoned = await query<{ id: string; storage_key: string; multipart_upload_id: string }>(
     `SELECT id, storage_key, multipart_upload_id
      FROM videos
@@ -132,6 +122,53 @@ export async function runR2Cleanup(): Promise<number> {
         }`
       ).catch(() => undefined);
     }
+  }
+
+  // Always reap orphaned cover images (>24h old and not referenced by any video.cover_key)
+  try {
+    const listedCovers = await withB2Abortable(
+      (signal) => listObjectsByPrefix("covers/", 200, signal),
+      "listObjectsByPrefix(covers/)"
+    );
+    const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
+    const staleKeys = listedCovers
+      .filter((o) => o.lastModified && o.lastModified.getTime() < cutoffMs)
+      .map((o) => o.key);
+    if (staleKeys.length > 0) {
+      const refRes = await query<{ cover_key: string }>(
+        `SELECT cover_key FROM videos WHERE cover_key = ANY($1::text[])`,
+        [staleKeys]
+      );
+      const referenced = new Set(refRes.rows.map((r) => r.cover_key));
+      for (const orphanKey of staleKeys) {
+        if (referenced.has(orphanKey)) continue;
+        try {
+          await withB2Abortable(
+            (signal) => deleteObject(orphanKey, signal),
+            `deleteObject(orphanCover)`
+          );
+        } catch (err) {
+          if (!isNotFoundError(err)) {
+            console.warn(
+              `[cleanup] Failed to reap orphan cover ${orphanKey}:`,
+              err instanceof Error ? err.message : err
+            );
+          }
+        }
+      }
+    }
+  } catch (err) {
+    console.warn("[cleanup] Orphan cover sweep skipped:", err instanceof Error ? err.message : err);
+  }
+
+  const settingsRes = await query<{
+    value_json: { autoCleanupEnabled?: boolean; autoCleanupDays?: number };
+  }>(`SELECT value_json FROM app_settings WHERE key = 'general'`);
+  const settings = settingsRes.rows[0]?.value_json;
+
+  // Per spec: main video auto-cleanup is optional (off by default unless enabled)
+  if (!settings?.autoCleanupEnabled) {
+    return 0;
   }
 
   const rawDays = Number(settings.autoCleanupDays || config.r2CleanupDays);

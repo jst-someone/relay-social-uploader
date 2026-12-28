@@ -364,7 +364,14 @@ function AppShell() {
           <div className="flex items-center justify-between">
             <span className="text-[11px] font-medium text-ink-muted">Channels</span>
             <span className="font-mono text-[10px] text-ink-muted">
-              {accounts.filter((a) => a.status === "connected").length} linked
+              {
+                accounts.filter(
+                  (a) =>
+                    a.status === "connected" &&
+                    !(a.platform === "facebook" && a.expiresAt !== null && Date.parse(a.expiresAt) <= Date.now())
+                ).length
+              }{" "}
+              ready
             </span>
           </div>
           <div className="grid grid-cols-4 gap-1.5">

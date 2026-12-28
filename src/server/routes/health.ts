@@ -13,14 +13,16 @@ let inFlightCheck: Promise<boolean> | null = null;
 
 async function checkDbHealthy(): Promise<boolean> {
   if (inFlightCheck) return inFlightCheck;
+  const dbPromise = getPool().query({
+    text: "SELECT 1",
+    query_timeout: HEALTH_QUERY_TIMEOUT_MS
+  } as unknown as string);
+
   inFlightCheck = (async () => {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
-        getPool().query({
-          text: "SELECT 1",
-          query_timeout: HEALTH_QUERY_TIMEOUT_MS
-        } as unknown as string),
+        dbPromise,
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error("Health DB timeout")), HEALTH_QUERY_TIMEOUT_MS);
           timer.unref?.();
@@ -35,9 +37,16 @@ async function checkDbHealthy(): Promise<boolean> {
       return false;
     } finally {
       if (timer) clearTimeout(timer);
-      inFlightCheck = null;
     }
   })();
+
+  // Keep inFlightCheck active until the underlying query actually settles (prevents pool pile-up on hung DB)
+  void dbPromise
+    .finally(() => {
+      inFlightCheck = null;
+    })
+    .catch(() => undefined);
+
   return inFlightCheck;
 }
 

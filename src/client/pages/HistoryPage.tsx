@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   Search,
   Film,
@@ -32,17 +32,21 @@ export function HistoryPage({
   const [search, setSearch] = useState("");
   const [filter, setFilter] = useState<FilterKey>("all");
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const loadSeqRef = useRef(0);
 
   const load = async (targetLimit = limit) => {
+    const seq = ++loadSeqRef.current;
     setLoading(true);
     try {
       const res = await api.listVideos(targetLimit);
+      if (loadSeqRef.current !== seq) return;
       setVideos(res.videos);
       setHasMore(Boolean(res.hasMore));
     } catch (err) {
+      if (loadSeqRef.current !== seq) return;
       notify(err instanceof Error ? err.message : "Failed to load history.", "error");
     } finally {
-      setLoading(false);
+      if (loadSeqRef.current === seq) setLoading(false);
     }
   };
 

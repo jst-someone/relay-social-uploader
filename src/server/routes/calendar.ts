@@ -59,11 +59,14 @@ calendarRouter.get("/", async (req, res) => {
      JOIN social_accounts sa ON sa.id = pp.social_account_id
      ${where}
      ORDER BY COALESCE(pp.scheduled_for, pp.published_at, pp.created_at) ${orderDir}
-     LIMIT 500`,
+     LIMIT 501`,
     params
   );
 
-  const posts: CalendarPostDTO[] = result.rows.map((r) => ({
+  const hasMore = result.rows.length > 500;
+  const pageRows = hasMore ? result.rows.slice(0, 500) : result.rows;
+
+  const posts: CalendarPostDTO[] = pageRows.map((r) => ({
     id: r.id,
     videoId: r.video_id,
     socialAccountId: r.social_account_id,
@@ -91,7 +94,7 @@ calendarRouter.get("/", async (req, res) => {
     coverUrl: null
   }));
 
-  res.json({ posts });
+  res.json({ posts, hasMore });
 });
 
 // PATCH /api/calendar/posts/:id  (reschedule, edit metadata)

@@ -183,9 +183,19 @@ libraryRouter.patch("/videos/:id", async (req, res) => {
     sets.push(`default_caption = $${params.length}`);
   }
 
-  const updated = await query(`UPDATE videos SET ${sets.join(", ")} WHERE id = $1 RETURNING id`, params);
+  const updated = await query(
+    `UPDATE videos SET ${sets.join(", ")} WHERE id = $1 AND upload_status <> 'deleting' RETURNING id`,
+    params
+  );
   if (updated.rowCount === 0) {
-    res.status(404).json({ error: "Video not found." });
+    const check = await query<{ upload_status: string }>(`SELECT upload_status FROM videos WHERE id = $1`, [id]);
+    if (check.rowCount === 0) {
+      res.status(404).json({ error: "Video not found." });
+      return;
+    }
+    res.status(409).json({
+      error: "Video is currently being cleaned up and cannot be modified right now."
+    });
     return;
   }
   res.json({ ok: true });

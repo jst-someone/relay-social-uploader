@@ -62,6 +62,7 @@ export function CalendarPage({
   const [slotTime, setSlotTime] = useState("18:00");
   const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
+  const [actionBusy, setActionBusy] = useState(false);
   const loadSeqRef = useRef(0);
   const warnedWindowRef = useRef<string | null>(null);
 
@@ -81,9 +82,13 @@ export function CalendarPage({
       if (loadSeqRef.current !== seq) return;
       setPosts(calRes.posts);
       setSlots(slotRes.slots);
-      if (calRes.posts.length >= 500 && warnedWindowRef.current !== windowKey) {
-        warnedWindowRef.current = windowKey;
-        notify("Showing the first 500 posts in this window — narrow your view to inspect later entries.", "info");
+      if (calRes.hasMore) {
+        if (warnedWindowRef.current !== windowKey) {
+          warnedWindowRef.current = windowKey;
+          notify("Showing the first 500 posts in this window — narrow your view to inspect later entries.", "info");
+        }
+      } else if (warnedWindowRef.current === windowKey) {
+        warnedWindowRef.current = null;
       }
     } catch (err) {
       if (loadSeqRef.current !== seq) return;
@@ -100,11 +105,11 @@ export function CalendarPage({
   useEffect(() => {
     if (!selected) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") setSelected(null);
+      if (e.key === "Escape" && !actionBusy) setSelected(null);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [selected]);
+  }, [selected, actionBusy]);
 
   const shiftAnchor = (dir: number) => {
     const next = new Date(anchor);
@@ -152,6 +157,7 @@ export function CalendarPage({
       return;
     }
     const utcIso = new Date(targetMs).toISOString();
+    setActionBusy(true);
     try {
       await api.reschedulePost(selected.id, utcIso);
       notify("Post rescheduled.", "success");
@@ -159,10 +165,13 @@ export function CalendarPage({
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to reschedule.", "error");
+    } finally {
+      setActionBusy(false);
     }
   };
 
   const handleAction = async (fn: () => Promise<unknown>, okMsg: string) => {
+    setActionBusy(true);
     try {
       await fn();
       notify(okMsg, "success");
@@ -170,6 +179,8 @@ export function CalendarPage({
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Action failed.", "error");
+    } finally {
+      setActionBusy(false);
     }
   };
 

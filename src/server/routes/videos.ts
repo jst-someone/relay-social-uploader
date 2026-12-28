@@ -502,7 +502,14 @@ videosRouter.post("/:id/publish", async (req, res) => {
       if (ins.rows[0]) rows.push(ins.rows[0]);
     }
     return rows;
+  }).catch((err: { httpStatus?: number; message?: string }) => {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message || "Conflict." });
+      return null;
+    }
+    throw err;
   });
+  if (!createdPosts) return;
 
   if (createdPosts.some((p) => p.status === "queued")) {
     setImmediate(() => {
@@ -516,6 +523,22 @@ videosRouter.post("/:id/publish", async (req, res) => {
     posts: createdPosts.map(postToDto)
   });
 });
+
+async function deleteObjectWithTimeout(key: string): Promise<void> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("B2 delete timed out.")), 15_000);
+  timer.unref?.();
+  try {
+    await Promise.race([
+      deleteObject(key, controller.signal),
+      new Promise<never>((_, reject) => {
+        controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
+      })
+    ]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
 
 videosRouter.delete("/:id", async (req, res) => {
   const id = String(req.params.id);
@@ -531,8 +554,8 @@ videosRouter.delete("/:id", async (req, res) => {
   }
   const row = existing.rows[0];
   if (isR2Configured() && !row.r2_deleted_at) {
-    await deleteObject(row.storage_key).catch(() => undefined);
-    if (row.cover_key) await deleteObject(row.cover_key).catch(() => undefined);
+    await deleteObjectWithTimeout(row.storage_key).catch(() => undefined);
+    if (row.cover_key) await deleteObjectWithTimeout(row.cover_key).catch(() => undefined);
   }
   await query(`DELETE FROM videos WHERE id = $1`, [id]);
   res.json({ ok: true });

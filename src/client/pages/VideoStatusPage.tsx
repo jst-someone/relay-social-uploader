@@ -324,19 +324,33 @@ export function VideoStatusPage({
                   </div>
                 )}
 
-              {/* Raw Error & Retry */}
+              {/* Friendly Error Summary + collapsible raw details */}
               {(post.errorCode || post.errorMessage) && (
                 <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 p-3 space-y-2">
-                  <div className="flex items-start justify-between gap-3">
-                    <div className="space-y-1 min-w-0">
-                      <p className="inline-flex items-center gap-1.5 font-mono text-xs font-semibold text-rose-400">
-                        <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                        {post.errorCode || "ERROR"}
-                      </p>
-                      <p className="text-xs text-rose-200/90 break-words font-mono">
+                  <div className="space-y-1 min-w-0">
+                    <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-400">
+                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
+                      {post.errorCode?.includes("AUTH") ||
+                      post.errorCode?.includes("TOKEN") ||
+                      post.errorCode === "NEEDS_RECONNECT"
+                        ? "Account connection expired or needs permission update. Reconnect in Connections and retry."
+                        : post.errorCode?.includes("RATE") || post.errorCode === "QUOTA_EXCEEDED"
+                        ? "Platform rate limit or quota reached. Wait a bit and retry."
+                        : post.errorCode?.includes("TIMEOUT") || post.errorCode?.includes("NETWORK")
+                        ? "The platform took too long to respond. Retry or check the destination account first."
+                        : post.status === "needs_check"
+                        ? "Outcome is uncertain — check the platform before retrying to avoid duplicate posts."
+                        : "Publishing failed on this platform. Review the details below before retrying."}
+                    </p>
+                    <details className="text-xs text-rose-200/85">
+                      <summary className="cursor-pointer select-none text-[11px] text-rose-300/90 hover:text-rose-200">
+                        Technical error details
+                      </summary>
+                      <p className="mt-1 break-words font-mono text-[11px]">
+                        {post.errorCode ? `[${post.errorCode}] ` : ""}
                         {post.errorMessage}
                       </p>
-                    </div>
+                    </details>
                   </div>
                 </div>
               )}

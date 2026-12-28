@@ -182,6 +182,9 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
       revokeWarning = "TikTok token revocation failed — revoke access in TikTok Security settings if needed.";
       console.warn("[accounts] TikTok revoke warning:", err instanceof Error ? err.message : err);
     }
+  } else if (preRow.platform === "facebook" || preRow.platform === "instagram") {
+    revokeWarning =
+      "Meta does not revoke Page/SUAT tokens via this disconnect action. Remove Relay Studio in Meta Business Integrations if you want to revoke access remotely.";
   }
 
   const { withTransaction } = await import("../db.js");

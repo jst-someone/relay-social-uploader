@@ -42,22 +42,31 @@ export function LegalPage({
 }) {
   const [contactEmail, setContactEmail] = useState<string | null>(null);
   const [contactLoaded, setContactLoaded] = useState(false);
+  const [contactError, setContactError] = useState(false);
+  const [contactRetryKey, setContactRetryKey] = useState(0);
 
   useEffect(() => {
     let active = true;
+    setContactLoaded(false);
+    setContactError(false);
     fetch("/api/legal/contact")
-      .then((r) => (r.ok ? r.json() : null))
+      .then((r) => {
+        if (!r.ok) throw new Error(`HTTP ${r.status}`);
+        return r.json();
+      })
       .then((d: { contactEmail?: string | null } | null) => {
         if (active && d?.contactEmail) setContactEmail(d.contactEmail);
       })
-      .catch(() => undefined)
+      .catch(() => {
+        if (active) setContactError(true);
+      })
       .finally(() => {
         if (active) setContactLoaded(true);
       });
     return () => {
       active = false;
     };
-  }, []);
+  }, [contactRetryKey]);
 
   const doc =
     kind === "privacy"
@@ -146,9 +155,22 @@ export function LegalPage({
                 </h2>
                 {section.paragraphs.map((p, idx) => (
                   <p key={idx} className="text-sm leading-relaxed text-ink-secondary">
-                    {section.id === "changes-contact" && idx === section.paragraphs.length - 1 && !contactLoaded
-                      ? "Loading contact details…"
-                      : renderLinkedText(p)}
+                    {section.id === "changes-contact" && idx === section.paragraphs.length - 1 && !contactLoaded ? (
+                      "Loading contact details…"
+                    ) : section.id === "changes-contact" && idx === section.paragraphs.length - 1 && contactError ? (
+                      <span>
+                        Could not load contact details right now.{" "}
+                        <button
+                          type="button"
+                          onClick={() => setContactRetryKey((k) => k + 1)}
+                          className="text-ink underline underline-offset-2 hover:text-accent"
+                        >
+                          Retry
+                        </button>
+                      </span>
+                    ) : (
+                      renderLinkedText(p)
+                    )}
                   </p>
                 ))}
                 {section.bullets && section.bullets.length > 0 && (

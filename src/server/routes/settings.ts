@@ -141,7 +141,9 @@ settingsRouter.post("/restore", async (req, res) => {
 
   await withTransaction(async (client) => {
     if (payload.settings && typeof payload.settings === "object" && !Array.isArray(payload.settings)) {
-      const merged = { ...DEFAULT_SETTINGS, ...payload.settings };
+      const parsedSettings = patchSchema.safeParse(payload.settings);
+      const safeSettings = parsedSettings.success ? parsedSettings.data : {};
+      const merged = { ...DEFAULT_SETTINGS, ...safeSettings };
       if (!isValidTimeZone(merged.timezone)) {
         merged.timezone = DEFAULT_SETTINGS.timezone;
       }
@@ -151,7 +153,7 @@ settingsRouter.post("/restore", async (req, res) => {
          ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
         [JSON.stringify(merged)]
       );
-      restored.settings = true;
+      restored.settings = parsedSettings.success;
     }
     for (const f of payload.folders ?? []) {
       if (!f || typeof f.name !== "string" || !f.name.trim()) continue;

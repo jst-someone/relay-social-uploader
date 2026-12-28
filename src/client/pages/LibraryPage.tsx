@@ -457,9 +457,13 @@ export function LibraryPage({
                       <button
                         type="button"
                         onClick={async () => {
-                          await api.updateLibraryVideo(v.id, { keep: !v.keep });
-                          notify(v.keep ? "Removed Keep protection." : "Marked Keep (never auto-cleaned).", "info");
-                          await load();
+                          try {
+                            await api.updateLibraryVideo(v.id, { keep: !v.keep });
+                            notify(v.keep ? "Removed Keep protection." : "Marked Keep (never auto-cleaned).", "info");
+                            await load();
+                          } catch (err) {
+                            notify(err instanceof Error ? err.message : "Failed to update Keep setting.", "error");
+                          }
                         }}
                         className="studio-btn-ghost p-1.5"
                         title={v.keep ? "Unpin Keep" : "Keep forever (skip auto-cleanup)"}

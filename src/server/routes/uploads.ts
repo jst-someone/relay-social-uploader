@@ -3,7 +3,7 @@ import path from "node:path";
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
-import { query } from "../db.js";
+import { getPool, query } from "../db.js";
 import { probeVideoUrl } from "../media.js";
 import {
   abortMultipartUpload,
@@ -104,7 +104,10 @@ uploadsRouter.post("/", async (req, res) => {
   const partCount = Math.max(1, Math.ceil(sizeBytes / partSize));
   const initialPartCount = Math.min(partCount, 50); // Batch sign first 50 parts (500 MB)
 
-  const uploadId = await createMultipartUpload(storageKey, normalizedMime);
+  const uploadId = await withRouteB2Timeout(
+    () => createMultipartUpload(storageKey, normalizedMime),
+    "createMultipartUpload"
+  );
   try {
     const partNumbers = Array.from({ length: initialPartCount }, (_, i) => i + 1);
     const parts = await signMultipartPartUrls(storageKey, uploadId, partNumbers, 3600);
@@ -140,7 +143,10 @@ uploadsRouter.post("/", async (req, res) => {
     });
   } catch (err) {
     // Prevent orphaned multipart uploads in Backblaze B2 when DB insert or signing fails
-    await abortMultipartUpload(storageKey, uploadId).catch(() => undefined);
+    await withRouteB2Timeout(
+      (signal) => abortMultipartUpload(storageKey, uploadId, signal),
+      "abortMultipartUpload(initRollback)"
+    ).catch(() => undefined);
     const pgCode = (err as { code?: string })?.code;
     if (pgCode === "23503") {
       res.status(400).json({ error: "Selected folder does not exist." });
@@ -206,6 +212,31 @@ const completeSchema = z.object({
     .min(1)
 });
 
+async function withUploadVideoLock(videoId: string, fn: () => Promise<void>): Promise<boolean> {
+  const client = await getPool().connect();
+  let acquired = false;
+  let destroyClient = false;
+  try {
+    const lockRes = await client.query<{ ok: boolean }>(
+      `SELECT pg_try_advisory_lock(hashtext('upload:' || $1)) AS ok`,
+      [videoId]
+    );
+    acquired = Boolean(lockRes.rows[0]?.ok);
+    if (!acquired) return false;
+    await fn();
+    return true;
+  } finally {
+    if (acquired) {
+      try {
+        await client.query(`SELECT pg_advisory_unlock(hashtext('upload:' || $1))`, [videoId]);
+      } catch {
+        destroyClient = true;
+      }
+    }
+    client.release(destroyClient);
+  }
+}
+
 uploadsRouter.post("/:id/complete", async (req, res) => {
   const id = String(req.params.id);
   const parsed = completeSchema.safeParse(req.body);
@@ -214,7 +245,8 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     return;
   }
 
-  const rowRes = await query<{
+  const locked = await withUploadVideoLock(id, async () => {
+    const rowRes = await query<{
     id: string;
     storage_key: string;
     multipart_upload_id: string | null;
@@ -410,43 +442,65 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     probeError,
     validation
   });
+  });
+  if (!locked) {
+    res.status(409).json({ error: "Upload completion or abort is already in progress for this video." });
+  }
 });
 
 uploadsRouter.post("/:id/abort", async (req, res) => {
   const id = String(req.params.id);
-  const rowRes = await query<{
-    storage_key: string;
-    multipart_upload_id: string | null;
-    upload_status: string;
-  }>(
-    `SELECT storage_key, multipart_upload_id, upload_status FROM videos WHERE id = $1`,
-    [id]
-  );
-  if (rowRes.rowCount === 0) {
-    res.status(404).json({ error: "Video not found." });
-    return;
+  const locked = await withUploadVideoLock(id, async () => {
+    const rowRes = await query<{
+      storage_key: string;
+      multipart_upload_id: string | null;
+      upload_status: string;
+    }>(
+      `SELECT storage_key, multipart_upload_id, upload_status FROM videos WHERE id = $1`,
+      [id]
+    );
+    if (rowRes.rowCount === 0) {
+      res.status(404).json({ error: "Video not found." });
+      return;
+    }
+    const row = rowRes.rows[0];
+    // Never destroy an already-uploaded video on a stray abort request
+    if (row.upload_status !== "uploading") {
+      res.json({ ok: true, skipped: true });
+      return;
+    }
+    if (row.multipart_upload_id) {
+      try {
+        await withRouteB2Timeout(
+          (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id!, signal),
+          "abortMultipartUpload"
+        );
+      } catch (err) {
+        const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+        const alreadyGone =
+          e?.name === "NoSuchUpload" ||
+          e?.Code === "NoSuchUpload" ||
+          e?.$metadata?.httpStatusCode === 404;
+        if (!alreadyGone) {
+          console.warn(`[uploads] Abort multipart failed for ${id}; keeping multipart_upload_id for reaper retry:`, err instanceof Error ? err.message : err);
+          res.status(503).json({
+            error: "Could not cancel the Backblaze B2 multipart upload right now; it remains scheduled for automatic cleanup retry."
+          });
+          return;
+        }
+      }
+    }
+    await query(
+      `UPDATE videos
+       SET upload_status = 'failed', multipart_upload_id = NULL, updated_at = NOW()
+       WHERE id = $1 AND upload_status = 'uploading'`,
+      [id]
+    );
+    res.json({ ok: true });
+  });
+  if (!locked) {
+    res.status(409).json({ error: "Upload completion or abort is already in progress for this video." });
   }
-  const row = rowRes.rows[0];
-  // Never destroy an already-uploaded video on a stray abort request
-  if (row.upload_status !== "uploading") {
-    res.json({ ok: true, skipped: true });
-    return;
-  }
-  if (row.multipart_upload_id) {
-    await withRouteB2Timeout(
-      (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id!, signal),
-      "abortMultipartUpload"
-    ).catch((err) => {
-      console.warn(`[uploads] Abort multipart warning for ${id}:`, err instanceof Error ? err.message : err);
-    });
-  }
-  await query(
-    `UPDATE videos
-     SET upload_status = 'failed', multipart_upload_id = NULL, updated_at = NOW()
-     WHERE id = $1 AND upload_status = 'uploading'`,
-    [id]
-  );
-  res.json({ ok: true });
 });
 
 const MAX_COVER_BYTES = 10 * 1024 * 1024;

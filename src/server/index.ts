@@ -19,7 +19,7 @@ import { oauthRouter } from "./routes/oauth.js";
 import { uploadsRouter } from "./routes/uploads.js";
 import { videosRouter } from "./routes/videos.js";
 import { postsRouter } from "./routes/posts.js";
-import { internalRouter } from "./routes/internal.js";
+import { internalRouter, waitForInternalTicksIdle } from "./routes/internal.js";
 import { calendarRouter } from "./routes/calendar.js";
 import { aiRouter } from "./routes/ai.js";
 import { libraryRouter } from "./routes/library.js";
@@ -172,6 +172,7 @@ async function main() {
       new Promise<void>((resolve) => setTimeout(resolve, 5_000))
     ]);
     await waitForRunnerIdle(10_000);
+    await waitForInternalTicksIdle(10_000);
     if (activeBgTasks.size > 0) {
       await Promise.race([
         Promise.allSettled(Array.from(activeBgTasks)),

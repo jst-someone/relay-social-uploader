@@ -178,7 +178,7 @@ export const api = {
     const qs = new URLSearchParams();
     if (from) qs.set("from", from);
     if (to) qs.set("to", to);
-    return request<{ posts: CalendarPostDTO[] }>(`/api/calendar?${qs.toString()}`);
+    return request<{ posts: CalendarPostDTO[]; hasMore?: boolean }>(`/api/calendar?${qs.toString()}`);
   },
   reschedulePost: (postId: string, scheduledFor: string | null) =>
     request<{ ok: boolean }>(`/api/calendar/posts/${postId}`, {

@@ -70,7 +70,7 @@ analyticsRouter.get("/summary", async (req, res) => {
      JOIN platform_posts pp ON pp.id = s.platform_post_id
      JOIN videos v ON v.id = pp.video_id
      WHERE s.platform_post_id IS NOT NULL
-       AND s.snapshot_date >= $2::date - ($1::int)
+       AND s.snapshot_date >= $2::date - ($1::int - 1)
      ORDER BY s.platform_post_id, s.snapshot_date DESC`,
     [days, todayLocal]
   );
@@ -85,7 +85,7 @@ analyticsRouter.get("/summary", async (req, res) => {
             SUM(likes)::text AS likes
      FROM analytics_snapshots
      WHERE platform_post_id IS NOT NULL
-       AND snapshot_date >= $2::date - ($1::int)
+       AND snapshot_date >= $2::date - ($1::int - 1)
      GROUP BY snapshot_date
      ORDER BY snapshot_date ASC`,
     [days, todayLocal]
@@ -95,9 +95,9 @@ analyticsRouter.get("/summary", async (req, res) => {
     `SELECT platform, COUNT(*)::text AS cnt
      FROM platform_posts
      WHERE status IN ('published', 'draft_sent')
-       AND COALESCE(published_at, updated_at) >= NOW() - ($1::text || ' days')::interval
+       AND (COALESCE(published_at, updated_at) AT TIME ZONE $2)::date >= $3::date - ($1::int - 1)
      GROUP BY platform`,
-    [String(days)]
+    [days, tz, todayLocal]
   );
   const countMap = new Map(postCountRes.rows.map((r) => [r.platform, Number(r.cnt)]));
 
