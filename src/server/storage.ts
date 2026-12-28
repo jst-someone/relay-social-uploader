@@ -14,7 +14,7 @@ import { getSignedUrl } from "@aws-sdk/s3-request-presigner";
 import type { Readable } from "node:stream";
 import { config, isB2EndpointRegionConsistent } from "./config.js";
 
-export const DEFAULT_PART_SIZE_BYTES = 10 * 1024 * 1024; // 10 MB parts (supports 200 MB+ easily)
+export const DEFAULT_PART_SIZE_BYTES = 5 * 1024 * 1024; // 5 MB parts (S3/B2 minimum; more resilient on mobile/flaky networks)
 
 let clientInstance: S3Client | null = null;
 
@@ -42,6 +42,8 @@ export function getB2Client(): S3Client {
     clientInstance = new S3Client({
       region: config.b2.region,
       endpoint: config.b2.endpoint,
+      // Backblaze B2 S3-compatible endpoints work most reliably with path-style URLs.
+      forcePathStyle: true,
       // AWS SDK v3 defaults to CRC32 checksum query params that break presigned multipart uploads on Backblaze B2.
       requestChecksumCalculation: "WHEN_REQUIRED",
       responseChecksumValidation: "WHEN_REQUIRED",

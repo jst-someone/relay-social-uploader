@@ -363,41 +363,181 @@ export const api = {
     }>(`/api/accounts/${accountId}/tiktok-creator-info`)
 };
 
-export function uploadChunkWithProgress(
+export interface UploadChunkOptions {
+  maxAttempts?: number;
+  idleTimeoutMs?: number;
+  refreshUrl?: () => Promise<string>;
+  onRetry?: (attempt: number, maxAttempts: number, reason: string) => void;
+}
+
+class RetryableUploadError extends Error {
+  readonly refreshUrl: boolean;
+  constructor(message: string, refreshUrl = false) {
+    super(message);
+    this.name = "RetryableUploadError";
+    this.refreshUrl = refreshUrl;
+  }
+}
+
+function uploadChunkOnce(
   url: string,
   chunk: Blob,
   onProgress: (loadedBytes: number) => void,
-  signal?: AbortSignal
+  signal: AbortSignal | undefined,
+  idleTimeoutMs: number
 ): Promise<string> {
   return new Promise((resolve, reject) => {
     const xhr = new XMLHttpRequest();
+    let settled = false;
+    let idleTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const cleanup = () => {
+      if (idleTimer !== null) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbortSignal);
+      }
+    };
+
+    const fail = (err: unknown) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const succeed = (etag: string) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      resolve(etag);
+    };
+
+    const resetIdleTimer = () => {
+      if (idleTimer !== null) clearTimeout(idleTimer);
+      idleTimer = setTimeout(() => {
+        xhr.abort();
+        fail(new RetryableUploadError("Upload stalled with no progress."));
+      }, idleTimeoutMs);
+    };
+
+    const onAbortSignal = () => {
+      xhr.abort();
+      fail(new DOMException("Upload aborted", "AbortError"));
+    };
+
+    if (signal?.aborted) {
+      reject(new DOMException("Upload aborted", "AbortError"));
+      return;
+    }
+
     xhr.open("PUT", url);
     if (signal) {
-      if (signal.aborted) {
-        reject(new DOMException("Upload aborted", "AbortError"));
-        return;
-      }
-      signal.addEventListener("abort", () => xhr.abort(), { once: true });
+      signal.addEventListener("abort", onAbortSignal, { once: true });
     }
+    resetIdleTimer();
+
     xhr.upload.onprogress = (evt) => {
+      resetIdleTimer();
       if (evt.lengthComputable) onProgress(evt.loaded);
     };
     xhr.onload = () => {
       if (xhr.status >= 200 && xhr.status < 300) {
         const etag = xhr.getResponseHeader("ETag") || xhr.getResponseHeader("etag") || "";
         if (!etag) {
-          reject(new Error('Backblaze B2 did not expose the ETag header. Include "exposeHeaders": ["etag"] in your B2 CORS rules.'));
+          fail(
+            new Error(
+              'Backblaze B2 did not expose the ETag header. In your B2 bucket CORS rules, include "exposeHeaders": ["ETag"].'
+            )
+          );
           return;
         }
-        resolve(etag);
+        succeed(etag);
+      } else if (xhr.status === 403) {
+        fail(new RetryableUploadError("Part upload URL expired or was rejected (HTTP 403).", true));
+      } else if (xhr.status === 429 || xhr.status >= 500) {
+        fail(new RetryableUploadError(`Backblaze B2 temporarily returned HTTP ${xhr.status}.`));
       } else {
-        reject(new Error(`Part upload failed with HTTP ${xhr.status}`));
+        fail(new Error(`Part upload failed with HTTP ${xhr.status}.`));
       }
     };
-    xhr.onerror = () => reject(new Error("Network error while uploading video chunk to Backblaze B2."));
-    xhr.onabort = () => reject(new DOMException("Upload aborted", "AbortError"));
+    xhr.onerror = () => {
+      fail(
+        new RetryableUploadError(
+          "Network error while uploading video chunk to Backblaze B2.",
+          false
+        )
+      );
+    };
+    xhr.onabort = () => {
+      if (signal?.aborted) {
+        fail(new DOMException("Upload aborted", "AbortError"));
+      }
+    };
     xhr.send(chunk);
   });
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Upload aborted", "AbortError"));
+      return;
+    }
+    const timer = setTimeout(() => {
+      if (signal) signal.removeEventListener("abort", onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException("Upload aborted", "AbortError"));
+    };
+    if (signal) signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
+
+export async function uploadChunkWithProgress(
+  url: string,
+  chunk: Blob,
+  onProgress: (loadedBytes: number) => void,
+  signal?: AbortSignal,
+  options?: UploadChunkOptions
+): Promise<string> {
+  const maxAttempts = options?.maxAttempts ?? 4;
+  const idleTimeoutMs = options?.idleTimeoutMs ?? 60_000;
+  let currentUrl = url;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      return await uploadChunkOnce(currentUrl, chunk, onProgress, signal, idleTimeoutMs);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") throw err;
+      if (!(err instanceof RetryableUploadError) || attempt >= maxAttempts) {
+        if (err instanceof RetryableUploadError) {
+          throw new Error(
+            `${err.message} Failed after ${maxAttempts} attempts — check your internet connection and verify Backblaze B2 CORS allows PUT from this site with "exposeHeaders": ["ETag"].`
+          );
+        }
+        throw err;
+      }
+
+      onProgress(0);
+      const delayMs = Math.min(8000, 1000 * 2 ** (attempt - 1));
+      options?.onRetry?.(attempt, maxAttempts, err.message);
+      await sleepAbortable(delayMs, signal);
+
+      if (options?.refreshUrl) {
+        try {
+          currentUrl = await options.refreshUrl();
+        } catch {
+          // Keep existing signed URL if refresh fails and let next attempt try
+        }
+      }
+    }
+  }
+  throw new Error("Backblaze B2 chunk upload failed.");
 }
 
 export async function computeFileSha256(file: File): Promise<string | null> {

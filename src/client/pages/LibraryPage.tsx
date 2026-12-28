@@ -46,6 +46,7 @@ export function LibraryPage({
   const [search, setSearch] = useState("");
   const [newFolderName, setNewFolderName] = useState("");
   const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string }>>([]);
+  const [deletingId, setDeletingId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const loadSeqRef = useRef(0);
@@ -75,6 +76,23 @@ export function LibraryPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  const handleDeleteVideo = async (video: VideoDTO) => {
+    const label = video.title || video.originalFilename;
+    if (!confirm(`Delete "${label}" from the library and Backblaze B2? Any post history for this video will also be removed.`)) {
+      return;
+    }
+    setDeletingId(video.id);
+    try {
+      await api.deleteVideo(video.id);
+      notify(`Deleted "${label}".`, "success");
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to delete video.", "error");
+    } finally {
+      setDeletingId(null);
+    }
+  };
 
   const handleCreateFolder = async () => {
     if (!newFolderName.trim()) return;
@@ -126,12 +144,33 @@ export function LibraryPage({
           }
           const start = (pNum - 1) * init.partSize;
           const end = Math.min(start + init.partSize, file.size);
-          const etag = await uploadChunkWithProgress(urlMap.get(pNum)!, file.slice(start, end), (loaded) => {
-            const pct = Math.min(100, Math.round(((committed + loaded) / file.size) * 100));
-            setBulkQueue((prev) =>
-              prev.map((it, idx) => (idx === i ? { ...it, pct, status: "Uploading" } : it))
-            );
-          });
+          const etag = await uploadChunkWithProgress(
+            urlMap.get(pNum)!,
+            file.slice(start, end),
+            (loaded) => {
+              const pct = Math.min(100, Math.round(((committed + loaded) / file.size) * 100));
+              setBulkQueue((prev) =>
+                prev.map((it, idx) => (idx === i ? { ...it, pct, status: "Uploading" } : it))
+              );
+            },
+            undefined,
+            {
+              refreshUrl: async () => {
+                const refreshed = await api.signMoreParts(init.videoId, [pNum]);
+                const nextUrl = refreshed.parts[0]?.url;
+                if (!nextUrl) throw new Error("Could not refresh upload URL.");
+                urlMap.set(pNum, nextUrl);
+                return nextUrl;
+              },
+              onRetry: (attempt, maxAttempts) => {
+                setBulkQueue((prev) =>
+                  prev.map((it, idx) =>
+                    idx === i ? { ...it, status: `Retrying ${attempt}/${maxAttempts}` } : it
+                  )
+                );
+              }
+            }
+          );
           committed += end - start;
           parts.push({ partNumber: pNum, etag });
         }
@@ -477,6 +516,16 @@ export function LibraryPage({
                         title={v.posts.length > 0 ? "View status" : "Publish"}
                       >
                         <ArrowUpRight className="h-3 w-3" />
+                      </button>
+                      <button
+                        type="button"
+                        disabled={deletingId === v.id}
+                        onClick={() => void handleDeleteVideo(v)}
+                        className="studio-btn-ghost p-1.5 text-rose-500 hover:bg-rose-500/10 disabled:opacity-50"
+                        aria-label={`Delete ${v.title || v.originalFilename}`}
+                        title="Delete video"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
                       </button>
                     </div>
                   </div>

@@ -204,6 +204,7 @@ export function ComposePage({
         setKeepVideo(v.keep);
         setAiAccountOverrides({});
         setPublishResults(null);
+        setLocalVideoUrl(v.downloadUrl ?? null);
         if (v.coverUrl) {
           setCoverPreviewUrl(v.coverUrl);
         } else {
@@ -485,7 +486,7 @@ export function ComposePage({
       return;
     }
 
-    if (localVideoUrl) URL.revokeObjectURL(localVideoUrl);
+    if (localVideoUrl?.startsWith("blob:")) URL.revokeObjectURL(localVideoUrl);
     const objectUrl = URL.createObjectURL(file);
     setLocalVideoUrl(objectUrl);
     coverGenRef.current++;
@@ -571,7 +572,19 @@ export function ComposePage({
               speedBps: totalLoaded / elapsedSec
             }));
           },
-          controller.signal
+          controller.signal,
+          {
+            refreshUrl: async () => {
+              const refreshed = await api.signMoreParts(init.videoId, [partNumber]);
+              const nextUrl = refreshed.parts[0]?.url;
+              if (!nextUrl) throw new Error("Could not refresh upload URL.");
+              urlMap.set(partNumber, nextUrl);
+              return nextUrl;
+            },
+            onRetry: (attempt, maxAttempts, reason) => {
+              notify(`Part ${partNumber}: ${reason} Retrying (${attempt}/${maxAttempts})...`, "info");
+            }
+          }
         );
 
         committedBytes += end - start;

@@ -1,4 +1,5 @@
-import { Sparkles, Volume2, Heart, MessageCircle, Share2, Bookmark, Inbox } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import { Sparkles, Volume2, VolumeX, Play, Heart, MessageCircle, Share2, Bookmark, Inbox } from "lucide-react";
 import type { Platform } from "../../shared/types";
 import { PLATFORM_LABELS } from "../../shared/validation";
 import { PlatformIcon } from "./Icons";
@@ -30,6 +31,38 @@ export function PlatformPreviewCard({
 }: PlatformPreviewCardProps) {
   const handle = accountNames[activePlatform] || `Your ${PLATFORM_LABELS[activePlatform]}`;
   const isTikTokDraft = activePlatform === "tiktok";
+  const videoRef = useRef<HTMLVideoElement>(null);
+  const [isPlaying, setIsPlaying] = useState(false);
+  const [isMuted, setIsMuted] = useState(false);
+
+  useEffect(() => {
+    setIsPlaying(false);
+  }, [videoUrl]);
+
+  const handleToggleMute = () => {
+    const el = videoRef.current;
+    const nextMuted = !isMuted;
+    setIsMuted(nextMuted);
+    if (el) {
+      el.muted = nextMuted;
+      if (!nextMuted && el.volume === 0) {
+        el.volume = 1;
+      }
+    }
+  };
+
+  const handlePlayWithSound = () => {
+    const el = videoRef.current;
+    if (!el) return;
+    el.muted = isMuted;
+    if (!isMuted && el.volume === 0) {
+      el.volume = 1;
+    }
+    void el.play().catch(() => {
+      // Fallback: if a strict browser policy blocks unmuted playback, keep controls available
+      setIsPlaying(false);
+    });
+  };
 
   return (
     <div className="studio-card overflow-hidden">
@@ -56,17 +89,39 @@ export function PlatformPreviewCard({
 
       <div className="p-4 flex flex-col items-center">
         {/* 9:16 Vertical Phone Frame */}
-        <div className="relative aspect-[9/16] w-full max-w-[218px] overflow-hidden rounded-[22px] border border-border-strong bg-neutral-950 shadow-soft">
+        <div className="relative aspect-[9/16] w-full max-w-[238px] overflow-hidden rounded-[22px] border border-border-strong bg-neutral-950 shadow-soft">
           {videoUrl ? (
-            <video
-              src={videoUrl}
-              poster={coverPreviewUrl ?? undefined}
-              className="h-full w-full object-cover"
-              muted
-              loop
-              playsInline
-              controls
-            />
+            <>
+              <video
+                ref={videoRef}
+                src={videoUrl}
+                poster={coverPreviewUrl ?? undefined}
+                className="h-full w-full object-cover"
+                muted={isMuted}
+                loop
+                playsInline
+                controls
+                onPlay={() => setIsPlaying(true)}
+                onPause={() => setIsPlaying(false)}
+                onEnded={() => setIsPlaying(false)}
+                onVolumeChange={(e) => {
+                  const el = e.currentTarget;
+                  setIsMuted(el.muted || el.volume === 0);
+                }}
+              />
+              {!isPlaying && (
+                <button
+                  type="button"
+                  onClick={handlePlayWithSound}
+                  className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25"
+                  aria-label="Play video preview with sound"
+                >
+                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-sm border border-white/20 shadow-lg">
+                    <Play className="h-5 w-5 fill-current ml-0.5" />
+                  </span>
+                </button>
+              )}
+            </>
           ) : coverPreviewUrl ? (
             <img src={coverPreviewUrl} alt="Preview cover" className="h-full w-full object-cover" />
           ) : (
@@ -82,12 +137,24 @@ export function PlatformPreviewCard({
               <PlatformIcon platform={activePlatform} className="h-3.5 w-3.5" />
               <span>{activePlatform === "youtube" ? "Shorts" : activePlatform === "tiktok" ? "Draft Inbox" : "Reels"}</span>
             </div>
-            <Volume2 className="h-3.5 w-3.5 text-white/75" />
+            {videoUrl ? (
+              <button
+                type="button"
+                onClick={handleToggleMute}
+                className="pointer-events-auto flex h-7 w-7 items-center justify-center rounded-full bg-black/50 text-white/90 hover:bg-black/75 border border-white/15 backdrop-blur-sm transition-colors"
+                aria-label={isMuted ? "Unmute preview" : "Mute preview"}
+                title={isMuted ? "Unmute sound" : "Mute sound"}
+              >
+                {isMuted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+              </button>
+            ) : (
+              <Volume2 className="h-3.5 w-3.5 text-white/75" />
+            )}
           </div>
 
           {/* Right action rail mockup */}
           {!isTikTokDraft && (
-            <div className="pointer-events-none absolute bottom-16 right-2.5 flex flex-col items-center gap-3 text-white/90">
+            <div className={`pointer-events-none absolute right-2.5 flex flex-col items-center gap-3 text-white/90 ${videoUrl ? "bottom-24" : "bottom-16"}`}>
               <Heart className="h-5 w-5 drop-shadow" />
               <MessageCircle className="h-5 w-5 drop-shadow" />
               <Share2 className="h-5 w-5 drop-shadow" />
@@ -95,8 +162,12 @@ export function PlatformPreviewCard({
             </div>
           )}
 
-          {/* Bottom overlay text */}
-          <div className="pointer-events-none absolute inset-x-0 bottom-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3 pb-3.5 pt-10 text-white">
+          {/* Bottom overlay text (lifted above native video controls when video is loaded) */}
+          <div
+            className={`pointer-events-none absolute inset-x-0 bg-gradient-to-t from-black/85 via-black/45 to-transparent px-3 pt-10 text-white ${
+              videoUrl ? "bottom-11 pb-2.5" : "bottom-0 pb-3.5"
+            }`}
+          >
             {isTikTokDraft ? (
               <div className="flex items-start gap-2 rounded-lg bg-black/55 p-2 backdrop-blur-sm border border-white/10">
                 <Inbox className="h-4 w-4 shrink-0 text-sky-400 mt-0.5" />
@@ -132,7 +203,7 @@ export function PlatformPreviewCard({
         </div>
 
         <p className="mt-3 text-[11px] text-ink-muted text-center">
-          Approximate {PLATFORM_LABELS[activePlatform]} layout — review exact API payload before publishing.
+          Approximate {PLATFORM_LABELS[activePlatform]} layout — tap play to preview with sound.
         </p>
       </div>
     </div>
