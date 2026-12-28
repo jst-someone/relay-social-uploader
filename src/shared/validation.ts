@@ -21,8 +21,10 @@ export const SAFE_COMMON_FORMAT = {
   maxSizeBytes: 300 * 1024 * 1024 // 300 MB
 };
 
+const HASHTAG_REGEX = /#[\p{L}\p{M}\p{N}_]+/gu;
+
 export function extractHashtags(text: string): string[] {
-  const matches = text.match(/#[A-Za-z0-9_]+/g) ?? [];
+  const matches = text.match(HASHTAG_REGEX) ?? [];
   return Array.from(new Set(matches.map((tag) => tag.toLowerCase())));
 }
 
@@ -31,7 +33,7 @@ export function normalizeHashtags(tags: string[]): string[] {
     .flatMap((t) => t.split(/[\s,]+/))
     .map((t) => t.trim())
     .filter(Boolean)
-    .map((t) => (t.startsWith("#") ? t : `#${t}`).replace(/[^#A-Za-z0-9_]/g, ""))
+    .map((t) => (t.startsWith("#") ? t : `#${t}`).replace(/[^\p{L}\p{M}\p{N}_#]/gu, ""))
     .filter((t) => t.length > 1);
   return Array.from(new Set(cleaned));
 }
@@ -55,7 +57,7 @@ export interface PlatformCaptionResult {
 }
 
 function extractHashtagsOrdered(text: string): string[] {
-  const matches = text.match(/#[A-Za-z0-9_]+/g) ?? [];
+  const matches = text.match(HASHTAG_REGEX) ?? [];
   const seen = new Set<string>();
   const ordered: string[] = [];
   for (const tag of matches) {
@@ -68,21 +70,16 @@ function extractHashtagsOrdered(text: string): string[] {
 }
 
 function stripExcessInlineHashtags(text: string, keepLower: Set<string>): string {
-  const seenKept = new Set<string>();
-  return text
-    .replace(/#[A-Za-z0-9_]+/g, (tag) => {
-      const lower = tag.toLowerCase();
-      if (keepLower.has(lower) && !seenKept.has(lower)) {
-        seenKept.add(lower);
-        return tag;
-      }
-      return "";
-    })
-    .replace(/[ \t]{2,}/g, " ")
-    .replace(/[ \t]+(\r?\n)/g, "$1")
-    .replace(/(\r?\n)[ \t]+/g, "$1")
-    .replace(/\n{3,}/g, "\n\n")
-    .trim();
+  // Only collapse horizontal spaces immediately around a REMOVED tag; keep unrelated blank lines/spaces and duplicate kept tags
+  let removedAny = false;
+  const out = text.replace(/[ \t]*(#[\p{L}\p{M}\p{N}_]+)[ \t]*/gu, (full, tag: string) => {
+    if (keepLower.has(tag.toLowerCase())) return full;
+    removedAny = true;
+    const hadLeading = /^[ \t]/.test(full);
+    const hadTrailing = /[ \t]$/.test(full);
+    return hadLeading && hadTrailing ? " " : "";
+  });
+  return removedAny ? out.replace(/[ \t]+(\r?\n)/g, "$1").trim() : text.trim();
 }
 
 export function composeCaptionWithHashtags(caption: string, hashtags: string[]): string {
@@ -97,16 +94,16 @@ export function composeCaptionWithHashtags(caption: string, hashtags: string[]):
  * Composes a platform-specific caption by keeping the FIRST hashtags (owner
  * orders by importance) and trimming trailing excess tags to the platform's
  * safe cap while preserving caption prose.
- * - Instagram: first 5 (unless explicit override, which preserves manual text up to 30 API limit)
+ * - Instagram: first 5 (unless explicit override, which merges separate hashtags up to 30 API limit)
  * - Facebook: keep all
- * - YouTube description: at most 15
+ * - YouTube description: at most 15 (14 when reserving room for auto #Shorts)
  * - TikTok: keep all that fit within the 2200-char caption limit
  */
 export function composePlatformCaption(
   caption: string,
   hashtags: string[],
   platform: Platform,
-  options?: { isExplicitOverride?: boolean }
+  options?: { isExplicitOverride?: boolean; maxHashtagsOverride?: number }
 ): PlatformCaptionResult {
   const base = caption.trim();
   const inlineTags = extractHashtagsOrdered(base);
@@ -115,17 +112,29 @@ export function composePlatformCaption(
   const allOrdered = [...inlineTags, ...extraTags];
 
   if (platform === "instagram" && options?.isExplicitOverride) {
+    // Merge separate hashtags up to Instagram's 30 API hard limit instead of silently discarding them
+    const room = Math.max(0, PLATFORM_HASHTAG_LIMITS.instagramOverrideHard - inlineTags.length);
+    const mergedExtra = extraTags.slice(0, room);
+    const finalCaption =
+      mergedExtra.length > 0
+        ? base
+          ? `${base}\n\n${mergedExtra.join(" ")}`
+          : mergedExtra.join(" ")
+        : base;
+    const keptTags = [...inlineTags, ...mergedExtra];
+    const keptLower = new Set(keptTags.map((t) => t.toLowerCase()));
+    const droppedTags = allOrdered.filter((t) => !keptLower.has(t.toLowerCase()));
     return {
-      caption: base,
-      totalHashtags: inlineTags.length,
-      usedHashtags: inlineTags.length,
-      droppedHashtags: 0,
-      droppedTags: [],
-      keptTags: inlineTags
+      caption: finalCaption,
+      totalHashtags: allOrdered.length,
+      usedHashtags: keptTags.length,
+      droppedHashtags: droppedTags.length,
+      droppedTags,
+      keptTags
     };
   }
 
-  const maxTags = PLATFORM_HASHTAG_LIMITS[platform];
+  const maxTags = options?.maxHashtagsOverride ?? PLATFORM_HASHTAG_LIMITS[platform];
   const keptByCount = Number.isFinite(maxTags) ? allOrdered.slice(0, maxTags) : allOrdered;
   const keptLower = new Set(keptByCount.map((t) => t.toLowerCase()));
 
@@ -179,13 +188,14 @@ export function formatHashtagTrimNote(platform: Platform, info: PlatformCaptionR
 
 /**
  * Ensures `#Shorts` is present in a YouTube description when publishing in
- * Shorts mode (default) without exceeding the 5,000-byte YouTube description cap.
+ * Shorts mode without exceeding 15 hashtags or the 5,000-byte YouTube description cap.
  */
 export function ensureYouTubeShortHashtag(description: string): string {
   const base = description.trim();
   if (/#shorts?\b/i.test(base)) return base;
-  const candidate = base ? `${base}\n\n#Shorts` : "#Shorts";
-  return utf8ByteLength(candidate) <= 5000 ? candidate : base;
+  const trimmed = composePlatformCaption(base, [], "youtube", { maxHashtagsOverride: 14 });
+  const candidate = trimmed.caption ? `${trimmed.caption}\n\n#Shorts` : "#Shorts";
+  return utf8ByteLength(candidate) <= 5000 ? candidate : trimmed.caption;
 }
 
 export function utf8ByteLength(str: string): number {
@@ -380,6 +390,13 @@ export function validateInstagramUsername(raw: string): {
       error: `Instagram username "@${normalized}" may only contain letters, numbers, dots, and underscores.`
     };
   }
+  if (normalized.startsWith(".") || normalized.endsWith(".") || normalized.includes("..")) {
+    return {
+      valid: false,
+      normalized,
+      error: `Instagram username "@${normalized}" cannot start or end with a dot or contain consecutive dots.`
+    };
+  }
   return { valid: true, normalized };
 }
 
@@ -389,7 +406,7 @@ export function extractInstagramMentions(text: string): string[] {
   const regex = /(?:^|[\s([{"'])@([^\s@,;!?()[\]{}"']+)/g;
   let match: RegExpExecArray | null;
   while ((match = regex.exec(text)) !== null) {
-    const cleaned = match[1].replace(/[.:;!?]+$/, "");
+    const cleaned = match[1].replace(/[:;!?]+$/, "");
     if (!cleaned) continue;
     const key = cleaned.toLowerCase();
     if (seen.has(key)) continue;
@@ -615,6 +632,15 @@ export function formatProviderFailureReason(
   const baseCode = code.split("/")[0];
   const subCode = code.includes("/") ? code.split("/")[1] : "";
   const msg = (errorMessage ?? "").toLowerCase();
+
+  // Always check needs_check FIRST so uncertain posts never instruct blind retry/repost
+  if (status === "needs_check") {
+    return {
+      category: "needs_check",
+      summary:
+        "Status could not be confirmed — this post may already be live. Check the platform directly and mark it resolved before retrying."
+    };
+  }
 
   // Token expired / revoked
   if (

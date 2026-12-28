@@ -185,12 +185,33 @@ export function ComposePage({
       .catch(() => undefined);
   }, []);
 
-  // Pre-select all connected, non-expired accounts once on first load
+  const seenAccountIdsRef = useRef<Set<string>>(new Set());
+
+  // Pre-select all connected, non-expired accounts by default; auto-select newly linked
+  // accounts and deselect disconnected/expired ones without overriding manual toggles.
   useEffect(() => {
-    if (accounts.length > 0 && !didAutoSelectRef.current) {
+    const selectableSet = new Set(accounts.filter(isAccountSelectable).map((a) => a.id));
+    if (!didAutoSelectRef.current && accounts.length > 0) {
       didAutoSelectRef.current = true;
-      setSelectedAccountIds(accounts.filter(isAccountSelectable).map((a) => a.id));
+      seenAccountIdsRef.current = new Set(accounts.map((a) => a.id));
+      setSelectedAccountIds(Array.from(selectableSet));
+      return;
     }
+    if (accounts.length === 0) {
+      setSelectedAccountIds([]);
+      return;
+    }
+    const newlyAddedSelectable = accounts
+      .filter((a) => !seenAccountIdsRef.current.has(a.id) && selectableSet.has(a.id))
+      .map((a) => a.id);
+    for (const a of accounts) seenAccountIdsRef.current.add(a.id);
+
+    setSelectedAccountIds((prev) => {
+      const kept = prev.filter((id) => selectableSet.has(id));
+      const merged = Array.from(new Set([...kept, ...newlyAddedSelectable]));
+      if (merged.length === prev.length && merged.every((id, i) => id === prev[i])) return prev;
+      return merged;
+    });
   }, [accounts]);
 
   const selectableAccountIds = useMemo(
@@ -231,7 +252,17 @@ export function ComposePage({
       .then((res) => {
         const v = res.video;
         if (v.uploadStatus !== "uploaded") {
-          notify(`"${v.title || v.originalFilename}" has not finished uploading to Backblaze B2 and cannot be published.`, "error");
+          // Clear any previously loaded ready video so the user cannot accidentally publish the wrong one
+          setUpload(INITIAL_UPLOAD);
+          setProbe(null);
+          setProbeError(null);
+          setValidation(null);
+          setLocalVideoUrl(null);
+          setCoverPreviewUrl(null);
+          setCoverKey(null);
+          setPublishResults(null);
+          setAiAccountOverrides({});
+          notify(`"${v.title || v.originalFilename}" is not ready to publish (${v.uploadStatus}).`, "error");
           return;
         }
         setUpload({
@@ -545,11 +576,15 @@ export function ComposePage({
     return map[ext] ?? null;
   };
 
+  const probeGenRef = useRef(0);
+
   const inspectLocalVideo = (file: File, objectUrl: string, mimeType: string) => {
+    const gen = ++probeGenRef.current;
     const vid = document.createElement("video");
     vid.preload = "metadata";
     vid.src = objectUrl;
     vid.onloadedmetadata = () => {
+      if (probeGenRef.current !== gen) return;
       const localProbe: VideoProbeInfo = {
         durationSec: Number.isFinite(vid.duration) ? Number(vid.duration.toFixed(2)) : null,
         width: vid.videoWidth || null,

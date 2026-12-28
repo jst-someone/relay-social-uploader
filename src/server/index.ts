@@ -19,7 +19,7 @@ import { oauthRouter } from "./routes/oauth.js";
 import { uploadsRouter } from "./routes/uploads.js";
 import { videosRouter } from "./routes/videos.js";
 import { postsRouter } from "./routes/posts.js";
-import { internalRouter, waitForInternalTicksIdle } from "./routes/internal.js";
+import { internalRouter, setInProcessTimerCount, waitForInternalTicksIdle } from "./routes/internal.js";
 import { calendarRouter } from "./routes/calendar.js";
 import { aiRouter } from "./routes/ai.js";
 import { libraryRouter } from "./routes/library.js";
@@ -89,6 +89,9 @@ async function main() {
     if (state === "ready") {
       next();
       return;
+    }
+    if (state === "starting") {
+      res.setHeader("Retry-After", "5");
     }
     res.status(503).json({
       error:
@@ -222,6 +225,7 @@ async function main() {
       setInterval(() => trackBg(refreshExpiringInstagramTokens), 12 * 60 * 60 * 1000),
       setInterval(() => trackBg(collectDailyAnalytics), 24 * 60 * 60 * 1000)
     ];
+    setInProcessTimerCount(timers.length);
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     setReadinessState("failed", msg);

@@ -55,6 +55,12 @@ async function recordCronTickTimestamp(): Promise<string> {
   return nowIso;
 }
 
+let inProcessTimerCount = 0;
+
+export function setInProcessTimerCount(count: number): void {
+  inProcessTimerCount = count;
+}
+
 internalRouter.post("/tick", async (req, res) => {
   const provided = req.header("x-cron-secret") || "";
   if (!config.cronSecret || !timingSafeEqualStr(provided, config.cronSecret)) {
@@ -62,14 +68,20 @@ internalRouter.post("/tick", async (req, res) => {
     return;
   }
 
-  const lastCronTickAt = await recordCronTickTimestamp();
+  const attemptIso = new Date().toISOString();
+  await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
   const forceCleanup = req.query.cleanup === "1";
   const collectAnalytics = req.query.analytics === "1";
 
   const runPromise = (async () => {
     const tickStartMs = Date.now();
-    const tokensRefreshed = await refreshExpiringInstagramTokens().catch(() => 0);
+    let hadError = false;
+    const tokensRefreshed = await refreshExpiringInstagramTokens().catch(() => {
+      hadError = true;
+      return 0;
+    });
     const automated = await runAutomationTick().catch((err) => {
+      hadError = true;
       console.warn("[internal] Automation tick error:", err instanceof Error ? err.message : err);
       return 0;
     });
@@ -79,6 +91,7 @@ internalRouter.post("/tick", async (req, res) => {
     let processed = 0;
     while (processed < CRON_MAX_JOBS_PER_TICK && Date.now() - tickStartMs < CRON_DRAIN_TIME_BUDGET_MS) {
       const didWork = await runJobTick().catch((err) => {
+        hadError = true;
         console.warn("[internal] Job tick error:", err instanceof Error ? err.message : err);
         return false;
       });
@@ -94,6 +107,7 @@ internalRouter.post("/tick", async (req, res) => {
     if (cleanupDue) {
       await patchSchedulerStatus({ lastCleanupAt: new Date().toISOString() });
       cleaned = await runR2Cleanup().catch((err) => {
+        hadError = true;
         console.warn("[internal] Cleanup error:", err instanceof Error ? err.message : err);
         return 0;
       });
@@ -101,12 +115,31 @@ internalRouter.post("/tick", async (req, res) => {
 
     const analyticsSaved = collectAnalytics
       ? await collectDailyAnalytics().catch((err) => {
+          hadError = true;
           console.warn("[internal] Analytics error:", err instanceof Error ? err.message : err);
           return 0;
         })
       : 0;
 
-    return { ok: true, lastCronTickAt, tokensRefreshed, automated, processed, cleaned, cleanupDue, analyticsSaved };
+    const completedAt = !hadError ? new Date().toISOString() : null;
+    if (completedAt) {
+      await patchSchedulerStatus({ lastCronTickAt: completedAt, lastTickOk: true, inProcessTimerCount });
+    } else {
+      await patchSchedulerStatus({ lastTickOk: false, inProcessTimerCount });
+    }
+
+    return {
+      ok: !hadError,
+      lastAttemptAt: attemptIso,
+      lastCronTickAt: completedAt ?? attemptIso,
+      inProcessTimerCount,
+      tokensRefreshed,
+      automated,
+      processed,
+      cleaned,
+      cleanupDue,
+      analyticsSaved
+    };
   })();
 
   activeInternalTicks.add(runPromise);
@@ -118,9 +151,9 @@ internalRouter.post("/tick", async (req, res) => {
   let timeoutHandle: NodeJS.Timeout | undefined;
   const raceResult = await Promise.race([
     runPromise,
-    new Promise<{ ok: true; inProgress: true; lastCronTickAt: string }>((resolve) => {
+    new Promise<{ ok: true; inProgress: true; lastAttemptAt: string; lastCronTickAt: string }>((resolve) => {
       timeoutHandle = setTimeout(
-        () => resolve({ ok: true, inProgress: true, lastCronTickAt }),
+        () => resolve({ ok: true, inProgress: true, lastAttemptAt: attemptIso, lastCronTickAt: attemptIso }),
         CRON_RESPONSE_WAIT_MS
       );
       timeoutHandle.unref?.();

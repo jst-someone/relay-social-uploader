@@ -24,15 +24,17 @@ const HEALTH_QUERY_TIMEOUT_MS = 2_000;
 let cachedAtMs = 0;
 let cachedHealthy = false;
 let inFlightCheck: Promise<boolean> | null = null;
+let inFlightGen = 0;
 
 async function checkDbHealthy(): Promise<boolean> {
   if (inFlightCheck) return inFlightCheck;
+  const myGen = ++inFlightGen;
   const dbPromise = getPool().query({
     text: "SELECT 1",
     query_timeout: HEALTH_QUERY_TIMEOUT_MS
   } as unknown as string);
 
-  inFlightCheck = (async () => {
+  const run = (async () => {
     let timer: NodeJS.Timeout | undefined;
     try {
       await Promise.race([
@@ -42,36 +44,40 @@ async function checkDbHealthy(): Promise<boolean> {
           timer.unref?.();
         })
       ]);
-      cachedAtMs = Date.now();
-      cachedHealthy = true;
+      if (inFlightGen === myGen) {
+        cachedAtMs = Date.now();
+        cachedHealthy = true;
+      }
       return true;
     } catch {
-      cachedAtMs = Date.now();
-      cachedHealthy = false;
+      if (inFlightGen === myGen) {
+        cachedAtMs = Date.now();
+        cachedHealthy = false;
+      }
       return false;
     } finally {
       if (timer) clearTimeout(timer);
     }
   })();
 
-  // Keep inFlightCheck active until the underlying query settles (or 3x timeout safety reset
-  // so a permanently stalled pool wait cannot freeze /healthz as false forever).
+  inFlightCheck = run;
   const safetyTimer = setTimeout(() => {
-    inFlightCheck = null;
+    if (inFlightGen === myGen) inFlightCheck = null;
   }, HEALTH_QUERY_TIMEOUT_MS * 3);
   safetyTimer.unref?.();
   void dbPromise
     .finally(() => {
       clearTimeout(safetyTimer);
-      inFlightCheck = null;
+      if (inFlightGen === myGen) inFlightCheck = null;
     })
     .catch(() => undefined);
 
-  return inFlightCheck;
+  return run;
 }
 
 healthRouter.get("/healthz", async (_req, res) => {
   if (readinessState === "starting") {
+    res.setHeader("Retry-After", "5");
     res.status(503).json({
       ok: false,
       status: "starting",
@@ -85,7 +91,7 @@ healthRouter.get("/healthz", async (_req, res) => {
       ok: false,
       status: "failed",
       db: "error",
-      error: startupError ?? "Startup failed.",
+      error: "Startup failed. Check server logs.",
       uptimeSec: Math.round(process.uptime())
     });
     return;

@@ -133,6 +133,7 @@ export async function fetchInstagramAccounts(
   const accountsById = new Map<string, InstagramAccountRecord>();
   let assignedError: string | null = null;
   let debugError: string | null = null;
+  let debugTransient = false;
   let publishScopeVerified = false;
   let sawGrantedScopes = false;
 
@@ -199,17 +200,27 @@ export async function fetchInstagramAccounts(
   if (config.facebook.appId && config.facebook.appSecret) {
     const debugUrl = new URL(`${graphBase()}/debug_token`);
     debugUrl.searchParams.set("input_token", accessToken);
-    const { res: dbgRes, text: dbgText } = await fetchTextWithTimeout(
-      debugUrl.toString(),
-      {
-        headers: {
-          Authorization: `Bearer ${config.facebook.appId}|${config.facebook.appSecret}`
-        }
-      },
-      TOKEN_TIMEOUT_MS,
-      fetchFn
-    );
-    if (dbgRes.ok) {
+    let dbgRes: Response | null = null;
+    let dbgText = "";
+    try {
+      const result = await fetchTextWithTimeout(
+        debugUrl.toString(),
+        {
+          headers: {
+            Authorization: `Bearer ${config.facebook.appId}|${config.facebook.appSecret}`
+          }
+        },
+        TOKEN_TIMEOUT_MS,
+        fetchFn
+      );
+      dbgRes = result.res;
+      dbgText = result.text;
+    } catch (err) {
+      if (err instanceof ProviderError && err.needsReconnect) throw err;
+      debugError = `debug_token request failed: ${err instanceof Error ? err.message : String(err)}`;
+      debugTransient = true;
+    }
+    if (dbgRes && dbgRes.ok) {
       const dbg = safeJsonParse<{
         data?: {
           is_valid?: boolean;
@@ -266,8 +277,11 @@ export async function fetchInstagramAccounts(
           }
         }
       }
-    } else {
+    } else if (dbgRes) {
       debugError = `debug_token HTTP ${dbgRes.status}`;
+      if (dbgRes.status === 429 || dbgRes.status >= 500) {
+        debugTransient = true;
+      }
     }
   }
 
@@ -280,12 +294,17 @@ export async function fetchInstagramAccounts(
 
   if (accountsById.size > 0 && config.facebook.appId && config.facebook.appSecret) {
     if (debugError || !sawGrantedScopes) {
-      throw new ProviderError({
-        code: "IG_SCOPE_VERIFY_FAILED",
-        message: `Could not verify instagram_content_publish permission (${debugError || "Meta debug_token returned no granted scopes"}). Check Meta app configuration and reconnect.`
-      });
-    }
-    if (!publishScopeVerified) {
+      if (debugTransient) {
+        console.warn(
+          `[instagram] Transient debug_token failure (${debugError}); allowing discovered account(s) to proceed with warning.`
+        );
+      } else {
+        throw new ProviderError({
+          code: "IG_SCOPE_VERIFY_FAILED",
+          message: `Could not verify instagram_content_publish permission (${debugError || "Meta debug_token returned no granted scopes"}). Check Meta app configuration and reconnect.`
+        });
+      }
+    } else if (!publishScopeVerified) {
       throw new ProviderError({
         code: "IG_MISSING_PUBLISH_SCOPE",
         message:

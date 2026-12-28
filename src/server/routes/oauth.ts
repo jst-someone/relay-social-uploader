@@ -423,14 +423,23 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
   }
 
   const { withAdvisoryLock } = await import("../db.js");
-  const lockRes = await withAdvisoryLock(
+  const lockRes = await withAdvisoryLock<"ok" | "expired">(
     {
       name: `oauth-pending:${parsed.data.selectionId}`,
       key: { kind: "text", value: `pending:${parsed.data.selectionId}` },
       mode: "xact",
       tryOnly: true
     },
-    async () => {
+    async (client) => {
+      const del = await client.query<{ id: string }>(
+        `DELETE FROM pending_fb_selections
+         WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
+         RETURNING id`,
+        [parsed.data.selectionId, req.session!.idHash]
+      );
+      if (del.rowCount === 0) {
+        return "expired";
+      }
       await upsertAccount({
         platform: "facebook",
         platformAccountId: chosen.id,
@@ -443,17 +452,15 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
         refreshExpiresAt: null,
         scopes: FACEBOOK_SCOPES.join(",")
       });
-
-      await query(
-        `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
-        [parsed.data.selectionId, req.session!.idHash]
-      ).catch((err) => {
-        console.warn(`[oauth] Failed to delete pending FB selection ${parsed.data.selectionId}:`, err instanceof Error ? err.message : err);
-      });
+      return "ok";
     }
   );
   if (!lockRes.acquired) {
     res.status(409).json({ error: "Page selection is already being processed." });
+    return;
+  }
+  if (lockRes.value === "expired") {
+    res.status(409).json({ error: "This Facebook Page selection was already used or expired." });
     return;
   }
   res.json({ ok: true });
@@ -541,14 +548,23 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
   }
 
   const { withAdvisoryLock } = await import("../db.js");
-  const lockRes = await withAdvisoryLock(
+  const lockRes = await withAdvisoryLock<"ok" | "expired">(
     {
       name: `oauth-pending:${parsed.data.selectionId}`,
       key: { kind: "text", value: `pending:${parsed.data.selectionId}` },
       mode: "xact",
       tryOnly: true
     },
-    async () => {
+    async (client) => {
+      const del = await client.query<{ id: string }>(
+        `DELETE FROM pending_fb_selections
+         WHERE id = $1 AND session_id_hash = $2 AND expires_at > NOW()
+         RETURNING id`,
+        [parsed.data.selectionId, req.session!.idHash]
+      );
+      if (del.rowCount === 0) {
+        return "expired";
+      }
       await upsertAccount({
         platform: "instagram",
         platformAccountId: chosen.id,
@@ -561,17 +577,15 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
         refreshExpiresAt: null,
         scopes: INSTAGRAM_SCOPES.join(",")
       });
-
-      await query(
-        `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
-        [parsed.data.selectionId, req.session!.idHash]
-      ).catch((err) => {
-        console.warn(`[oauth] Failed to delete pending IG selection ${parsed.data.selectionId}:`, err instanceof Error ? err.message : err);
-      });
+      return "ok";
     }
   );
   if (!lockRes.acquired) {
     res.status(409).json({ error: "Account selection is already being processed." });
+    return;
+  }
+  if (lockRes.value === "expired") {
+    res.status(409).json({ error: "This Instagram account selection was already used or expired." });
     return;
   }
   res.json({ ok: true });

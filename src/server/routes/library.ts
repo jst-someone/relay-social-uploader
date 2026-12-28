@@ -20,7 +20,7 @@ libraryRouter.get("/folders", async (_req, res) => {
   }>(
     `SELECT f.*, COUNT(v.id)::text AS video_count
      FROM folders f
-     LEFT JOIN videos v ON v.folder_id = f.id AND v.upload_status = 'uploaded'
+     LEFT JOIN videos v ON v.folder_id = f.id AND v.r2_deleted_at IS NULL AND v.upload_status NOT IN ('deleted')
      GROUP BY f.id
      ORDER BY f.name ASC`
   );
@@ -90,9 +90,9 @@ libraryRouter.get("/storage", async (_req, res) => {
     kept_bytes: string;
   }>(
     `SELECT
-       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status = 'uploaded' THEN size_bytes ELSE 0 END), 0)::text AS total_bytes,
-       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status = 'uploaded' THEN 1 END)::text AS video_count,
-       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status = 'uploaded' AND keep = TRUE THEN size_bytes ELSE 0 END), 0)::text AS kept_bytes
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status NOT IN ('deleted') THEN size_bytes ELSE 0 END), 0)::text AS total_bytes,
+       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status NOT IN ('deleted') THEN 1 END)::text AS video_count,
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status NOT IN ('deleted') AND keep = TRUE THEN size_bytes ELSE 0 END), 0)::text AS kept_bytes
      FROM videos`
   );
   const settingsRes = await query<{ value_json: { r2BudgetGb?: number; autoCleanupEnabled?: boolean; autoCleanupDays?: number } }>(

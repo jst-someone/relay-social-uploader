@@ -185,16 +185,16 @@ export function PlatformPreviewCard({
                 }}
               />
               {!isPlaying && (
-                <button
-                  type="button"
-                  onClick={handlePlayWithSound}
-                  className="absolute inset-0 flex items-center justify-center bg-black/15 transition-colors hover:bg-black/25"
-                  aria-label="Play video preview with sound"
-                >
-                  <span className="flex h-12 w-12 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-sm border border-white/20 shadow-lg">
+                <div className="pointer-events-none absolute inset-0 bottom-12 flex items-center justify-center bg-black/15">
+                  <button
+                    type="button"
+                    onClick={handlePlayWithSound}
+                    className="pointer-events-auto flex h-12 w-12 items-center justify-center rounded-full bg-black/65 text-white backdrop-blur-sm border border-white/20 shadow-lg hover:bg-black/80 transition-colors"
+                    aria-label="Play video preview with sound"
+                  >
                     <Play className="h-5 w-5 fill-current ml-0.5" />
-                  </span>
-                </button>
+                  </button>
+                </div>
               )}
             </>
           ) : coverPreviewUrl ? (

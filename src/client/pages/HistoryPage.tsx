@@ -266,8 +266,16 @@ export function HistoryPage({
                     )}
                   </div>
                   {(() => {
-                    const failing = video.posts.find(
-                      (p) => (p.status === "failed" || p.status === "needs_check") && (p.errorCode || p.errorMessage)
+                    const latestByAccount = new Map<string, (typeof video.posts)[number]>();
+                    for (const p of video.posts) {
+                      const key = p.socialAccountId || p.platform;
+                      const prev = latestByAccount.get(key);
+                      const pTs = Date.parse(p.publishedAt || p.createdAt || "") || 0;
+                      const prevTs = prev ? Date.parse(prev.publishedAt || prev.createdAt || "") || 0 : -1;
+                      if (!prev || pTs >= prevTs) latestByAccount.set(key, p);
+                    }
+                    const failing = Array.from(latestByAccount.values()).find(
+                      (p) => (p.status === "failed" || p.status === "needs_check") && (p.errorCode || p.errorMessage || p.status === "needs_check")
                     );
                     if (!failing) return null;
                     const reason = formatProviderFailureReason(failing.errorCode, failing.errorMessage, failing.status);
@@ -277,7 +285,7 @@ export function HistoryPage({
                       username: failing.accountUsername
                     });
                     return (
-                      <p className="text-[11px] text-rose-400/95 truncate">
+                      <p className="text-[11px] text-rose-400/95 break-words">
                         {PLATFORM_LABELS[failing.platform]} · {failingLabel}: {reason.summary}
                       </p>
                     );

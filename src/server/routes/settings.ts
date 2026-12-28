@@ -185,27 +185,52 @@ settingsRouter.post("/restore", async (req, res) => {
     skippedAutomationRules: 0
   };
 
+  const warnings: string[] = [];
+
   await withTransaction(async (client) => {
     if (payload.settings && typeof payload.settings === "object" && !Array.isArray(payload.settings)) {
-      const parsedSettings = patchSchema.safeParse(payload.settings);
-      if (parsedSettings.success) {
-        const curRes = await client.query<{ value_json: Partial<AppSettingsDTO> }>(
-          `SELECT value_json FROM app_settings WHERE key = 'general' FOR UPDATE`
-        );
-        const merged = { ...DEFAULT_SETTINGS, ...(curRes.rows[0]?.value_json ?? {}), ...parsedSettings.data };
-        if (!isValidTimeZone(merged.timezone)) {
-          merged.timezone = curRes.rows[0]?.value_json?.timezone || DEFAULT_SETTINGS.timezone;
+      const raw = payload.settings as Record<string, unknown>;
+      const next: AppSettingsDTO = { ...DEFAULT_SETTINGS };
+      if (raw.timezone !== undefined) {
+        const tzCheck = patchSchema.shape.timezone.safeParse(raw.timezone);
+        if (tzCheck.success && tzCheck.data && isValidTimeZone(tzCheck.data)) {
+          next.timezone = tzCheck.data;
+        } else {
+          warnings.push(`Ignored invalid settings.timezone "${String(raw.timezone)}"; used default.`);
         }
-        await client.query(
-          `INSERT INTO app_settings (key, value_json, updated_at)
-           VALUES ('general', $1::jsonb, NOW())
-           ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
-          [JSON.stringify(merged)]
-        );
-        restored.settings = true;
-      } else {
-        restored.settings = false;
       }
+      if (raw.r2BudgetGb !== undefined) {
+        const check = patchSchema.shape.r2BudgetGb.safeParse(raw.r2BudgetGb);
+        if (check.success && check.data !== undefined) next.r2BudgetGb = check.data;
+        else warnings.push(`Ignored invalid settings.r2BudgetGb; used default.`);
+      }
+      if (raw.autoCleanupEnabled !== undefined) {
+        const check = patchSchema.shape.autoCleanupEnabled.safeParse(raw.autoCleanupEnabled);
+        if (check.success && check.data !== undefined) next.autoCleanupEnabled = check.data;
+        else warnings.push(`Ignored invalid settings.autoCleanupEnabled; used default.`);
+      }
+      if (raw.autoCleanupDays !== undefined) {
+        const check = patchSchema.shape.autoCleanupDays.safeParse(raw.autoCleanupDays);
+        if (check.success && check.data !== undefined) next.autoCleanupDays = check.data;
+        else warnings.push(`Ignored invalid settings.autoCleanupDays; used default.`);
+      }
+      if (raw.automationGlobalPaused !== undefined) {
+        const check = patchSchema.shape.automationGlobalPaused.safeParse(raw.automationGlobalPaused);
+        if (check.success && check.data !== undefined) next.automationGlobalPaused = check.data;
+        else warnings.push(`Ignored invalid settings.automationGlobalPaused; used default.`);
+      }
+      if (raw.browserNotificationsEnabled !== undefined) {
+        const check = patchSchema.shape.browserNotificationsEnabled.safeParse(raw.browserNotificationsEnabled);
+        if (check.success && check.data !== undefined) next.browserNotificationsEnabled = check.data;
+        else warnings.push(`Ignored invalid settings.browserNotificationsEnabled; used default.`);
+      }
+      await client.query(
+        `INSERT INTO app_settings (key, value_json, updated_at)
+         VALUES ('general', $1::jsonb, NOW())
+         ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+        [JSON.stringify(next)]
+      );
+      restored.settings = true;
     }
     for (const f of payload.folders ?? []) {
       if (!f || typeof f.name !== "string" || !f.name.trim()) continue;
@@ -306,8 +331,8 @@ settingsRouter.post("/restore", async (req, res) => {
   });
 
   const noteParts: string[] = [];
-  if (payload.settings && typeof payload.settings === "object" && !Array.isArray(payload.settings) && !restored.settings) {
-    noteParts.push("Backup settings failed validation and were ignored (your current settings were preserved).");
+  if (warnings.length > 0) {
+    noteParts.push(...warnings);
   }
   if (restored.automationRules > 0) {
     noteParts.push(`${restored.automationRules} automation rule(s) restored paused — attach connected accounts in Automation to enable them.`);
@@ -316,7 +341,7 @@ settingsRouter.post("/restore", async (req, res) => {
     noteParts.push(`${restored.skippedAutomationRules} legacy/unmatched automation rule(s) skipped (missing folder name).`);
   }
 
-  res.json({ ok: true, restored, note: noteParts.length > 0 ? noteParts.join(" ") : undefined });
+  res.json({ ok: true, restored, warnings, note: noteParts.length > 0 ? noteParts.join(" ") : undefined });
 });
 
 // Re-encrypt stored OAuth tokens into v2 (AAD-bound to platform:platform_account_id) with active TOKEN_ENC_KEY

@@ -37,19 +37,27 @@ function summarizeVideoPosts(posts: PlatformPostDTO[]): SummarizedPost[] {
   const byTarget = new Map<string, SummarizedPost>();
   for (const post of posts) {
     const key = post.socialAccountId || post.platform;
-    const postTs = Date.parse(post.updatedAt || post.createdAt || "") || 0;
+    const postTs = Date.parse(post.publishedAt || post.createdAt || "") || 0;
     const existing = byTarget.get(key);
     if (!existing) {
       byTarget.set(key, { key, latest: post, count: 1 });
     } else {
-      const existingTs = Date.parse(existing.latest.updatedAt || existing.latest.createdAt || "") || 0;
+      const existingTs = Date.parse(existing.latest.publishedAt || existing.latest.createdAt || "") || 0;
       existing.count += 1;
       if (postTs >= existingTs) {
         existing.latest = post;
       }
     }
   }
+  const severity = (status: PlatformPostDTO["status"]) => {
+    if (status === "needs_check" || status === "failed") return 0;
+    if (status === "uploading" || status === "processing" || status === "queued" || status === "scheduled") return 1;
+    return 2;
+  };
   return Array.from(byTarget.values()).sort((a, b) => {
+    const sa = severity(a.latest.status);
+    const sb = severity(b.latest.status);
+    if (sa !== sb) return sa - sb;
     const ai = PLATFORM_ORDER.indexOf(a.latest.platform);
     const bi = PLATFORM_ORDER.indexOf(b.latest.platform);
     if (ai !== bi) return ai - bi;

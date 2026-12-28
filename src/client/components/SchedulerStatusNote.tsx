@@ -1,6 +1,7 @@
+import { useEffect, useState } from "react";
 import { AlertTriangle, Clock } from "lucide-react";
 
-export function formatRelativeAge(iso: string | null | undefined): {
+export function formatRelativeAge(iso: string | null | undefined, nowMs = Date.now()): {
   text: string;
   stale: boolean;
 } {
@@ -11,7 +12,7 @@ export function formatRelativeAge(iso: string | null | undefined): {
   if (!Number.isFinite(ms)) {
     return { text: "Scheduler last run unknown", stale: true };
   }
-  const diffSec = Math.max(0, Math.floor((Date.now() - ms) / 1000));
+  const diffSec = Math.max(0, Math.floor((nowMs - ms) / 1000));
   const stale = diffSec > 20 * 60; // >20 min indicates cron/Render sleep risk
   if (diffSec < 60) {
     return { text: `Scheduler last ran ${diffSec}s ago`, stale: false };
@@ -35,23 +36,28 @@ export function SchedulerStatusNote({
   lastCronTickAt?: string | null;
   compact?: boolean;
 }) {
-  const { text, stale } = formatRelativeAge(lastCronTickAt);
+  const [nowMs, setNowMs] = useState(() => Date.now());
+  useEffect(() => {
+    const id = setInterval(() => setNowMs(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
+
+  const { text, stale } = formatRelativeAge(lastCronTickAt, nowMs);
+  const absText = lastCronTickAt ? new Date(lastCronTickAt).toLocaleString() : null;
   return (
-    <p
-      className={`inline-flex items-center gap-1.5 ${
+    <div
+      className={`inline-flex flex-wrap items-center gap-x-1.5 gap-y-0.5 ${
         compact ? "text-[10px]" : "text-[11px]"
       } ${stale ? "text-amber-400" : "text-ink-muted"}`}
-      title={
-        lastCronTickAt
-          ? `Last /internal/tick: ${new Date(lastCronTickAt).toLocaleString()}`
-          : "Configure an external cron job to POST /internal/tick with x-cron-secret so scheduled posts run on time even if the server sleeps."
-      }
     >
       {stale ? <AlertTriangle className="h-3 w-3 shrink-0" /> : <Clock className="h-3 w-3 shrink-0" />}
-      <span>
-        {text}
-        {stale && !compact ? " · check cron if scheduling" : ""}
-      </span>
-    </p>
+      <span>{text}</span>
+      {absText && !compact && <span className="opacity-75">({absText})</span>}
+      {stale && (
+        <span className="opacity-90">
+          · POST <code className="font-mono">/internal/tick</code> with <code className="font-mono">x-cron-secret</code> every 10m
+        </span>
+      )}
+    </div>
   );
 }

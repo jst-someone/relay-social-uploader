@@ -268,20 +268,29 @@ function mergeCandidate(
     return;
   }
   const chosenToken = existing.accessToken || incoming.accessToken || null;
+  let mergedTasks: string[] | undefined;
+  if (Array.isArray(existing.tasks) || Array.isArray(incoming.tasks)) {
+    mergedTasks = Array.from(
+      new Set([...(existing.tasks ?? []), ...(incoming.tasks ?? [])])
+    );
+  }
   map.set(incoming.id, {
     id: existing.id,
     name: existing.name || incoming.name,
     accessToken: chosenToken,
     category: existing.category ?? incoming.category,
     pictureUrl: existing.pictureUrl ?? incoming.pictureUrl ?? null,
-    tasks: existing.tasks ?? incoming.tasks
+    tasks: mergedTasks
   });
 }
 
 function hasPublishTask(tasks?: string[]): boolean {
-  // If Meta omits tasks on a response, do not reject a Page that has a valid Page token
-  if (!Array.isArray(tasks) || tasks.length === 0) return true;
-  return tasks.includes("MANAGE") || tasks.includes("CREATE_CONTENT");
+  // If Meta explicitly returns an empty tasks array, the user cannot publish to this Page
+  if (Array.isArray(tasks)) {
+    return tasks.includes("MANAGE") || tasks.includes("CREATE_CONTENT");
+  }
+  // If Meta omits tasks completely, do not reject a Page that carries a valid Page token
+  return true;
 }
 
 export async function fetchFacebookPagesDetailed(

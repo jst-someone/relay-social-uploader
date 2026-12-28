@@ -448,7 +448,16 @@ function uploadChunkOnce(
     resetIdleTimer();
 
     xhr.upload.onprogress = (evt) => {
-      resetIdleTimer();
+      if (evt.lengthComputable && evt.loaded >= evt.total) {
+        // All bytes uploaded; give B2 extra time to commit and return ETag before aborting
+        if (idleTimer !== null) clearTimeout(idleTimer);
+        idleTimer = setTimeout(() => {
+          xhr.abort();
+          fail(new RetryableUploadError("Timed out waiting for Backblaze B2 confirmation response after uploading chunk."));
+        }, Math.max(idleTimeoutMs, 120_000));
+      } else {
+        resetIdleTimer();
+      }
       if (evt.lengthComputable) onProgress(evt.loaded);
     };
     xhr.onload = () => {
@@ -536,7 +545,7 @@ export async function uploadChunkWithProgress(
       options?.onRetry?.(attempt, maxAttempts, err.message);
       await sleepAbortable(delayMs, signal);
 
-      if (options?.refreshUrl) {
+      if (err.refreshUrl && options?.refreshUrl) {
         try {
           currentUrl = await options.refreshUrl();
         } catch {

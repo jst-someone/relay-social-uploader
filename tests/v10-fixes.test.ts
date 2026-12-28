@@ -32,7 +32,7 @@ test("tokens.ts fast path passes platform:platform_account_id AAD when decryptin
   assert.throws(() => decryptToken(enc, key));
 });
 
-test("fetchInstagramAccounts fails closed when debug_token errors or returns no scopes", async () => {
+test("fetchInstagramAccounts warns on transient debug_token 500 when accounts found, fails closed on definitive 403 or missing scopes", async () => {
   const prevFb = { ...config.facebook };
   const prevIg = { ...config.instagram };
   config.facebook.appId = "meta-app-123";
@@ -41,12 +41,27 @@ test("fetchInstagramAccounts fails closed when debug_token errors or returns no 
   config.instagram.configId = "1234567890123456";
   config.instagram.graphVersion = "v26.0";
   try {
+    // B14: transient 500 on debug_token warns instead of blocking when accounts were already returned
+    const accountsOn500 = await fetchInstagramAccounts("SUAT_DBG_500", async (input) => {
+      const url = String(input);
+      if (url.includes("/debug_token")) {
+        return new Response(JSON.stringify({ error: { message: "down" } }), { status: 500 });
+      }
+      return new Response(
+        JSON.stringify({ data: [{ id: "1001", username: "studio", name: "Studio" }] }),
+        { status: 200 }
+      );
+    });
+    assert.equal(accountsOn500.length, 1);
+    assert.equal(accountsOn500[0].id, "1001");
+
+    // Definitive 403 on debug_token still fails closed
     await assert.rejects(
       () =>
-        fetchInstagramAccounts("SUAT_DBG_500", async (input) => {
+        fetchInstagramAccounts("SUAT_DBG_403", async (input) => {
           const url = String(input);
           if (url.includes("/debug_token")) {
-            return new Response(JSON.stringify({ error: { message: "down" } }), { status: 500 });
+            return new Response(JSON.stringify({ error: { message: "forbidden" } }), { status: 403 });
           }
           return new Response(
             JSON.stringify({ data: [{ id: "1001", username: "studio", name: "Studio" }] }),
@@ -56,6 +71,7 @@ test("fetchInstagramAccounts fails closed when debug_token errors or returns no 
       (err: unknown) => err instanceof ProviderError && err.code === "IG_SCOPE_VERIFY_FAILED"
     );
 
+    // HTTP 200 with no scopes array still fails closed
     await assert.rejects(
       () =>
         fetchInstagramAccounts("SUAT_NO_SCOPES_ARRAY", async (input) => {

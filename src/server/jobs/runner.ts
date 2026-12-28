@@ -264,6 +264,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       return;
     }
     heartbeatInFlight = true;
+    const hbStartedAtMs = Date.now();
     const hbQuery = getPool().query({
       text: `UPDATE platform_posts SET locked_at = NOW() WHERE id = $1 AND lock_token = $2`,
       values: [job.id, lockToken],
@@ -280,7 +281,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       console.warn(
         `[runner] Heartbeat timeout (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}, ${Math.round(msSinceOk / 1000)}s since last ok) for post ${job.id}`
       );
-      if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES && msSinceOk >= staleRiskMs) {
+      if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES || msSinceOk >= staleRiskMs) {
         lockLost = true;
         lockAbort.abort(new Error("Job lock heartbeat failed repeatedly near stale window; aborting to prevent duplicate publish."));
       }
@@ -291,7 +292,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       .then((res) => {
         if (lockLost) return;
         consecutiveHeartbeatFailures = 0;
-        lastHeartbeatOkMs = Date.now();
+        lastHeartbeatOkMs = hbStartedAtMs;
         if (res.rowCount === 0) {
           lockLost = true;
           lockAbort.abort(new Error("Job lock was lost to another worker."));
@@ -305,7 +306,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           `[runner] Heartbeat error (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}, ${Math.round(msSinceOk / 1000)}s since last ok) for post ${job.id}:`,
           err instanceof Error ? err.message : err
         );
-        if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES && msSinceOk >= staleRiskMs) {
+        if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES || msSinceOk >= staleRiskMs) {
           lockLost = true;
           lockAbort.abort(new Error("Job lock heartbeat failed repeatedly near stale window; aborting to prevent duplicate publish."));
         }

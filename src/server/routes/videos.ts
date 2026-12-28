@@ -193,8 +193,8 @@ videosRouter.get("/", async (req, res) => {
   const cleanupCfg = await getCleanupSettings();
 
   const statusFilter = uploadedOnly
-    ? `upload_status = 'uploaded'`
-    : `(upload_status = 'uploaded' OR (upload_status IN ('deleting', 'deleted') AND EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)))`;
+    ? `upload_status IN ('uploaded', 'needs_probe', 'delete_failed')`
+    : `(upload_status IN ('uploaded', 'needs_probe', 'delete_failed') OR (upload_status IN ('uploading', 'failed', 'deleting', 'deleted') AND EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)))`;
 
   const videosRes = folderId
     ? await query<VideoDbRow>(
@@ -470,15 +470,29 @@ videosRouter.post("/:id/publish", async (req, res) => {
     } else if (t.platform === "youtube") {
       const isYouTubeOnly = dedupedTargets.every((item) => item.platform === "youtube");
       const requestedMode = t.metadata.uploadMode === "video" ? "video" : "short";
-      const effectiveMode = isYouTubeOnly ? requestedMode : "short";
-      if (requestedMode === "video" && !isYouTubeOnly) {
+      const isVerticalOrSquare =
+        video.width != null && video.height != null ? video.height >= video.width : true;
+      const under3Min = video.duration_sec == null || Number(video.duration_sec) <= 180;
+      const qualifiesForShort = isVerticalOrSquare && under3Min;
+      let effectiveMode: "short" | "video" = isYouTubeOnly ? requestedMode : "short";
+      if (!qualifiesForShort && effectiveMode === "short") {
+        effectiveMode = "video";
+        warnings.push(
+          !isVerticalOrSquare
+            ? "YouTube will publish as a regular video (landscape aspect ratio does not qualify as a Short)."
+            : "YouTube will publish as a regular video (over 3 minutes does not qualify as a Short)."
+        );
+      } else if (requestedMode === "video" && !isYouTubeOnly && qualifiesForShort) {
         warnings.push("YouTube was switched to Shorts because other platforms are also selected.");
       }
       t.metadata.uploadMode = effectiveMode;
       if (typeof t.metadata.description === "string") {
         let nextDesc = t.metadata.description;
         if (!t.isCaptionOverride) {
-          const trimmed = composePlatformCaption(nextDesc, [], "youtube");
+          const maxYtTags = effectiveMode === "short" && !/#shorts?\b/i.test(nextDesc) ? 14 : 15;
+          const trimmed = composePlatformCaption(nextDesc, [], "youtube", {
+            maxHashtagsOverride: maxYtTags
+          });
           nextDesc = trimmed.caption;
           if (trimmed.droppedHashtags > 0) {
             warnings.push(`YouTube will use ${trimmed.usedHashtags} of ${trimmed.totalHashtags} hashtags.`);
@@ -503,6 +517,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
     if (t.platform === "youtube") {
       const check = validateYouTubeMetadata(t.metadata as unknown as YouTubeMetadata);
       if (!check.valid) validationErrors.push(...check.errors);
+      warnings.push(...check.warnings);
     } else if (t.platform === "instagram") {
       const check = validateInstagramMetadata(t.metadata as unknown as InstagramMetadata);
       if (!check.valid) validationErrors.push(...check.errors);
@@ -510,12 +525,14 @@ videosRouter.post("/:id/publish", async (req, res) => {
     } else if (t.platform === "facebook") {
       const check = validateFacebookMetadata(t.metadata as unknown as FacebookMetadata);
       if (!check.valid) validationErrors.push(...check.errors);
+      warnings.push(...check.warnings);
     } else if (t.platform === "tiktok") {
       const check = validateTikTokMetadata(
         t.metadata as unknown as TikTokMetadata,
         config.tiktok.directPostEnabled
       );
       if (!check.valid) validationErrors.push(...check.errors);
+      warnings.push(...check.warnings);
     }
   }
 
@@ -598,12 +615,19 @@ videosRouter.post("/:id/publish", async (req, res) => {
   );
   const existingByAccount = new Map(existingRes.rows.map((r) => [r.social_account_id, r]));
 
-  // Preflight: query Instagram content_publishing_limit for targets we are actually about to queue now
+  // Preflight: query Instagram content_publishing_limit ONLY for targets we are about to queue now.
+  // A quota 429 or token failure blocks only that IG account (not the other platforms in the batch).
+  const blockedIgAccountIds = new Set<string>();
+  const blockedErrors: string[] = [];
   for (const e of dedupedTargets) {
     if (e.platform !== "instagram") continue;
     const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
     if (isFutureScheduled) continue;
     const existing = existingByAccount.get(e.accountId);
+    const existingIsActive =
+      existing != null &&
+      ["queued", "uploading", "processing", "scheduled", "paused"].includes(existing.status);
+    if (existingIsActive) continue;
     if (existing && !allowRepublish) continue;
     const acc = accMap.get(e.accountId)!;
     const accLabel = acc.username || acc.name;
@@ -616,48 +640,35 @@ videosRouter.post("/:id/publish", async (req, res) => {
         const windowHours = quota.quotaDurationSec
           ? Math.max(1, Math.round(quota.quotaDurationSec / 3600))
           : 24;
-        res.status(429).json({
-          error: `Instagram publishing limit reached for ${accLabel} (${quota.quotaUsage}/${quota.quotaTotal} used in the rolling ${windowHours}-hour window). Wait for a slot to roll off or schedule later.`,
-          code: "IG_PUBLISHING_LIMIT_REACHED"
-        });
-        return;
+        const msg = `Instagram publishing limit reached for ${accLabel} (${quota.quotaUsage}/${quota.quotaTotal} used in the rolling ${windowHours}-hour window). Wait for a slot to roll off or schedule later.`;
+        blockedIgAccountIds.add(e.accountId);
+        blockedErrors.push(msg);
+        warnings.push(msg);
       }
     } catch (err) {
-      warnings.push(
-        `${accLabel}: Could not check Instagram publishing limit (${err instanceof Error ? err.message : "error"}).`
-      );
+      const msg = `${accLabel}: Instagram account token or connection check failed (${err instanceof Error ? err.message : "error"}). Reconnect it before publishing.`;
+      blockedIgAccountIds.add(e.accountId);
+      blockedErrors.push(msg);
+      warnings.push(msg);
     }
   }
 
-  const txResult = await withTransaction(async (client) => {
-    const vSets: string[] = ["updated_at = NOW()"];
-    const vParams: unknown[] = [videoId];
-    if (parsed.data.title !== undefined) {
-      vParams.push(parsed.data.title);
-      vSets.push(`title = $${vParams.length}`);
-    }
-    if (parsed.data.defaultCaption !== undefined) {
-      vParams.push(parsed.data.defaultCaption);
-      vSets.push(`default_caption = $${vParams.length}`);
-    }
-    if (parsed.data.folderId !== undefined) {
-      vParams.push(parsed.data.folderId);
-      vSets.push(`folder_id = $${vParams.length}`);
-    }
-    if (parsed.data.tags !== undefined) {
-      vParams.push(parsed.data.tags.map((t) => t.trim()).filter(Boolean));
-      vSets.push(`tags = $${vParams.length}::text[]`);
-    }
-    if (parsed.data.keep !== undefined) {
-      vParams.push(parsed.data.keep);
-      vSets.push(`keep = $${vParams.length}`);
-    }
-    await client.query(`UPDATE videos SET ${vSets.join(", ")} WHERE id = $1`, vParams);
+  const eligibleTargets = dedupedTargets.filter((t) => !blockedIgAccountIds.has(t.accountId));
+  if (eligibleTargets.length === 0 && blockedErrors.length > 0) {
+    const isQuota = blockedErrors.some((m) => m.includes("publishing limit reached"));
+    res.status(isQuota ? 429 : 400).json({
+      error: blockedErrors[0],
+      errors: blockedErrors,
+      code: isQuota ? "IG_PUBLISHING_LIMIT_REACHED" : "IG_ACCOUNT_BLOCKED"
+    });
+    return;
+  }
 
+  const txResult = await withTransaction(async (client) => {
     const createdRows: PostDbRow[] = [];
     const results: PublishTargetResult[] = [];
 
-    for (const e of dedupedTargets) {
+    for (const e of eligibleTargets) {
       const acc = accMap.get(e.accountId)!;
       const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
       const initialStatus = isFutureScheduled ? "scheduled" : "queued";
@@ -774,6 +785,31 @@ videosRouter.post("/:id/publish", async (req, res) => {
           publishedUrl: prior?.published_url ?? null
         });
       }
+    }
+    if (createdRows.length > 0) {
+      const vSets: string[] = ["updated_at = NOW()"];
+      const vParams: unknown[] = [videoId];
+      if (parsed.data.title !== undefined) {
+        vParams.push(parsed.data.title);
+        vSets.push(`title = $${vParams.length}`);
+      }
+      if (parsed.data.defaultCaption !== undefined) {
+        vParams.push(parsed.data.defaultCaption);
+        vSets.push(`default_caption = $${vParams.length}`);
+      }
+      if (parsed.data.folderId !== undefined) {
+        vParams.push(parsed.data.folderId);
+        vSets.push(`folder_id = $${vParams.length}`);
+      }
+      if (parsed.data.tags !== undefined) {
+        vParams.push(parsed.data.tags.map((t) => t.trim()).filter(Boolean));
+        vSets.push(`tags = $${vParams.length}::text[]`);
+      }
+      if (parsed.data.keep !== undefined) {
+        vParams.push(parsed.data.keep);
+        vSets.push(`keep = $${vParams.length}`);
+      }
+      await client.query(`UPDATE videos SET ${vSets.join(", ")} WHERE id = $1`, vParams);
     }
     return { createdRows, results };
   }).catch((err: { httpStatus?: number; message?: string }) => {
