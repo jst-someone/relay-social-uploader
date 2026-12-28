@@ -177,6 +177,17 @@ export function formatHashtagTrimNote(platform: Platform, info: PlatformCaptionR
   return `${PLATFORM_LABELS[platform]} will use ${info.usedHashtags} of ${info.totalHashtags} hashtags`;
 }
 
+/**
+ * Ensures `#Shorts` is present in a YouTube description when publishing in
+ * Shorts mode (default) without exceeding the 5,000-byte YouTube description cap.
+ */
+export function ensureYouTubeShortHashtag(description: string): string {
+  const base = description.trim();
+  if (/#shorts?\b/i.test(base)) return base;
+  const candidate = base ? `${base}\n\n#Shorts` : "#Shorts";
+  return utf8ByteLength(candidate) <= 5000 ? candidate : base;
+}
+
 export function utf8ByteLength(str: string): number {
   if (typeof TextEncoder !== "undefined") {
     return new TextEncoder().encode(str).length;

@@ -65,6 +65,7 @@ export interface YouTubeMetadata {
   embeddable: boolean;
   notifySubscribers: boolean;
   publishAt: string | null;
+  uploadMode?: "short" | "video";
 }
 
 export interface InstagramMetadata {

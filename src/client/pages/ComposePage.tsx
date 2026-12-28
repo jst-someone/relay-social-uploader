@@ -34,6 +34,7 @@ import {
   checkTokenExpiryForSchedule,
   composeCaptionWithHashtags,
   composePlatformCaption,
+  ensureYouTubeShortHashtag,
   extractHashtags,
   formatBytes,
   formatDuration,
@@ -324,10 +325,27 @@ export function ComposePage({
     return notes;
   }, [captionResults, igCaptionCustomized, ytDescCustomized, ttOverride.caption]);
 
-  const ytMeta: YouTubeMetadata = useMemo(
-    () => ({
+  const isYouTubeOnlySelected = useMemo(() => {
+    const picked = accounts.filter((a) => selectedAccountIds.includes(a.id));
+    return picked.length > 0 && picked.every((a) => a.platform === "youtube");
+  }, [accounts, selectedAccountIds]);
+
+  const effectiveYtMode: "short" | "video" =
+    isYouTubeOnlySelected && ytOverride.uploadMode === "video" ? "video" : "short";
+
+  useEffect(() => {
+    if (!isYouTubeOnlySelected && ytOverride.uploadMode === "video") {
+      setYtOverride((prev) => ({ ...prev, uploadMode: "short" }));
+    }
+  }, [isYouTubeOnlySelected, ytOverride.uploadMode]);
+
+  const ytMeta: YouTubeMetadata = useMemo(() => {
+    const baseDesc = ytOverride.description ?? captionResults.youtube.caption;
+    const description =
+      effectiveYtMode === "short" ? ensureYouTubeShortHashtag(baseDesc) : baseDesc;
+    return {
       title: (ytOverride.title ?? commonTitle).trimStart(),
-      description: ytOverride.description ?? captionResults.youtube.caption,
+      description,
       tags: ytOverride.tags ?? [],
       categoryId: ytOverride.categoryId ?? "22",
       defaultLanguage: ytOverride.defaultLanguage ?? "en",
@@ -338,10 +356,10 @@ export function ComposePage({
       license: ytOverride.license ?? "youtube",
       embeddable: ytOverride.embeddable !== false,
       notifySubscribers: ytOverride.notifySubscribers !== false,
-      publishAt: ytOverride.publishAt ? new Date(ytOverride.publishAt).toISOString() : null
-    }),
-    [ytOverride, commonTitle, captionResults.youtube.caption, aiGenerated, paidPromotion]
-  );
+      publishAt: ytOverride.publishAt ? new Date(ytOverride.publishAt).toISOString() : null,
+      uploadMode: effectiveYtMode
+    };
+  }, [ytOverride, commonTitle, captionResults.youtube.caption, aiGenerated, paidPromotion, effectiveYtMode]);
 
   const igMeta: InstagramMetadata = useMemo(
     () => ({
@@ -994,7 +1012,7 @@ export function ComposePage({
                         {upload.phase === "uploading" && ` · Part ${upload.partCurrent}/${upload.partTotal}`}
                         {upload.phase === "uploading" && upload.speedBps > 0 && ` · ${formatBytes(upload.speedBps)}/s`}
                         {upload.phase === "uploading" && etaSec !== null && ` · ETA ${etaSec}s`}
-                        {upload.phase === "probing" && " · Running server FFprobe inspection..."}
+                        {upload.phase === "probing" && " · Inspecting video metadata..."}
                         {upload.phase === "ready" && " · Stored privately in B2"}
                       </p>
                     </div>
@@ -1340,6 +1358,46 @@ export function ComposePage({
 
               {activeTab === "youtube" && (
                 <div className="space-y-4">
+                  <div className="space-y-1.5">
+                    <label className="studio-label">Upload format</label>
+                    <div className="grid grid-cols-2 gap-1 rounded-lg bg-surface-muted p-0.5 text-xs">
+                      <button
+                        type="button"
+                        onClick={() => setYtOverride((p) => ({ ...p, uploadMode: "short" }))}
+                        className={`rounded-md py-1.5 font-medium transition-colors ${
+                          effectiveYtMode === "short" ? "bg-surface text-ink shadow-sm" : "text-ink-muted hover:text-ink"
+                        }`}
+                      >
+                        Shorts (default)
+                      </button>
+                      <button
+                        type="button"
+                        disabled={!isYouTubeOnlySelected}
+                        onClick={() => setYtOverride((p) => ({ ...p, uploadMode: "video" }))}
+                        className={`rounded-md py-1.5 font-medium transition-colors ${
+                          effectiveYtMode === "video"
+                            ? "bg-surface text-ink shadow-sm"
+                            : isYouTubeOnlySelected
+                            ? "text-ink-muted hover:text-ink"
+                            : "text-ink-muted/50 cursor-not-allowed"
+                        }`}
+                        title={
+                          isYouTubeOnlySelected
+                            ? "Publish as a standard YouTube video (does not add #Shorts)"
+                            : "Only available when publishing to YouTube alone"
+                        }
+                      >
+                        Video
+                      </button>
+                    </div>
+                    <p className="text-[11px] text-ink-muted">
+                      {isYouTubeOnlySelected
+                        ? effectiveYtMode === "short"
+                          ? "Defaults to Shorts and adds #Shorts automatically if missing."
+                          : "Standard Video mode — #Shorts will not be added."
+                        : "Defaults to Shorts. Select only YouTube as the publish target to unlock standard Video mode."}
+                    </p>
+                  </div>
                   <div className="space-y-1.5">
                     <div className="flex justify-between">
                       <label className="studio-label">YouTube title (required, no &lt; or &gt;)</label>
@@ -1711,6 +1769,7 @@ export function ComposePage({
             paidPromotion={paidPromotion}
             enabledMap={validEnabledMap}
             accountNames={accountNames}
+            youtubeMode={effectiveYtMode}
           />
 
           {/* Multi-account Target Picker + Unified Schedule */}
@@ -1936,7 +1995,12 @@ export function ComposePage({
                           AI: {effectiveAi ? (!hasOverride && acc.defaultAiGenerated ? "ON (default)" : "ON") : hasOverride ? "OFF (override)" : "OFF"}
                         </button>
                         {p === "youtube" && (
-                          <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">{ytMeta.privacyStatus}</span>
+                          <>
+                            <span className="rounded border border-rose-500/25 bg-rose-500/10 px-1.5 py-0.5 text-rose-400">
+                              {effectiveYtMode === "video" ? "VIDEO" : "SHORTS"}
+                            </span>
+                            <span className="rounded border border-border bg-canvas px-1.5 py-0.5 text-ink-secondary">{ytMeta.privacyStatus}</span>
+                          </>
                         )}
                         {p === "tiktok" && (
                           <span className="rounded border border-sky-500/25 bg-sky-500/10 px-1.5 py-0.5 text-sky-400">

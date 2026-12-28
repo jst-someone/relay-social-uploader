@@ -1,6 +1,7 @@
 import { spawn } from "node:child_process";
 import ffprobeStatic from "ffprobe-static";
 import type { VideoProbeInfo } from "../shared/types.js";
+import { probeMp4Url } from "./mp4Probe.js";
 
 interface FfprobeStream {
   codec_type?: string;
@@ -91,6 +92,23 @@ export async function probeVideoUrl(
   sizeBytes: number,
   mimeType: string
 ): Promise<VideoProbeInfo> {
+  const lowerMime = mimeType.toLowerCase();
+  const isMp4Like =
+    lowerMime.includes("mp4") || lowerMime.includes("quicktime") || lowerMime.includes("m4v");
+  if (isMp4Like) {
+    try {
+      const parsedMp4 = await probeMp4Url(url, sizeBytes, mimeType);
+      if (parsedMp4 && parsedMp4.videoCodec && parsedMp4.width && parsedMp4.height && parsedMp4.durationSec != null) {
+        return parsedMp4;
+      }
+    } catch (err) {
+      console.warn(
+        "[probe] Pure-JS MP4 parser fell back to ffprobe:",
+        err instanceof Error ? err.message : err
+      );
+    }
+  }
+
   const ffprobePath = ffprobeStatic.path;
 
   const stdout = await new Promise<string>((resolve, reject) => {

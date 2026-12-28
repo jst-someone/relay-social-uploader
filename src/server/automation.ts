@@ -13,6 +13,7 @@ import type {
 } from "../shared/types.js";
 import {
   composePlatformCaption,
+  ensureYouTubeShortHashtag,
   validateFacebookMetadata,
   validateInstagramMetadata,
   validateTikTokMetadata,
@@ -311,7 +312,7 @@ export async function runAutomationTick(): Promise<number> {
             return acc.platform === "youtube"
               ? {
                   title: baseTitle.replace(/[<>]/g, ""),
-                  description: captionText,
+                  description: ensureYouTubeShortHashtag(captionText),
                   tags: tagList.map((t) => t.replace(/^#/, "")),
                   categoryId: "22",
                   defaultLanguage: "en",
@@ -322,7 +323,8 @@ export async function runAutomationTick(): Promise<number> {
                   license: "youtube",
                   embeddable: true,
                   notifySubscribers: true,
-                  publishAt: null
+                  publishAt: null,
+                  uploadMode: "short"
                 }
               : acc.platform === "instagram"
               ? {

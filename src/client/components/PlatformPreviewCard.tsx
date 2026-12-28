@@ -15,6 +15,7 @@ interface PlatformPreviewCardProps {
   paidPromotion: boolean;
   enabledMap: Record<Platform, boolean>;
   accountNames: Partial<Record<Platform, string>>;
+  youtubeMode?: "short" | "video";
 }
 
 export function PlatformPreviewCard({
@@ -27,7 +28,8 @@ export function PlatformPreviewCard({
   aiGenerated,
   paidPromotion,
   enabledMap,
-  accountNames
+  accountNames,
+  youtubeMode = "short"
 }: PlatformPreviewCardProps) {
   const handle = accountNames[activePlatform] || `Your ${PLATFORM_LABELS[activePlatform]}`;
   const isTikTokDraft = activePlatform === "tiktok";
@@ -135,7 +137,15 @@ export function PlatformPreviewCard({
           <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/25 to-transparent px-3 pt-3 pb-6">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-white/95">
               <PlatformIcon platform={activePlatform} className="h-3.5 w-3.5" />
-              <span>{activePlatform === "youtube" ? "Shorts" : activePlatform === "tiktok" ? "Draft Inbox" : "Reels"}</span>
+              <span>
+                {activePlatform === "youtube"
+                  ? youtubeMode === "video"
+                    ? "Video"
+                    : "Shorts"
+                  : activePlatform === "tiktok"
+                  ? "Draft Inbox"
+                  : "Reels"}
+              </span>
             </div>
             {videoUrl ? (
               <button

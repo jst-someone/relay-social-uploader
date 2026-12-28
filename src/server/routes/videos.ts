@@ -21,6 +21,7 @@ import type {
 import {
   checkTokenExpiryForSchedule,
   composePlatformCaption,
+  ensureYouTubeShortHashtag,
   validateFacebookMetadata,
   validateInstagramMetadata,
   validateTikTokMetadata,
@@ -269,7 +270,8 @@ const ytMetaSchema = z.object({
   license: z.enum(["youtube", "creativeCommon"]),
   embeddable: z.boolean(),
   notifySubscribers: z.boolean(),
-  publishAt: z.string().nullable()
+  publishAt: z.string().nullable(),
+  uploadMode: z.enum(["short", "video"]).optional()
 });
 
 const igMetaSchema = z.object({
@@ -456,11 +458,27 @@ videosRouter.post("/:id/publish", async (req, res) => {
           typeof u === "string" ? u.trim().replace(/^@/, "") : u
         );
       }
-    } else if (t.platform === "youtube" && typeof t.metadata.description === "string" && !t.isCaptionOverride) {
-      const trimmed = composePlatformCaption(t.metadata.description, [], "youtube");
-      t.metadata.description = trimmed.caption;
-      if (trimmed.droppedHashtags > 0) {
-        warnings.push(`YouTube will use ${trimmed.usedHashtags} of ${trimmed.totalHashtags} hashtags.`);
+    } else if (t.platform === "youtube") {
+      const isYouTubeOnly = dedupedTargets.every((item) => item.platform === "youtube");
+      const requestedMode = t.metadata.uploadMode === "video" ? "video" : "short";
+      const effectiveMode = isYouTubeOnly ? requestedMode : "short";
+      if (requestedMode === "video" && !isYouTubeOnly) {
+        warnings.push("YouTube was switched to Shorts because other platforms are also selected.");
+      }
+      t.metadata.uploadMode = effectiveMode;
+      if (typeof t.metadata.description === "string") {
+        let nextDesc = t.metadata.description;
+        if (!t.isCaptionOverride) {
+          const trimmed = composePlatformCaption(nextDesc, [], "youtube");
+          nextDesc = trimmed.caption;
+          if (trimmed.droppedHashtags > 0) {
+            warnings.push(`YouTube will use ${trimmed.usedHashtags} of ${trimmed.totalHashtags} hashtags.`);
+          }
+        }
+        if (effectiveMode === "short") {
+          nextDesc = ensureYouTubeShortHashtag(nextDesc);
+        }
+        t.metadata.description = nextDesc;
       }
     } else if (t.platform === "tiktok" && typeof t.metadata.caption === "string") {
       const trimmed = composePlatformCaption(t.metadata.caption, [], "tiktok");
