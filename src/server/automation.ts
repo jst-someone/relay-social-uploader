@@ -12,7 +12,7 @@ import type {
   YouTubeMetadata
 } from "../shared/types.js";
 import {
-  composeCaptionWithHashtags,
+  composePlatformCaption,
   validateFacebookMetadata,
   validateInstagramMetadata,
   validateTikTokMetadata,
@@ -398,10 +398,10 @@ export async function runAutomationTick(): Promise<number> {
           // Pre-validate base template/video metadata BEFORE spending an LLM call
           // (skip pre-cooldown if AI is enabled so AI gets a chance to fix missing caption/text)
           const canTryAi = rule.use_ai && rule.allow_unreviewed_ai && isLlmConfigured() && llmCallsForRule < 1;
-          const preCaption = composeCaptionWithHashtags(baseCaption, tags);
-          const preValidAccounts = slotEligibleAccounts.filter((acc) =>
-            validateMeta(acc.platform, buildMetadata(acc, preCaption, tags)).valid
-          );
+          const preValidAccounts = slotEligibleAccounts.filter((acc) => {
+            const preCaption = composePlatformCaption(baseCaption, tags, acc.platform).caption;
+            return validateMeta(acc.platform, buildMetadata(acc, preCaption, tags)).valid;
+          });
           if (preValidAccounts.length === 0 && !canTryAi) {
             if (unmatchedPlatforms.size === 0) {
               markInvalidCooldown(rule.id, video.id);
@@ -439,7 +439,6 @@ export async function runAutomationTick(): Promise<number> {
             }
           }
 
-          const finalCaption = composeCaptionWithHashtags(baseCaption, tags);
           let ruleCreated = 0;
           const createdSummaries: string[] = [];
           const createdStatuses = new Set<string>();
@@ -455,7 +454,8 @@ export async function runAutomationTick(): Promise<number> {
               : slotForAcc
               ? "scheduled"
               : "queued";
-            const metadata = buildMetadata(acc, finalCaption, tags);
+            const captionResult = composePlatformCaption(baseCaption, tags, acc.platform);
+            const metadata = buildMetadata(acc, captionResult.caption, tags);
 
             // Validate final metadata before inserting so invalid automation posts fail loudly into logs
             const check = validateMeta(acc.platform, metadata);
@@ -469,11 +469,19 @@ export async function runAutomationTick(): Promise<number> {
               continue;
             }
 
+            // Full UNIQUE (video_id, social_account_id) was replaced by an active-only partial
+            // unique index in migration 006 so manual "Post again" works. Automation still
+            // skips any video+account pair that already has ANY post row.
             const ins = await query(
               `INSERT INTO platform_posts (
                  video_id, social_account_id, platform, metadata_json, status, scheduled_for
-               ) VALUES ($1, $2, $3, $4::jsonb, $5, $6)
-               ON CONFLICT (video_id, social_account_id) DO NOTHING`,
+               )
+               SELECT $1, $2, $3, $4::jsonb, $5, $6
+               WHERE NOT EXISTS (
+                 SELECT 1 FROM platform_posts
+                 WHERE video_id = $1 AND social_account_id = $2
+               )
+               ON CONFLICT DO NOTHING`,
               [
                 video.id,
                 acc.id,
@@ -487,10 +495,14 @@ export async function runAutomationTick(): Promise<number> {
               ruleCreated++;
               totalQueuedCount++;
               createdStatuses.add(statusForAcc);
+              const trimSuffix =
+                captionResult.droppedHashtags > 0
+                  ? ` (${captionResult.usedHashtags}/${captionResult.totalHashtags} tags)`
+                  : "";
               createdSummaries.push(
                 slotForAcc
-                  ? `${acc.platform} scheduled ${slotForAcc.toISOString()}`
-                  : `${acc.platform} ${statusForAcc}`
+                  ? `${acc.platform} scheduled ${slotForAcc.toISOString()}${trimSuffix}`
+                  : `${acc.platform} ${statusForAcc}${trimSuffix}`
               );
             }
           }

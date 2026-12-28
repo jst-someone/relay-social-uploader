@@ -194,3 +194,74 @@ export function coverMimeTypeFromKey(key: string | null | undefined): string {
   if (lower.endsWith(".webp")) return "image/webp";
   return "image/jpeg";
 }
+
+/**
+ * Verifies a presigned Backblaze B2 video URL is reachable via HTTP HEAD before
+ * creating a Meta container or starting rupload.facebook.com ingestion.
+ * Fails fast with a storage-specific non-retryable ProviderError instead of a
+ * generic Meta fetch error.
+ */
+export async function preflightMediaUrl(
+  url: string,
+  expectedSizeBytes: number,
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal,
+  timeoutMs = 15_000
+): Promise<void> {
+  let res: Response;
+  try {
+    res = await fetchWithTimeout(
+      url,
+      { method: "HEAD", signal },
+      timeoutMs,
+      fetchFn
+    );
+  } catch (err) {
+    if (signal?.aborted) {
+      throw new ProviderError({
+        code: "LOCK_LOST",
+        message: "Job lock lost during storage media preflight check.",
+        retryable: false
+      });
+    }
+    throw new ProviderError({
+      code: "STORAGE_MEDIA_UNREACHABLE",
+      message: `Storage media preflight HEAD check failed: ${err instanceof Error ? err.message : "network error"}. Verify Backblaze B2 is reachable and the object exists.`,
+      retryable: false
+    });
+  }
+
+  if (res.status !== 200 && res.status !== 206) {
+    throw new ProviderError({
+      code: "STORAGE_MEDIA_UNREACHABLE",
+      message: `Storage media URL returned HTTP ${res.status} during preflight check. Confirm the video still exists in Backblaze B2.`,
+      retryable: false,
+      httpStatus: res.status
+    });
+  }
+
+  const contentType = (res.headers?.get?.("content-type") ?? "").trim().toLowerCase();
+  if (contentType) {
+    const baseMime = contentType.split(";")[0].trim();
+    const validType = baseMime.startsWith("video/") || baseMime === "application/octet-stream";
+    if (!validType) {
+      throw new ProviderError({
+        code: "STORAGE_MEDIA_UNREACHABLE",
+        message: `Storage media URL returned unexpected content-type "${baseMime}" (expected video/*).`,
+        retryable: false
+      });
+    }
+  }
+
+  const rawLen = res.headers?.get?.("content-length");
+  if (rawLen && expectedSizeBytes > 0) {
+    const actualLen = Number(rawLen);
+    if (Number.isFinite(actualLen) && actualLen > 0 && actualLen !== expectedSizeBytes) {
+      throw new ProviderError({
+        code: "STORAGE_MEDIA_UNREACHABLE",
+        message: `Storage media size mismatch: Backblaze B2 reported ${actualLen} bytes, expected ${expectedSizeBytes} bytes.`,
+        retryable: false
+      });
+    }
+  }
+}

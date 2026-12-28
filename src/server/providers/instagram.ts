@@ -1,5 +1,5 @@
 import { config, getRedirectUri } from "../config.js";
-import { fetchTextWithTimeout, safeJsonParse } from "../http.js";
+import { fetchTextWithTimeout, preflightMediaUrl, safeJsonParse } from "../http.js";
 import type { InstagramMetadata } from "../../shared/types.js";
 import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutcome } from "./types.js";
 
@@ -297,6 +297,99 @@ export async function fetchInstagramAccounts(
   return Array.from(accountsById.values());
 }
 
+export interface InstagramPublishingLimitResult {
+  checked: boolean;
+  quotaUsage: number | null;
+  quotaTotal: number | null;
+  quotaDurationSec: number | null;
+  remaining: number | null;
+  exhausted: boolean;
+  warning?: string;
+}
+
+/**
+ * Queries GET /{ig-user-id}/content_publishing_limit?fields=quota_usage,config
+ * using the token in the Authorization header. Always reads quota_total from
+ * Meta's response (never hardcoded). Degrades gracefully to a warning if the
+ * call fails or lacks permission.
+ */
+export async function checkInstagramPublishingLimit(
+  igUserId: string,
+  accessToken: string,
+  fetchFn: typeof fetch = fetch,
+  signal?: AbortSignal
+): Promise<InstagramPublishingLimitResult> {
+  const url = new URL(`${graphBase()}/${encodeURIComponent(igUserId)}/content_publishing_limit`);
+  url.searchParams.set("fields", "quota_usage,config");
+
+  try {
+    const { res, text } = await fetchTextWithTimeout(
+      url.toString(),
+      {
+        headers: { Authorization: `Bearer ${accessToken}` },
+        signal
+      },
+      10_000,
+      fetchFn
+    );
+    if (!res.ok) {
+      return {
+        checked: false,
+        quotaUsage: null,
+        quotaTotal: null,
+        quotaDurationSec: null,
+        remaining: null,
+        exhausted: false,
+        warning: `Could not verify Instagram publishing quota (HTTP ${res.status}); proceeding with caution.`
+      };
+    }
+
+    const data = safeJsonParse<{
+      data?: Array<{
+        quota_usage?: unknown;
+        config?: { quota_total?: unknown; quota_duration?: unknown } | null;
+      }>;
+    }>(text, { code: "IG_LIMIT_BAD_JSON" });
+    const entry = Array.isArray(data?.data) ? data.data[0] : undefined;
+    const quotaUsage = typeof entry?.quota_usage === "number" ? entry.quota_usage : null;
+    const quotaTotal = typeof entry?.config?.quota_total === "number" ? entry.config.quota_total : null;
+    const quotaDurationSec =
+      typeof entry?.config?.quota_duration === "number" ? entry.config.quota_duration : null;
+
+    if (quotaUsage == null || quotaTotal == null) {
+      return {
+        checked: false,
+        quotaUsage,
+        quotaTotal,
+        quotaDurationSec,
+        remaining: null,
+        exhausted: false,
+        warning: "Instagram publishing quota response was incomplete; proceeding with caution."
+      };
+    }
+
+    const remaining = Math.max(0, quotaTotal - quotaUsage);
+    return {
+      checked: true,
+      quotaUsage,
+      quotaTotal,
+      quotaDurationSec,
+      remaining,
+      exhausted: quotaUsage >= quotaTotal
+    };
+  } catch (err) {
+    return {
+      checked: false,
+      quotaUsage: null,
+      quotaTotal: null,
+      quotaDurationSec: null,
+      remaining: null,
+      exhausted: false,
+      warning: `Could not check Instagram publishing quota (${err instanceof Error ? err.message : "network error"}); proceeding with caution.`
+    };
+  }
+}
+
 export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOutcome> {
   const fetchFn = ctx.fetchFn ?? fetch;
   const meta = ctx.metadata as unknown as InstagramMetadata;
@@ -305,6 +398,7 @@ export async function publishToInstagram(ctx: PostJobContext): Promise<PublishOu
   let containerId = ctx.containerId;
   if (!containerId) {
     const videoUrl = await ctx.getSignedVideoUrl(7200);
+    await preflightMediaUrl(videoUrl, ctx.sizeBytes, fetchFn, ctx.signal);
     const coverUrl = meta.coverUrl || (await ctx.getSignedCoverUrl(7200));
 
     const payload: Record<string, unknown> = {

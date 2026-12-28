@@ -3,6 +3,7 @@ import {
   coverMimeTypeFromKey,
   fetchTextWithTimeout,
   fetchWithTimeout,
+  preflightMediaUrl,
   safeJsonParse,
   UPLOAD_FETCH_TIMEOUT_MS
 } from "../http.js";
@@ -569,6 +570,7 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
   // Phase 2: Upload via file_url header to rupload.facebook.com (zero local buffering)
   if (uploadUrl && ctx.uploadOffset < ctx.sizeBytes) {
     const signedUrl = await ctx.getSignedVideoUrl(7200);
+    await preflightMediaUrl(signedUrl, ctx.sizeBytes, fetchFn, ctx.signal);
     const { res: upRes, text: upText } = await fetchTextWithTimeout(
       uploadUrl,
       {

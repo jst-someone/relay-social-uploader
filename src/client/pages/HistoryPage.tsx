@@ -9,7 +9,12 @@ import {
   CalendarClock
 } from "lucide-react";
 import type { PostStatus, VideoDTO } from "../../shared/types";
-import { formatBytes, formatDuration, PLATFORM_LABELS } from "../../shared/validation";
+import {
+  formatBytes,
+  formatDuration,
+  formatProviderFailureReason,
+  PLATFORM_LABELS
+} from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
@@ -228,7 +233,11 @@ export function HistoryPage({
                         <div
                           key={post.id}
                           className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5"
-                          title={PLATFORM_LABELS[post.platform]}
+                          title={
+                            post.errorCode || post.errorMessage
+                              ? `${PLATFORM_LABELS[post.platform]}: ${formatProviderFailureReason(post.errorCode, post.errorMessage, post.status).summary}`
+                              : PLATFORM_LABELS[post.platform]
+                          }
                         >
                           <PlatformIcon platform={post.platform} className="h-3.5 w-3.5" />
                           <StatusBadge status={post.status as PostStatus} compact />
@@ -239,6 +248,18 @@ export function HistoryPage({
                       ))
                     )}
                   </div>
+                  {(() => {
+                    const failing = video.posts.find(
+                      (p) => (p.status === "failed" || p.status === "needs_check") && (p.errorCode || p.errorMessage)
+                    );
+                    if (!failing) return null;
+                    const reason = formatProviderFailureReason(failing.errorCode, failing.errorMessage, failing.status);
+                    return (
+                      <p className="text-[11px] text-rose-400/95 truncate">
+                        {PLATFORM_LABELS[failing.platform]}: {reason.summary}
+                      </p>
+                    );
+                  })()}
                 </div>
               </button>
 

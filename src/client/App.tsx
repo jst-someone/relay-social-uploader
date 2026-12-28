@@ -596,6 +596,7 @@ function AppShell() {
           {route.page === "calendar" && (
             <CalendarPage
               displayTimezone={displayTimezone}
+              lastCronTickAt={configStatus.lastCronTickAt}
               onOpenVideo={(videoId) => navigate({ page: "video", videoId })}
             />
           )}

@@ -18,6 +18,7 @@ import type { PlatformPostDTO, VideoDTO } from "../../shared/types";
 import {
   formatBytes,
   formatDuration,
+  formatProviderFailureReason,
   PLATFORM_LABELS,
   TIKTOK_DRAFT_CHECKLIST
 } from "../../shared/validation";
@@ -325,35 +326,28 @@ export function VideoStatusPage({
                 )}
 
               {/* Friendly Error Summary + collapsible raw details */}
-              {(post.errorCode || post.errorMessage) && (
-                <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 p-3 space-y-2">
-                  <div className="space-y-1 min-w-0">
-                    <p className="inline-flex items-center gap-1.5 text-xs font-semibold text-rose-400">
-                      <ShieldAlert className="h-3.5 w-3.5 shrink-0" />
-                      {post.errorCode?.includes("AUTH") ||
-                      post.errorCode?.includes("TOKEN") ||
-                      post.errorCode === "NEEDS_RECONNECT"
-                        ? "Account connection expired or needs permission update. Reconnect in Connections and retry."
-                        : post.errorCode?.includes("RATE") || post.errorCode === "QUOTA_EXCEEDED"
-                        ? "Platform rate limit or quota reached. Wait a bit and retry."
-                        : post.errorCode?.includes("TIMEOUT") || post.errorCode?.includes("NETWORK")
-                        ? "The platform took too long to respond. Retry or check the destination account first."
-                        : post.status === "needs_check"
-                        ? "Outcome is uncertain — check the platform before retrying to avoid duplicate posts."
-                        : "Publishing failed on this platform. Review the details below before retrying."}
-                    </p>
-                    <details className="text-xs text-rose-200/85">
-                      <summary className="cursor-pointer select-none text-[11px] text-rose-300/90 hover:text-rose-200">
-                        Technical error details
-                      </summary>
-                      <p className="mt-1 break-words font-mono text-[11px]">
-                        {post.errorCode ? `[${post.errorCode}] ` : ""}
-                        {post.errorMessage}
+              {(post.errorCode || post.errorMessage) && (() => {
+                const friendly = formatProviderFailureReason(post.errorCode, post.errorMessage, post.status);
+                return (
+                  <div className="rounded-lg border border-rose-500/25 bg-rose-500/10 p-3 space-y-2">
+                    <div className="space-y-1 min-w-0">
+                      <p className="inline-flex items-start gap-1.5 text-xs font-semibold text-rose-400">
+                        <ShieldAlert className="h-3.5 w-3.5 mt-0.5 shrink-0" />
+                        <span>{friendly.summary}</span>
                       </p>
-                    </details>
+                      <details className="text-xs text-rose-200/85">
+                        <summary className="cursor-pointer select-none text-[11px] text-rose-300/90 hover:text-rose-200">
+                          Technical error details
+                        </summary>
+                        <p className="mt-1 break-words font-mono text-[11px]">
+                          {post.errorCode ? `[${post.errorCode}] ` : ""}
+                          {post.errorMessage}
+                        </p>
+                      </details>
+                    </div>
                   </div>
-                </div>
-              )}
+                );
+              })()}
 
               {/* Actions for failed or needs_check */}
               {(post.status === "failed" || post.status === "needs_check") && (

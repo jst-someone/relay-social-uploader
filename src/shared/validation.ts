@@ -36,12 +36,145 @@ export function normalizeHashtags(tags: string[]): string[] {
   return Array.from(new Set(cleaned));
 }
 
+export const PLATFORM_HASHTAG_LIMITS = {
+  instagram: 5,
+  instagramOverrideHard: 30,
+  youtube: 15,
+  youtubeHard: 60,
+  facebook: Infinity,
+  tiktok: Infinity
+} as const;
+
+export interface PlatformCaptionResult {
+  caption: string;
+  totalHashtags: number;
+  usedHashtags: number;
+  droppedHashtags: number;
+  droppedTags: string[];
+  keptTags: string[];
+}
+
+function extractHashtagsOrdered(text: string): string[] {
+  const matches = text.match(/#[A-Za-z0-9_]+/g) ?? [];
+  const seen = new Set<string>();
+  const ordered: string[] = [];
+  for (const tag of matches) {
+    const key = tag.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    ordered.push(tag);
+  }
+  return ordered;
+}
+
+function stripExcessInlineHashtags(text: string, keepLower: Set<string>): string {
+  const seenKept = new Set<string>();
+  return text
+    .replace(/#[A-Za-z0-9_]+/g, (tag) => {
+      const lower = tag.toLowerCase();
+      if (keepLower.has(lower) && !seenKept.has(lower)) {
+        seenKept.add(lower);
+        return tag;
+      }
+      return "";
+    })
+    .replace(/[ \t]{2,}/g, " ")
+    .replace(/[ \t]+(\r?\n)/g, "$1")
+    .replace(/(\r?\n)[ \t]+/g, "$1")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim();
+}
+
 export function composeCaptionWithHashtags(caption: string, hashtags: string[]): string {
   const base = caption.trim();
   const existing = new Set(extractHashtags(base));
   const extra = normalizeHashtags(hashtags).filter((t) => !existing.has(t.toLowerCase()));
   if (extra.length === 0) return base;
   return base ? `${base}\n\n${extra.join(" ")}` : extra.join(" ");
+}
+
+/**
+ * Composes a platform-specific caption by keeping the FIRST hashtags (owner
+ * orders by importance) and trimming trailing excess tags to the platform's
+ * safe cap while preserving caption prose.
+ * - Instagram: first 5 (unless explicit override, which preserves manual text up to 30 API limit)
+ * - Facebook: keep all
+ * - YouTube description: at most 15
+ * - TikTok: keep all that fit within the 2200-char caption limit
+ */
+export function composePlatformCaption(
+  caption: string,
+  hashtags: string[],
+  platform: Platform,
+  options?: { isExplicitOverride?: boolean }
+): PlatformCaptionResult {
+  const base = caption.trim();
+  const inlineTags = extractHashtagsOrdered(base);
+  const inlineLower = new Set(inlineTags.map((t) => t.toLowerCase()));
+  const extraTags = normalizeHashtags(hashtags).filter((t) => !inlineLower.has(t.toLowerCase()));
+  const allOrdered = [...inlineTags, ...extraTags];
+
+  if (platform === "instagram" && options?.isExplicitOverride) {
+    return {
+      caption: base,
+      totalHashtags: inlineTags.length,
+      usedHashtags: inlineTags.length,
+      droppedHashtags: 0,
+      droppedTags: [],
+      keptTags: inlineTags
+    };
+  }
+
+  const maxTags = PLATFORM_HASHTAG_LIMITS[platform];
+  const keptByCount = Number.isFinite(maxTags) ? allOrdered.slice(0, maxTags) : allOrdered;
+  const keptLower = new Set(keptByCount.map((t) => t.toLowerCase()));
+
+  let workingBase = base;
+  if (inlineTags.length > keptByCount.length) {
+    workingBase = stripExcessInlineHashtags(base, keptLower);
+  }
+
+  const keptExtra = extraTags.filter((t) => keptLower.has(t.toLowerCase()));
+  let finalCaption = workingBase;
+  let finalKeptExtra = keptExtra;
+
+  if (platform === "tiktok") {
+    const maxLen = 2200;
+    const fit: string[] = [];
+    for (const tag of keptExtra) {
+      const candidate = workingBase
+        ? `${workingBase}\n\n${[...fit, tag].join(" ")}`
+        : [...fit, tag].join(" ");
+      if (candidate.length <= maxLen) {
+        fit.push(tag);
+      } else {
+        break;
+      }
+    }
+    finalKeptExtra = fit;
+  }
+
+  if (finalKeptExtra.length > 0) {
+    finalCaption = workingBase ? `${workingBase}\n\n${finalKeptExtra.join(" ")}` : finalKeptExtra.join(" ");
+  }
+
+  const finalTags = extractHashtagsOrdered(finalCaption);
+  const finalLower = new Set(finalTags.map((t) => t.toLowerCase()));
+  const droppedTags = allOrdered.filter((t) => !finalLower.has(t.toLowerCase()));
+
+  return {
+    caption: finalCaption,
+    totalHashtags: allOrdered.length,
+    usedHashtags: finalTags.length,
+    droppedHashtags: droppedTags.length,
+    droppedTags,
+    keptTags: finalTags
+  };
+}
+
+export function formatHashtagTrimNote(platform: Platform, info: PlatformCaptionResult): string | null {
+  if (info.droppedHashtags <= 0) return null;
+  return `${PLATFORM_LABELS[platform]} will use ${info.usedHashtags} of ${info.totalHashtags} hashtags`;
 }
 
 export function utf8ByteLength(str: string): number {
@@ -197,6 +330,48 @@ export interface MetadataValidationResult {
   warnings: string[];
 }
 
+export function validateInstagramUsername(raw: string): {
+  valid: boolean;
+  normalized: string;
+  error?: string;
+} {
+  const normalized = raw.trim().replace(/^@/, "");
+  if (!normalized) {
+    return { valid: false, normalized: "", error: "Instagram username cannot be empty." };
+  }
+  if (normalized.length > 30) {
+    return {
+      valid: false,
+      normalized,
+      error: `Instagram username "@${normalized.slice(0, 20)}…" exceeds 30 characters.`
+    };
+  }
+  if (!/^[A-Za-z0-9._]+$/.test(normalized)) {
+    return {
+      valid: false,
+      normalized,
+      error: `Instagram username "@${normalized}" may only contain letters, numbers, dots, and underscores.`
+    };
+  }
+  return { valid: true, normalized };
+}
+
+export function extractInstagramMentions(text: string): string[] {
+  const mentions: string[] = [];
+  const seen = new Set<string>();
+  const regex = /(?:^|[\s([{"'])@([^\s@,;!?()[\]{}"']+)/g;
+  let match: RegExpExecArray | null;
+  while ((match = regex.exec(text)) !== null) {
+    const cleaned = match[1].replace(/[.:;!?]+$/, "");
+    if (!cleaned) continue;
+    const key = cleaned.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    mentions.push(cleaned);
+  }
+  return mentions;
+}
+
 export function validateYouTubeMetadata(m: YouTubeMetadata): MetadataValidationResult {
   const errors: string[] = [];
   const warnings: string[] = [];
@@ -209,6 +384,17 @@ export function validateYouTubeMetadata(m: YouTubeMetadata): MetadataValidationR
   const descBytes = utf8ByteLength(m.description);
   if (descBytes > 5000) errors.push(`YouTube description is ${descBytes}/5000 UTF-8 bytes.`);
   if (/[<>]/.test(m.description)) warnings.push("YouTube description contains < or >, which YouTube may strip.");
+
+  const ytDescTags = extractHashtags(m.description);
+  if (ytDescTags.length > PLATFORM_HASHTAG_LIMITS.youtubeHard) {
+    warnings.push(
+      `YouTube ignores ALL hashtags when a description has more than 60 (found ${ytDescTags.length}). Trim to 15 or fewer.`
+    );
+  } else if (ytDescTags.length > PLATFORM_HASHTAG_LIMITS.youtube) {
+    warnings.push(
+      `YouTube description has ${ytDescTags.length} hashtags; keeping 15 or fewer is recommended (first 3 display above the title).`
+    );
+  }
 
   const tagChars = youtubeTagsCharCount(m.tags);
   if (tagChars > 500) errors.push(`YouTube tags total ${tagChars}/500 characters.`);
@@ -244,6 +430,35 @@ export function validateInstagramMetadata(m: InstagramMetadata): MetadataValidat
   if (m.collaborators.length > 3) {
     errors.push(`Instagram allows at most 3 collaborators (found ${m.collaborators.length}).`);
   }
+
+  let hasHandles = false;
+  for (const rawCollab of m.collaborators) {
+    hasHandles = true;
+    const check = validateInstagramUsername(rawCollab);
+    if (!check.valid && check.error) {
+      errors.push(`Collaborator: ${check.error}`);
+    }
+  }
+  for (const rawTag of m.userTags) {
+    hasHandles = true;
+    const check = validateInstagramUsername(rawTag);
+    if (!check.valid && check.error) {
+      errors.push(`User tag: ${check.error}`);
+    }
+  }
+  for (const mention of extractInstagramMentions(m.caption)) {
+    hasHandles = true;
+    const check = validateInstagramUsername(mention);
+    if (!check.valid && check.error) {
+      errors.push(`Caption mention: ${check.error}`);
+    }
+  }
+  if (hasHandles) {
+    warnings.push(
+      "Private or nonexistent Instagram accounts in mentions, tags, or collaborators can still cause Meta to reject the Reel."
+    );
+  }
+
   if (m.paidPromotionNote) {
     warnings.push(
       "Instagram Content Publishing API does not expose a paid-partnership toggle yet. Add the label in the Instagram app after publishing if required."
@@ -306,6 +521,215 @@ export function validateTikTokMetadata(
   }
 
   return { valid: errors.length === 0, errors, warnings };
+}
+
+export function checkTokenExpiryForSchedule(params: {
+  platform: Platform;
+  accountName?: string;
+  expiresAt: string | null;
+  refreshExpiresAt: string | null;
+  scheduledFor: string | null;
+}): { ok: boolean; blocker?: string } {
+  if (!params.scheduledFor) return { ok: true };
+  const scheduledMs = Date.parse(params.scheduledFor);
+  if (Number.isNaN(scheduledMs)) return { ok: true };
+
+  const label = params.accountName
+    ? `${PLATFORM_LABELS[params.platform]} (${params.accountName})`
+    : PLATFORM_LABELS[params.platform];
+
+  // Facebook Page tokens and Instagram Unified Login tokens have no refresh flow in Relay.
+  if (params.platform === "facebook" || params.platform === "instagram") {
+    if (params.expiresAt) {
+      const expMs = Date.parse(params.expiresAt);
+      if (Number.isFinite(expMs) && expMs <= scheduledMs) {
+        return {
+          ok: false,
+          blocker: `${label} token expires (${new Date(expMs).toLocaleString()}) before the scheduled time (${new Date(scheduledMs).toLocaleString()}). Reconnect in Connections before scheduling.`
+        };
+      }
+    }
+    return { ok: true };
+  }
+
+  // YouTube and TikTok auto-refresh access tokens as long as refreshExpiresAt hasn't passed.
+  if (params.refreshExpiresAt) {
+    const refreshExpMs = Date.parse(params.refreshExpiresAt);
+    if (Number.isFinite(refreshExpMs) && refreshExpMs <= scheduledMs) {
+      return {
+        ok: false,
+        blocker: `${label} refresh token expires (${new Date(refreshExpMs).toLocaleString()}) before the scheduled time (${new Date(scheduledMs).toLocaleString()}). Reconnect in Connections before scheduling.`
+      };
+    }
+  }
+  return { ok: true };
+}
+
+export interface ProviderFailureSummary {
+  category:
+    | "quota"
+    | "auth"
+    | "copyright"
+    | "restricted"
+    | "media_fetch"
+    | "invalid_mention"
+    | "timeout"
+    | "needs_check"
+    | "generic";
+  summary: string;
+}
+
+export function formatProviderFailureReason(
+  errorCode: string | null | undefined,
+  errorMessage: string | null | undefined,
+  status?: string | null
+): ProviderFailureSummary {
+  const code = (errorCode ?? "").toUpperCase();
+  const baseCode = code.split("/")[0];
+  const subCode = code.includes("/") ? code.split("/")[1] : "";
+  const msg = (errorMessage ?? "").toLowerCase();
+
+  // Token expired / revoked
+  if (
+    code.includes("AUTH") ||
+    code.includes("TOKEN") ||
+    code === "NEEDS_RECONNECT" ||
+    baseCode === "190" ||
+    code.includes("INVALID_GRANT") ||
+    code.includes("ACCESS_TOKEN_INVALID") ||
+    code === "HTTP_401" ||
+    msg.includes("token has expired") ||
+    msg.includes("session has expired") ||
+    msg.includes("invalid oauth access token") ||
+    msg.includes("revoked")
+  ) {
+    return {
+      category: "auth",
+      summary: "Account connection expired or was revoked. Reconnect this account in Connections and retry."
+    };
+  }
+
+  // Quota / publishing limit reached
+  if (
+    subCode === "2207042" ||
+    baseCode === "9" ||
+    baseCode === "4" ||
+    baseCode === "17" ||
+    baseCode === "32" ||
+    baseCode === "613" ||
+    code.includes("RATE") ||
+    code.includes("QUOTA") ||
+    code === "IG_PUBLISHING_LIMIT_REACHED" ||
+    code === "HTTP_429" ||
+    msg.includes("publishing limit") ||
+    msg.includes("quota exceeded") ||
+    msg.includes("rate limit") ||
+    msg.includes("too many requests") ||
+    msg.includes("uploadlimitexceeded")
+  ) {
+    return {
+      category: "quota",
+      summary: "Platform publishing quota or rate limit reached. Wait for the limit window to reset and retry."
+    };
+  }
+
+  // Media fetch failure (B2 / presigned URL / Meta download)
+  if (
+    code === "STORAGE_MEDIA_UNREACHABLE" ||
+    subCode === "2207026" ||
+    subCode === "2207006" ||
+    subCode === "2207052" ||
+    msg.includes("could not fetch") ||
+    msg.includes("failed to download") ||
+    msg.includes("media uri") ||
+    msg.includes("video url") ||
+    msg.includes("file_url") ||
+    msg.includes("unreachable")
+  ) {
+    return {
+      category: "media_fetch",
+      summary: "Could not read the video file from storage (Backblaze B2) when sending to the platform. Check the file exists and retry."
+    };
+  }
+
+  // Copyright / music block
+  if (
+    subCode === "2207050" ||
+    code.includes("COPYRIGHT") ||
+    msg.includes("copyright") ||
+    msg.includes("music rights") ||
+    msg.includes("blocked audio") ||
+    msg.includes("audio track") ||
+    msg.includes("licensed music")
+  ) {
+    return {
+      category: "copyright",
+      summary: "Blocked due to a copyright or licensed music claim. Replace or mute the restricted audio and re-upload."
+    };
+  }
+
+  // Invalid mention / collaborator / user tag
+  if (
+    code.includes("COLLABORATOR") ||
+    code.includes("MENTION") ||
+    msg.includes("collaborator") ||
+    msg.includes("user_tag") ||
+    msg.includes("invalid username") ||
+    msg.includes("cannot invite") ||
+    msg.includes("private account") ||
+    msg.includes("mention")
+  ) {
+    return {
+      category: "invalid_mention",
+      summary: "A tagged username, mention, or collaborator is invalid, private, or cannot be invited. Edit the caption/collaborators and retry."
+    };
+  }
+
+  // Account restricted / policy block
+  if (
+    baseCode === "368" ||
+    baseCode === "200" ||
+    baseCode === "10" ||
+    code.includes("RESTRICTED") ||
+    code.includes("PERMISSION") ||
+    msg.includes("restricted") ||
+    msg.includes("temporarily blocked") ||
+    msg.includes("community guidelines") ||
+    msg.includes("suspended") ||
+    msg.includes("account is disabled") ||
+    msg.includes("not permitted") ||
+    msg.includes("permission")
+  ) {
+    return {
+      category: "restricted",
+      summary: "Account is restricted or missing permission to publish this content. Check the account status in the platform app or Meta Business Suite."
+    };
+  }
+
+  // Timeout / network
+  if (
+    code.includes("TIMEOUT") ||
+    code.includes("NETWORK") ||
+    msg.includes("timed out") ||
+    msg.includes("fetch failed")
+  ) {
+    return {
+      category: "timeout",
+      summary: "The platform took too long to respond. Check the destination account before retrying to avoid duplicate posts."
+    };
+  }
+
+  if (status === "needs_check") {
+    return {
+      category: "needs_check",
+      summary: "Outcome is uncertain — check the platform before retrying to avoid duplicate posts."
+    };
+  }
+
+  return {
+    category: "generic",
+    summary: "Publishing failed on this platform. Review the technical details below before retrying."
+  };
 }
 
 export const PLATFORM_LABELS: Record<Platform, string> = {

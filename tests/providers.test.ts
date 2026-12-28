@@ -113,6 +113,12 @@ test("Instagram 3-step container -> poll FINISHED -> publish with is_ai_generate
     const url = String(input);
     const method = init?.method ?? "GET";
 
+    if (method === "HEAD" && url.startsWith("https://r2.example.com")) {
+      return new Response(null, {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": "1024" }
+      });
+    }
     if (method === "POST" && url.endsWith("/acc-123/media")) {
       mediaPayload = JSON.parse(String(init?.body));
       return new Response(JSON.stringify({ id: "cont-42" }), { status: 200 });
@@ -179,6 +185,12 @@ test("Facebook Page Reels 3-phase upload skips duplicate finish on retry", async
   const calledPhases: string[] = [];
   const mockFetch: typeof fetch = async (input, init) => {
     const url = String(input);
+    if (init?.method === "HEAD" && url.startsWith("https://r2.example.com")) {
+      return new Response(null, {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": "1024" }
+      });
+    }
     if (init?.method === "POST" && url.endsWith("/video_reels")) {
       const body = JSON.parse(String(init.body));
       calledPhases.push(body.upload_phase);

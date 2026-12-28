@@ -114,10 +114,22 @@ export interface PublishTargetItem {
   accountId: string;
   metadata: YouTubeMetadata | InstagramMetadata | FacebookMetadata | TikTokMetadata;
   scheduledFor?: string | null;
+  isCaptionOverride?: boolean;
+}
+
+export interface PublishTargetResult {
+  accountId: string;
+  platform: Platform;
+  accountName: string;
+  status: "created" | "already_published" | "active_exists";
+  postId: string | null;
+  postStatus: PostStatus | null;
+  publishedUrl: string | null;
 }
 
 export interface PublishPayload {
   scheduledFor?: string | null;
+  allowRepublish?: boolean;
   targets?: PublishTargetItem[];
   // Backwards-compatible legacy shape
   platforms?: {
@@ -324,6 +336,7 @@ export interface ConfigStatusDTO {
   providersConfigured: Record<OAuthProvider, boolean>;
   redirectUris: Record<OAuthProvider, string>;
   r2CleanupDays: number;
+  lastCronTickAt?: string | null;
 }
 
 export interface PendingFacebookPage {

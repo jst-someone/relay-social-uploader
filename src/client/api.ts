@@ -155,7 +155,12 @@ export const api = {
       keep?: boolean;
     }
   ) =>
-    request<{ ok: boolean; createdCount: number }>(`/api/videos/${videoId}/publish`, {
+    request<{
+      ok: boolean;
+      createdCount: number;
+      results?: import("../shared/types").PublishTargetResult[];
+      warnings?: string[];
+    }>(`/api/videos/${videoId}/publish`, {
       method: "POST",
       body: JSON.stringify(payload)
     }),

@@ -4,18 +4,23 @@ import { requireAuth } from "../auth.js";
 import { config } from "../config.js";
 import { query, withTransaction } from "../db.js";
 import { runJobTick } from "../jobs/runner.js";
+import { checkInstagramPublishingLimit } from "../providers/instagram.js";
 import { deleteObject, getPresignedGetUrl, isR2Configured } from "../storage.js";
+import { getValidToken } from "../tokens.js";
 import type {
   FacebookMetadata,
   InstagramMetadata,
   Platform,
   PlatformPostDTO,
+  PublishTargetResult,
   TikTokMetadata,
   ValidationMap,
   VideoDTO,
   YouTubeMetadata
 } from "../../shared/types.js";
 import {
+  checkTokenExpiryForSchedule,
+  composePlatformCaption,
   validateFacebookMetadata,
   validateInstagramMetadata,
   validateTikTokMetadata,
@@ -309,12 +314,14 @@ const publishSchema = z.object({
   tags: z.array(z.string()).optional(),
   keep: z.boolean().optional(),
   scheduledFor: z.string().datetime().nullable().optional(),
+  allowRepublish: z.boolean().optional(),
   targets: z
     .array(
       z.object({
         platform: z.enum(["youtube", "instagram", "facebook", "tiktok"]),
         accountId: z.string().uuid(),
         scheduledFor: z.string().datetime().nullable().optional(),
+        isCaptionOverride: z.boolean().optional(),
         metadata: z.record(z.unknown())
       })
     )
@@ -354,6 +361,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
     accountId: string;
     metadata: Record<string, unknown>;
     scheduledFor: string | null;
+    isCaptionOverride: boolean;
   }> = [];
 
   if (parsed.data.targets && parsed.data.targets.length > 0) {
@@ -361,8 +369,9 @@ videosRouter.post("/:id/publish", async (req, res) => {
       rawTargets.push({
         platform: t.platform,
         accountId: t.accountId,
-        metadata: t.metadata,
-        scheduledFor: t.scheduledFor ?? parsed.data.scheduledFor ?? null
+        metadata: { ...t.metadata },
+        scheduledFor: t.scheduledFor ?? parsed.data.scheduledFor ?? null,
+        isCaptionOverride: Boolean(t.isCaptionOverride)
       });
     }
   } else if (parsed.data.platforms) {
@@ -371,32 +380,36 @@ videosRouter.post("/:id/publish", async (req, res) => {
       rawTargets.push({
         platform: "youtube",
         accountId: p.youtube.accountId,
-        metadata: p.youtube.metadata as unknown as Record<string, unknown>,
-        scheduledFor: parsed.data.scheduledFor ?? p.youtube.metadata.publishAt ?? null
+        metadata: { ...(p.youtube.metadata as unknown as Record<string, unknown>) },
+        scheduledFor: parsed.data.scheduledFor ?? p.youtube.metadata.publishAt ?? null,
+        isCaptionOverride: false
       });
     }
     if (p.instagram?.enabled) {
       rawTargets.push({
         platform: "instagram",
         accountId: p.instagram.accountId,
-        metadata: p.instagram.metadata as unknown as Record<string, unknown>,
-        scheduledFor: parsed.data.scheduledFor ?? null
+        metadata: { ...(p.instagram.metadata as unknown as Record<string, unknown>) },
+        scheduledFor: parsed.data.scheduledFor ?? null,
+        isCaptionOverride: false
       });
     }
     if (p.facebook?.enabled) {
       rawTargets.push({
         platform: "facebook",
         accountId: p.facebook.accountId,
-        metadata: p.facebook.metadata as unknown as Record<string, unknown>,
-        scheduledFor: parsed.data.scheduledFor ?? p.facebook.metadata.scheduledPublishTime ?? null
+        metadata: { ...(p.facebook.metadata as unknown as Record<string, unknown>) },
+        scheduledFor: parsed.data.scheduledFor ?? p.facebook.metadata.scheduledPublishTime ?? null,
+        isCaptionOverride: false
       });
     }
     if (p.tiktok?.enabled) {
       rawTargets.push({
         platform: "tiktok",
         accountId: p.tiktok.accountId,
-        metadata: p.tiktok.metadata as unknown as Record<string, unknown>,
-        scheduledFor: parsed.data.scheduledFor ?? null
+        metadata: { ...(p.tiktok.metadata as unknown as Record<string, unknown>) },
+        scheduledFor: parsed.data.scheduledFor ?? null,
+        isCaptionOverride: false
       });
     }
   }
@@ -406,8 +419,49 @@ videosRouter.post("/:id/publish", async (req, res) => {
     return;
   }
 
+  // Deduplicate identical accountId entries within the same request
+  const seenAccountIds = new Set<string>();
+  const dedupedTargets = rawTargets.filter((t) => {
+    if (seenAccountIds.has(t.accountId)) return false;
+    seenAccountIds.add(t.accountId);
+    return true;
+  });
+
+  // Apply shared per-platform hashtag trimming so server matches Compose & automation
+  const warnings: string[] = [];
+  for (const t of dedupedTargets) {
+    if (t.platform === "instagram" && typeof t.metadata.caption === "string") {
+      const trimmed = composePlatformCaption(t.metadata.caption, [], "instagram", {
+        isExplicitOverride: t.isCaptionOverride
+      });
+      t.metadata.caption = trimmed.caption;
+      if (trimmed.droppedHashtags > 0) {
+        warnings.push(`Instagram will use ${trimmed.usedHashtags} of ${trimmed.totalHashtags} hashtags.`);
+      }
+      if (Array.isArray(t.metadata.collaborators)) {
+        t.metadata.collaborators = t.metadata.collaborators.map((c) =>
+          typeof c === "string" ? c.trim().replace(/^@/, "") : c
+        );
+      }
+      if (Array.isArray(t.metadata.userTags)) {
+        t.metadata.userTags = t.metadata.userTags.map((u) =>
+          typeof u === "string" ? u.trim().replace(/^@/, "") : u
+        );
+      }
+    } else if (t.platform === "youtube" && typeof t.metadata.description === "string" && !t.isCaptionOverride) {
+      const trimmed = composePlatformCaption(t.metadata.description, [], "youtube");
+      t.metadata.description = trimmed.caption;
+      if (trimmed.droppedHashtags > 0) {
+        warnings.push(`YouTube will use ${trimmed.usedHashtags} of ${trimmed.totalHashtags} hashtags.`);
+      }
+    } else if (t.platform === "tiktok" && typeof t.metadata.caption === "string") {
+      const trimmed = composePlatformCaption(t.metadata.caption, [], "tiktok");
+      t.metadata.caption = trimmed.caption;
+    }
+  }
+
   const validationErrors: string[] = [];
-  for (const t of rawTargets) {
+  for (const t of dedupedTargets) {
     const compat = video.validation_json?.[t.platform];
     if (compat && !compat.compatible) validationErrors.push(...compat.blockers);
 
@@ -417,6 +471,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
     } else if (t.platform === "instagram") {
       const check = validateInstagramMetadata(t.metadata as unknown as InstagramMetadata);
       if (!check.valid) validationErrors.push(...check.errors);
+      warnings.push(...check.warnings);
     } else if (t.platform === "facebook") {
       const check = validateFacebookMetadata(t.metadata as unknown as FacebookMetadata);
       if (!check.valid) validationErrors.push(...check.errors);
@@ -434,13 +489,23 @@ videosRouter.post("/:id/publish", async (req, res) => {
     return;
   }
 
-  const accountIds = Array.from(new Set(rawTargets.map((e) => e.accountId)));
-  const accRes = await query<{ id: string; platform: Platform; status: string }>(
-    `SELECT id, platform, status FROM social_accounts WHERE id = ANY($1::uuid[])`,
+  const accountIds = dedupedTargets.map((e) => e.accountId);
+  const accRes = await query<{
+    id: string;
+    name: string;
+    platform: Platform;
+    platform_account_id: string;
+    status: string;
+    expires_at: Date | null;
+    refresh_expires_at: Date | null;
+  }>(
+    `SELECT id, name, platform, platform_account_id, status, expires_at, refresh_expires_at
+     FROM social_accounts
+     WHERE id = ANY($1::uuid[])`,
     [accountIds]
   );
   const accMap = new Map(accRes.rows.map((a) => [a.id, a]));
-  for (const e of rawTargets) {
+  for (const e of dedupedTargets) {
     const acc = accMap.get(e.accountId);
     if (!acc || acc.platform !== e.platform) {
       res.status(400).json({ error: `Connected ${e.platform} account not found.` });
@@ -450,9 +515,71 @@ videosRouter.post("/:id/publish", async (req, res) => {
       res.status(400).json({ error: `Your ${e.platform} account needs reconnection before publishing.` });
       return;
     }
+    // Preflight: scheduled time vs token expiry
+    const isFutureScheduled =
+      e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now() + 60_000;
+    if (isFutureScheduled) {
+      const expiryCheck = checkTokenExpiryForSchedule({
+        platform: e.platform,
+        accountName: acc.name,
+        expiresAt: acc.expires_at ? acc.expires_at.toISOString() : null,
+        refreshExpiresAt: acc.refresh_expires_at ? acc.refresh_expires_at.toISOString() : null,
+        scheduledFor: e.scheduledFor
+      });
+      if (!expiryCheck.ok && expiryCheck.blocker) {
+        res.status(400).json({ error: expiryCheck.blocker });
+        return;
+      }
+    }
   }
 
-  const createdPosts = await withTransaction(async (client) => {
+  const allowRepublish = Boolean(parsed.data.allowRepublish);
+
+  // Check existing posts before running external IG quota calls so already-published
+  // targets don't get falsely blocked by quota when merely reporting "already_published".
+  const existingRes = await query<PostDbRow>(
+    `SELECT DISTINCT ON (social_account_id) *
+     FROM platform_posts
+     WHERE video_id = $1 AND social_account_id = ANY($2::uuid[])
+     ORDER BY social_account_id,
+       CASE WHEN status IN ('queued','uploading','processing','scheduled','paused') THEN 0 ELSE 1 END,
+       created_at DESC`,
+    [videoId, accountIds]
+  );
+  const existingByAccount = new Map(existingRes.rows.map((r) => [r.social_account_id, r]));
+
+  // Preflight: query Instagram content_publishing_limit for targets we are actually about to queue now
+  for (const e of dedupedTargets) {
+    if (e.platform !== "instagram") continue;
+    const isFutureScheduled =
+      e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now() + 60_000;
+    if (isFutureScheduled) continue;
+    const existing = existingByAccount.get(e.accountId);
+    if (existing && !allowRepublish) continue;
+    const acc = accMap.get(e.accountId)!;
+    try {
+      const token = await getValidToken(acc.id);
+      const quota = await checkInstagramPublishingLimit(acc.platform_account_id, token.accessToken);
+      if (quota.warning) {
+        warnings.push(`${acc.name}: ${quota.warning}`);
+      } else if (quota.exhausted) {
+        const windowHours = quota.quotaDurationSec
+          ? Math.max(1, Math.round(quota.quotaDurationSec / 3600))
+          : 24;
+        res.status(429).json({
+          error: `Instagram publishing limit reached for ${acc.name} (${quota.quotaUsage}/${quota.quotaTotal} used in the rolling ${windowHours}-hour window). Wait for a slot to roll off or schedule later.`,
+          code: "IG_PUBLISHING_LIMIT_REACHED"
+        });
+        return;
+      }
+    } catch (err) {
+      warnings.push(
+        `${acc.name}: Could not check Instagram publishing limit (${err instanceof Error ? err.message : "error"}).`
+      );
+    }
+  }
+
+  const txResult = await withTransaction(async (client) => {
     const vSets: string[] = ["updated_at = NOW()"];
     const vParams: unknown[] = [videoId];
     if (parsed.data.title !== undefined) {
@@ -477,18 +604,64 @@ videosRouter.post("/:id/publish", async (req, res) => {
     }
     await client.query(`UPDATE videos SET ${vSets.join(", ")} WHERE id = $1`, vParams);
 
-    const rows: PostDbRow[] = [];
-    for (const e of rawTargets) {
+    const createdRows: PostDbRow[] = [];
+    const results: PublishTargetResult[] = [];
+
+    for (const e of dedupedTargets) {
+      const acc = accMap.get(e.accountId)!;
       const isFutureScheduled =
         e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now() + 60_000;
       const initialStatus = isFutureScheduled ? "scheduled" : "queued";
 
-      // UNIQUE (video_id, social_account_id) prevents double posting
+      // Lock latest existing row for this (video, account) inside transaction
+      const priorRes = await client.query<PostDbRow>(
+        `SELECT * FROM platform_posts
+         WHERE video_id = $1 AND social_account_id = $2
+         ORDER BY
+           CASE WHEN status IN ('queued','uploading','processing','scheduled','paused') THEN 0 ELSE 1 END,
+           created_at DESC
+         LIMIT 1`,
+        [videoId, e.accountId]
+      );
+      const prior = priorRes.rows[0] ?? null;
+      const priorIsActive =
+        prior != null &&
+        ["queued", "uploading", "processing", "scheduled", "paused"].includes(prior.status);
+
+      if (priorIsActive) {
+        results.push({
+          accountId: e.accountId,
+          platform: e.platform,
+          accountName: acc.name,
+          status: "active_exists",
+          postId: prior.id,
+          postStatus: prior.status,
+          publishedUrl: prior.published_url
+        });
+        continue;
+      }
+
+      if (prior && !allowRepublish) {
+        results.push({
+          accountId: e.accountId,
+          platform: e.platform,
+          accountName: acc.name,
+          status: "already_published",
+          postId: prior.id,
+          postStatus: prior.status,
+          publishedUrl: prior.published_url
+        });
+        continue;
+      }
+
+      // Partial unique index idx_platform_posts_active_unique guards against concurrent double-submit
       const ins = await client.query<PostDbRow>(
         `INSERT INTO platform_posts (
            video_id, social_account_id, platform, metadata_json, status, scheduled_for
          ) VALUES ($1, $2, $3, $4::jsonb, $5, $6)
-         ON CONFLICT (video_id, social_account_id) DO NOTHING
+         ON CONFLICT (video_id, social_account_id)
+           WHERE status IN ('queued', 'uploading', 'processing', 'scheduled', 'paused')
+           DO NOTHING
          RETURNING *`,
         [
           videoId,
@@ -499,9 +672,31 @@ videosRouter.post("/:id/publish", async (req, res) => {
           isFutureScheduled ? e.scheduledFor : null
         ]
       );
-      if (ins.rows[0]) rows.push(ins.rows[0]);
+      if (ins.rows[0]) {
+        createdRows.push(ins.rows[0]);
+        results.push({
+          accountId: e.accountId,
+          platform: e.platform,
+          accountName: acc.name,
+          status: "created",
+          postId: ins.rows[0].id,
+          postStatus: ins.rows[0].status,
+          publishedUrl: ins.rows[0].published_url
+        });
+      } else {
+        // Concurrent request won the race to insert an active row
+        results.push({
+          accountId: e.accountId,
+          platform: e.platform,
+          accountName: acc.name,
+          status: "active_exists",
+          postId: prior?.id ?? null,
+          postStatus: prior?.status ?? null,
+          publishedUrl: prior?.published_url ?? null
+        });
+      }
     }
-    return rows;
+    return { createdRows, results };
   }).catch((err: { httpStatus?: number; message?: string }) => {
     if (err?.httpStatus) {
       res.status(err.httpStatus).json({ error: err.message || "Conflict." });
@@ -509,9 +704,9 @@ videosRouter.post("/:id/publish", async (req, res) => {
     }
     throw err;
   });
-  if (!createdPosts) return;
+  if (!txResult) return;
 
-  if (createdPosts.some((p) => p.status === "queued")) {
+  if (txResult.createdRows.some((p) => p.status === "queued")) {
     setImmediate(() => {
       void runJobTick();
     });
@@ -519,8 +714,10 @@ videosRouter.post("/:id/publish", async (req, res) => {
 
   res.status(201).json({
     ok: true,
-    createdCount: createdPosts.length,
-    posts: createdPosts.map(postToDto)
+    createdCount: txResult.createdRows.length,
+    results: txResult.results,
+    warnings: Array.from(new Set(warnings)),
+    posts: txResult.createdRows.map(postToDto)
   });
 });
 

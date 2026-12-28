@@ -110,12 +110,25 @@ authRouter.post("/logout", async (req, res) => {
   res.json({ ok: true });
 });
 
+async function getLastCronTickAt(): Promise<string | null> {
+  try {
+    const res = await query<{ value_json: { lastCronTickAt?: unknown } | null }>(
+      `SELECT value_json FROM app_settings WHERE key = 'scheduler_status'`
+    );
+    const val = res.rows[0]?.value_json?.lastCronTickAt;
+    return typeof val === "string" && val ? val : null;
+  } catch {
+    return null;
+  }
+}
+
 authRouter.get("/me", async (req, res) => {
   const session = await getSessionFromRequest(req);
   if (!session) {
     res.status(401).json({ authenticated: false });
     return;
   }
+  const lastCronTickAt = await getLastCronTickAt();
   const dto: ConfigStatusDTO = {
     email: session.email,
     features: {
@@ -136,12 +149,14 @@ authRouter.get("/me", async (req, res) => {
       instagram: getRedirectUri("instagram"),
       tiktok: getRedirectUri("tiktok")
     },
-    r2CleanupDays: config.r2CleanupDays
+    r2CleanupDays: config.r2CleanupDays,
+    lastCronTickAt
   };
   res.json({ authenticated: true, ...dto });
 });
 
-authRouter.get("/config", requireAuth, (_req, res) => {
+authRouter.get("/config", requireAuth, async (_req, res) => {
+  const lastCronTickAt = await getLastCronTickAt();
   const dto: ConfigStatusDTO = {
     email: config.adminEmail,
     features: {
@@ -162,7 +177,8 @@ authRouter.get("/config", requireAuth, (_req, res) => {
       instagram: getRedirectUri("instagram"),
       tiktok: getRedirectUri("tiktok")
     },
-    r2CleanupDays: config.r2CleanupDays
+    r2CleanupDays: config.r2CleanupDays,
+    lastCronTickAt
   };
   res.json(dto);
 });

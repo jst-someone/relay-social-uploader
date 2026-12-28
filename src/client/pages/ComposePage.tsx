@@ -23,6 +23,7 @@ import type {
   InstagramMetadata,
   Platform,
   PublishTargetItem,
+  PublishTargetResult,
   SocialAccountDTO,
   TikTokMetadata,
   ValidationMap,
@@ -30,10 +31,13 @@ import type {
   YouTubeMetadata
 } from "../../shared/types";
 import {
+  checkTokenExpiryForSchedule,
   composeCaptionWithHashtags,
+  composePlatformCaption,
   extractHashtags,
   formatBytes,
   formatDuration,
+  formatHashtagTrimNote,
   normalizeHashtags,
   PLATFORM_LABELS,
   utf8ByteLength,
@@ -51,6 +55,7 @@ import { AiAssistantModal } from "../components/AiAssistantDrawer";
 import { CoverPicker } from "../components/CoverPicker";
 import { PlatformIcon } from "../components/Icons";
 import { PlatformPreviewCard } from "../components/PlatformPreviewCard";
+import { SchedulerStatusNote } from "../components/SchedulerStatusNote";
 import { useToast } from "../components/Toast";
 
 type TabKey = "common" | Platform;
@@ -263,6 +268,7 @@ export function ComposePage({
 
   const [showReview, setShowReview] = useState(false);
   const [publishing, setPublishing] = useState(false);
+  const [publishResults, setPublishResults] = useState<PublishTargetResult[] | null>(null);
   const coverGenRef = useRef(0);
 
   useEffect(() => {
@@ -281,10 +287,40 @@ export function ComposePage({
     [commonCaption, hashtags]
   );
 
+  const captionResults = useMemo(
+    () => ({
+      youtube: composePlatformCaption(commonCaption, hashtags, "youtube"),
+      instagram: composePlatformCaption(commonCaption, hashtags, "instagram"),
+      facebook: composePlatformCaption(commonCaption, hashtags, "facebook"),
+      tiktok: composePlatformCaption(commonCaption, hashtags, "tiktok")
+    }),
+    [commonCaption, hashtags]
+  );
+
+  const igCaptionCustomized = igOverride.caption !== undefined;
+  const ytDescCustomized = ytOverride.description !== undefined;
+
+  const hashtagTrimNotes = useMemo(() => {
+    const notes: Array<{ platform: Platform; text: string }> = [];
+    if (!igCaptionCustomized) {
+      const note = formatHashtagTrimNote("instagram", captionResults.instagram);
+      if (note) notes.push({ platform: "instagram", text: note });
+    }
+    if (!ytDescCustomized) {
+      const note = formatHashtagTrimNote("youtube", captionResults.youtube);
+      if (note) notes.push({ platform: "youtube", text: note });
+    }
+    const ttNote = formatHashtagTrimNote("tiktok", captionResults.tiktok);
+    if (ttOverride.caption === undefined && ttNote) {
+      notes.push({ platform: "tiktok", text: ttNote });
+    }
+    return notes;
+  }, [captionResults, igCaptionCustomized, ytDescCustomized, ttOverride.caption]);
+
   const ytMeta: YouTubeMetadata = useMemo(
     () => ({
       title: (ytOverride.title ?? commonTitle).trimStart(),
-      description: ytOverride.description ?? composedCommonCaption,
+      description: ytOverride.description ?? captionResults.youtube.caption,
       tags: ytOverride.tags ?? [],
       categoryId: ytOverride.categoryId ?? "22",
       defaultLanguage: ytOverride.defaultLanguage ?? "en",
@@ -297,12 +333,12 @@ export function ComposePage({
       notifySubscribers: ytOverride.notifySubscribers !== false,
       publishAt: ytOverride.publishAt ? new Date(ytOverride.publishAt).toISOString() : null
     }),
-    [ytOverride, commonTitle, composedCommonCaption, aiGenerated, paidPromotion]
+    [ytOverride, commonTitle, captionResults.youtube.caption, aiGenerated, paidPromotion]
   );
 
   const igMeta: InstagramMetadata = useMemo(
     () => ({
-      caption: igOverride.caption ?? composedCommonCaption,
+      caption: igOverride.caption ?? captionResults.instagram.caption,
       shareToFeed: igOverride.shareToFeed !== false,
       thumbOffsetMs: coverKey ? null : Math.round(coverTimestampSec * 1000),
       coverUrl: null,
@@ -313,13 +349,13 @@ export function ComposePage({
       isAiGenerated: igOverride.isAiGenerated ?? aiGenerated,
       paidPromotionNote: igOverride.paidPromotionNote ?? paidPromotion
     }),
-    [igOverride, composedCommonCaption, coverKey, coverTimestampSec, aiGenerated, paidPromotion]
+    [igOverride, captionResults.instagram.caption, coverKey, coverTimestampSec, aiGenerated, paidPromotion]
   );
 
   const fbMeta: FacebookMetadata = useMemo(
     () => ({
       title: fbOverride.title ?? commonTitle,
-      description: fbOverride.description ?? composedCommonCaption,
+      description: fbOverride.description ?? captionResults.facebook.caption,
       videoState: fbOverride.videoState ?? "PUBLISHED",
       scheduledPublishTime: fbOverride.scheduledPublishTime
         ? new Date(fbOverride.scheduledPublishTime).toISOString()
@@ -328,13 +364,13 @@ export function ComposePage({
       isAiGenerated: fbOverride.isAiGenerated ?? aiGenerated,
       paidPromotionNote: fbOverride.paidPromotionNote ?? paidPromotion
     }),
-    [fbOverride, commonTitle, composedCommonCaption, aiGenerated, paidPromotion]
+    [fbOverride, commonTitle, captionResults.facebook.caption, aiGenerated, paidPromotion]
   );
 
   const ttMeta: TikTokMetadata = useMemo(
     () => ({
       mode: directPostAllowed && ttOverride.mode === "direct" ? "direct" : "draft",
-      caption: ttOverride.caption ?? composedCommonCaption,
+      caption: ttOverride.caption ?? captionResults.tiktok.caption,
       privacyLevel: ttOverride.privacyLevel ?? "",
       allowComment: Boolean(ttOverride.allowComment),
       allowDuet: Boolean(ttOverride.allowDuet),
@@ -345,7 +381,7 @@ export function ComposePage({
       musicUsageConsent: Boolean(ttOverride.musicUsageConsent),
       videoCoverTimestampMs: Math.round(coverTimestampSec * 1000)
     }),
-    [ttOverride, directPostAllowed, composedCommonCaption, aiGenerated, paidPromotion, coverTimestampSec]
+    [ttOverride, directPostAllowed, captionResults.tiktok.caption, aiGenerated, paidPromotion, coverTimestampSec]
   );
 
   const metaChecks = useMemo(
@@ -648,7 +684,26 @@ export function ComposePage({
     }
   };
 
-  const handleConfirmPublish = async () => {
+  const scheduleExpiryBlockers = useMemo(() => {
+    if (scheduleMode !== "schedule" || !scheduleLocal) return [];
+    const parsedMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
+    if (Number.isNaN(parsedMs)) return [];
+    const scheduledIso = new Date(parsedMs).toISOString();
+    const blockers: string[] = [];
+    for (const acc of readyAccounts) {
+      const check = checkTokenExpiryForSchedule({
+        platform: acc.platform,
+        accountName: acc.name,
+        expiresAt: acc.expiresAt,
+        refreshExpiresAt: acc.refreshExpiresAt,
+        scheduledFor: scheduledIso
+      });
+      if (!check.ok && check.blocker) blockers.push(check.blocker);
+    }
+    return blockers;
+  }, [scheduleMode, scheduleLocal, localTz, readyAccounts]);
+
+  const handleConfirmPublish = async (allowRepublish = false, onlyAccountIds?: string[]) => {
     if (!upload.videoId) return;
     let scheduledForUtc: string | null = null;
     if (scheduleMode === "schedule") {
@@ -661,12 +716,21 @@ export function ComposePage({
         notify("Scheduled time must be at least 1 minute in the future.", "error");
         return;
       }
+      if (scheduleExpiryBlockers.length > 0) {
+        notify(scheduleExpiryBlockers[0], "error");
+        return;
+      }
       scheduledForUtc = new Date(parsedMs).toISOString();
     }
 
+    const activeTargets = onlyAccountIds
+      ? readyAccounts.filter((acc) => onlyAccountIds.includes(acc.id))
+      : readyAccounts;
+    if (activeTargets.length === 0) return;
+
     setPublishing(true);
     try {
-      const targets: PublishTargetItem[] = readyAccounts.map((acc) => {
+      const targets: PublishTargetItem[] = activeTargets.map((acc) => {
         const effectiveAi = Object.prototype.hasOwnProperty.call(aiAccountOverrides, acc.id)
           ? aiAccountOverrides[acc.id]
           : acc.defaultAiGenerated || aiGenerated;
@@ -675,6 +739,7 @@ export function ComposePage({
             platform: "youtube",
             accountId: acc.id,
             scheduledFor: scheduledForUtc,
+            isCaptionOverride: ytDescCustomized,
             metadata: { ...ytMeta, containsSyntheticMedia: effectiveAi }
           };
         }
@@ -683,6 +748,7 @@ export function ComposePage({
             platform: "instagram",
             accountId: acc.id,
             scheduledFor: scheduledForUtc,
+            isCaptionOverride: igCaptionCustomized,
             metadata: { ...igMeta, isAiGenerated: effectiveAi }
           };
         }
@@ -691,6 +757,7 @@ export function ComposePage({
             platform: "facebook",
             accountId: acc.id,
             scheduledFor: scheduledForUtc,
+            isCaptionOverride: fbOverride.description !== undefined,
             metadata: { ...fbMeta, isAiGenerated: effectiveAi }
           };
         }
@@ -698,6 +765,7 @@ export function ComposePage({
           platform: "tiktok",
           accountId: acc.id,
           scheduledFor: scheduledForUtc,
+          isCaptionOverride: ttOverride.caption !== undefined,
           metadata: { ...ttMeta, isAigc: effectiveAi }
         };
       });
@@ -708,23 +776,59 @@ export function ComposePage({
         folderId: folderId || null,
         keep: keepVideo,
         scheduledFor: scheduledForUtc,
+        allowRepublish,
         targets
       });
+
+      if (res.warnings && res.warnings.length > 0) {
+        notify(res.warnings[0], "info");
+      }
+
+      const results = res.results ?? [];
+      const alreadyPub = results.filter((r) => r.status === "already_published");
+      const activeExists = results.filter((r) => r.status === "active_exists");
+
+      if (!allowRepublish && alreadyPub.length > 0) {
+        setPublishResults(results);
+        if (res.createdCount > 0) {
+          notify(
+            `Queued ${res.createdCount} account(s). ${alreadyPub.length} account(s) were already published — confirm below to post again.`,
+            "info"
+          );
+        } else {
+          notify(
+            `Already published to ${alreadyPub.map((r) => r.accountName).join(", ")}. Confirm below if you want to post again.`,
+            "info"
+          );
+        }
+        return;
+      }
+
+      setPublishResults(null);
       setShowReview(false);
       if (res.createdCount === 0) {
-        notify("These accounts already have a post queued or published for this video.", "info");
-      } else if (res.createdCount < readyAccounts.length) {
-        const skipped = readyAccounts.length - res.createdCount;
+        if (activeExists.length > 0) {
+          notify(
+            `Already queued or scheduled for ${activeExists.map((r) => r.accountName).join(", ")}.`,
+            "info"
+          );
+        } else {
+          notify("These accounts already have a post queued or published for this video.", "info");
+        }
+      } else if (res.createdCount < activeTargets.length) {
+        const skipped = activeTargets.length - res.createdCount;
         notify(
           scheduledForUtc
-            ? `Scheduled ${res.createdCount} account(s) (${skipped} skipped — already posted/queued).`
-            : `Queued ${res.createdCount} account(s) (${skipped} skipped — already posted/queued).`,
+            ? `Scheduled ${res.createdCount} account(s) (${skipped} skipped — already active/posted).`
+            : `Queued ${res.createdCount} account(s) (${skipped} skipped — already active/posted).`,
           "info"
         );
       } else {
         notify(
           scheduledForUtc
             ? `Scheduled ${res.createdCount} account(s) for ${new Date(scheduledForUtc).toLocaleString()}.`
+            : allowRepublish
+            ? `Queued repeat post to ${res.createdCount} account(s).`
             : `Queued publishing to ${res.createdCount} account(s).`,
           "success"
         );
@@ -1050,8 +1154,9 @@ export function ComposePage({
                         <Hash className="h-3 w-3" />
                         Hashtags
                       </label>
-                      <span className={`font-mono text-[11px] ${igHashtagCount > 5 ? "text-amber-400" : "text-ink-muted"}`}>
-                        {igHashtagCount} total {igHashtagCount > 5 ? "· IG warns >5" : ""}
+                      <span className={`font-mono text-[11px] ${captionResults.instagram.droppedHashtags > 0 ? "text-amber-400" : "text-ink-muted"}`}>
+                        {captionResults.facebook.totalHashtags} total
+                        {captionResults.instagram.droppedHashtags > 0 ? " · auto-trimmed per platform" : ""}
                       </span>
                     </div>
                     <div className="flex gap-2">
@@ -1060,13 +1165,21 @@ export function ComposePage({
                         type="text"
                         value={hashtagDraft}
                         onChange={(e) => setHashtagDraft(e.target.value)}
+                        onPaste={(e) => {
+                          const pasted = e.clipboardData.getData("text");
+                          if (pasted && /[\r\n,]/.test(pasted)) {
+                            e.preventDefault();
+                            setHashtags((prev) => normalizeHashtags([...prev, hashtagDraft, pasted]));
+                            setHashtagDraft("");
+                          }
+                        }}
                         onKeyDown={(e) => {
                           if (e.key === "Enter" || e.key === ",") {
                             e.preventDefault();
                             addHashtagsFromInput();
                           }
                         }}
-                        placeholder="Type tags like filmmaking shorts and press Enter"
+                        placeholder="Paste space, comma, or newline-separated tags and press Enter"
                         className="studio-input min-w-0 flex-1"
                       />
                       <button type="button" onClick={addHashtagsFromInput} className="studio-btn-secondary shrink-0 text-xs">
@@ -1093,10 +1206,19 @@ export function ComposePage({
                         ))}
                       </div>
                     )}
-                    {igHashtagCount > 5 && (
-                      <p className="text-[11px] text-amber-400">
-                        Instagram's app now caps Reels at 5 hashtags. You can still post more via API, or trim in the Instagram tab.
-                      </p>
+                    {hashtagTrimNotes.length > 0 && (
+                      <div className="rounded-lg border border-amber-500/25 bg-amber-500/10 px-3 py-2 space-y-0.5 text-[11px] text-amber-300">
+                        {hashtagTrimNotes.map((n) => (
+                          <p key={n.platform} className="font-medium">
+                            {n.text}
+                            {n.platform === "instagram"
+                              ? " (first 5 kept; override in the Instagram tab up to 30)."
+                              : n.platform === "youtube"
+                              ? " (first 15 kept; YouTube ignores all if >60)."
+                              : "."}
+                          </p>
+                        ))}
+                      </div>
                     )}
                   </div>
 
@@ -1193,13 +1315,24 @@ export function ComposePage({
                     />
                   </div>
                   <div className="space-y-1.5">
-                    <div className="flex justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="studio-label">Description</label>
-                      <span className="font-mono text-[11px] text-ink-muted">{utf8ByteLength(ytMeta.description)}/5000 bytes</span>
+                      <div className="flex items-center gap-2">
+                        {ytDescCustomized && (
+                          <button
+                            type="button"
+                            onClick={() => setYtOverride((p) => ({ ...p, description: undefined }))}
+                            className="text-[11px] text-ink-muted hover:text-ink underline"
+                          >
+                            Reset to auto ({captionResults.youtube.usedHashtags} tags)
+                          </button>
+                        )}
+                        <span className="font-mono text-[11px] text-ink-muted">{utf8ByteLength(ytMeta.description)}/5000 bytes</span>
+                      </div>
                     </div>
                     <textarea
                       rows={4}
-                      value={ytOverride.description ?? composedCommonCaption}
+                      value={ytOverride.description ?? captionResults.youtube.caption}
                       onChange={(e) => setYtOverride((p) => ({ ...p, description: e.target.value }))}
                       className="studio-input"
                     />
@@ -1267,15 +1400,26 @@ export function ComposePage({
               {activeTab === "instagram" && (
                 <div className="space-y-4">
                   <div className="space-y-1.5">
-                    <div className="flex justify-between">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
                       <label className="studio-label">Reels caption</label>
-                      <span className={`font-mono text-[11px] ${igMeta.caption.length > 2200 ? "text-rose-400" : "text-ink-muted"}`}>
-                        {igMeta.caption.length}/2200 · {igHashtagCount} hashtags
-                      </span>
+                      <div className="flex items-center gap-2">
+                        {igCaptionCustomized && (
+                          <button
+                            type="button"
+                            onClick={() => setIgOverride((p) => ({ ...p, caption: undefined }))}
+                            className="text-[11px] text-ink-muted hover:text-ink underline"
+                          >
+                            Reset to auto ({captionResults.instagram.usedHashtags} tags)
+                          </button>
+                        )}
+                        <span className={`font-mono text-[11px] ${igMeta.caption.length > 2200 || igHashtagCount > 30 ? "text-rose-400" : "text-ink-muted"}`}>
+                          {igMeta.caption.length}/2200 · {igHashtagCount}/{igCaptionCustomized ? 30 : 5} hashtags
+                        </span>
+                      </div>
                     </div>
                     <textarea
                       rows={4}
-                      value={igOverride.caption ?? composedCommonCaption}
+                      value={igOverride.caption ?? captionResults.instagram.caption}
                       onChange={(e) => setIgOverride((p) => ({ ...p, caption: e.target.value }))}
                       className="studio-input"
                     />
@@ -1328,7 +1472,7 @@ export function ComposePage({
                     <label className="studio-label">Description</label>
                     <textarea
                       rows={4}
-                      value={fbOverride.description ?? composedCommonCaption}
+                      value={fbOverride.description ?? captionResults.facebook.caption}
                       onChange={(e) => setFbOverride((p) => ({ ...p, description: e.target.value }))}
                       className="studio-input"
                     />
@@ -1494,7 +1638,7 @@ export function ComposePage({
                     </label>
                     <textarea
                       rows={3}
-                      value={ttOverride.caption ?? composedCommonCaption}
+                      value={ttOverride.caption ?? captionResults.tiktok.caption}
                       onChange={(e) => setTtOverride((p) => ({ ...p, caption: e.target.value }))}
                       className="studio-input"
                     />
@@ -1620,14 +1764,23 @@ export function ComposePage({
                       Use next free slot
                     </button>
                   </div>
+                  <SchedulerStatusNote lastCronTickAt={configStatus?.lastCronTickAt} compact />
+                  {scheduleExpiryBlockers.map((msg, i) => (
+                    <p key={i} className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1.5 text-[10px] text-rose-400">
+                      {msg}
+                    </p>
+                  ))}
                 </div>
               )}
             </div>
 
             <button
               type="button"
-              disabled={upload.phase !== "ready" || readyAccounts.length === 0}
-              onClick={() => setShowReview(true)}
+              disabled={upload.phase !== "ready" || readyAccounts.length === 0 || (scheduleMode === "schedule" && scheduleExpiryBlockers.length > 0)}
+              onClick={() => {
+                setPublishResults(null);
+                setShowReview(true);
+              }}
               className="studio-btn-primary w-full py-2.5"
             >
               {scheduleMode === "schedule" ? <CalendarClock className="h-4 w-4" /> : <Send className="h-4 w-4" />}
@@ -1648,9 +1801,13 @@ export function ComposePage({
           <div className="studio-card flex max-h-[92dvh] sm:max-h-[88vh] w-full max-w-2xl flex-col overflow-hidden rounded-t-2xl rounded-b-none sm:rounded-xl">
             <div className="flex items-center justify-between gap-2 border-b border-border px-4 sm:px-5 py-3.5 sm:py-4">
               <div className="min-w-0">
-                <h2 className="text-sm sm:text-base font-semibold text-ink">Review exact text before {scheduleMode === "schedule" ? "scheduling" : "publishing"}</h2>
+                <h2 className="text-sm sm:text-base font-semibold text-ink">
+                  {publishResults ? "Already published to some accounts" : `Review exact text before ${scheduleMode === "schedule" ? "scheduling" : "publishing"}`}
+                </h2>
                 <p className="text-xs text-ink-secondary">
-                  {scheduleMode === "schedule" && scheduleLocal
+                  {publishResults
+                    ? "Choose whether to keep existing posts or explicitly post again."
+                    : scheduleMode === "schedule" && scheduleLocal
                     ? `Scheduled for ${new Date(scheduleLocal).toLocaleString()} (${localTz}).`
                     : "Confirm titles, captions, AI labels, and privacy settings — API labels often can't be edited later."}
                 </p>
@@ -1658,7 +1815,10 @@ export function ComposePage({
               <button
                 type="button"
                 disabled={publishing}
-                onClick={() => setShowReview(false)}
+                onClick={() => {
+                  setPublishResults(null);
+                  setShowReview(false);
+                }}
                 className="studio-btn-ghost p-2 shrink-0"
                 aria-label="Close review"
               >
@@ -1667,6 +1827,36 @@ export function ComposePage({
             </div>
 
             <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4">
+              {publishResults && (
+                <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
+                  {publishResults.map((r) => (
+                    <div key={r.accountId} className="flex flex-wrap items-center justify-between gap-2">
+                      <span className="inline-flex items-center gap-2 text-ink">
+                        <PlatformIcon platform={r.platform} className="h-3.5 w-3.5" />
+                        <span className="font-medium">{r.accountName}</span>
+                        <span className="text-ink-muted">
+                          {r.status === "created"
+                            ? `Queued (${r.postStatus})`
+                            : r.status === "active_exists"
+                            ? `Already active (${r.postStatus})`
+                            : `Already ${r.postStatus ?? "published"}`}
+                        </span>
+                      </span>
+                      {r.publishedUrl && (
+                        <a
+                          href={r.publishedUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="text-amber-300 underline hover:text-amber-200"
+                        >
+                          View existing
+                        </a>
+                      )}
+                    </div>
+                  ))}
+                </div>
+              )}
+
               {readyAccounts.map((acc) => {
                 const p = acc.platform;
                 const title = p === "youtube" ? ytMeta.title : p === "facebook" ? fbMeta.title : null;
@@ -1675,6 +1865,14 @@ export function ComposePage({
                 const effectiveAi = hasOverride
                   ? aiAccountOverrides[acc.id]
                   : acc.defaultAiGenerated || aiGenerated;
+                const trimNote =
+                  p === "instagram" && !igCaptionCustomized
+                    ? formatHashtagTrimNote("instagram", captionResults.instagram)
+                    : p === "youtube" && !ytDescCustomized
+                    ? formatHashtagTrimNote("youtube", captionResults.youtube)
+                    : p === "tiktok" && ttOverride.caption === undefined
+                    ? formatHashtagTrimNote("tiktok", captionResults.tiktok)
+                    : null;
 
                 return (
                   <div key={acc.id} className="rounded-xl border border-border bg-surface-elevated p-3.5 sm:p-4 space-y-2">
@@ -1707,6 +1905,7 @@ export function ComposePage({
                         )}
                       </div>
                     </div>
+                    {trimNote && <p className="text-[11px] text-amber-300">{trimNote}</p>}
                     {title && <p className="text-xs font-semibold text-ink break-words">{title}</p>}
                     <pre className="max-h-32 overflow-y-auto whitespace-pre-wrap rounded-lg border border-border bg-surface p-2.5 text-xs text-ink-secondary font-sans">
                       {body || "(empty)"}
@@ -1717,25 +1916,61 @@ export function ComposePage({
             </div>
 
             <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 border-t border-border px-4 sm:px-5 py-3.5 bg-surface-elevated safe-pb">
-              <button
-                type="button"
-                disabled={publishing}
-                onClick={() => setShowReview(false)}
-                className="studio-btn-secondary text-xs"
-              >
-                Back to edit
-              </button>
-              <button
-                type="button"
-                disabled={publishing || uploadingCover}
-                onClick={handleConfirmPublish}
-                className="studio-btn-primary text-xs"
-              >
-                {publishing || uploadingCover ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                {uploadingCover
-                  ? "Uploading cover..."
-                  : `Confirm & ${scheduleMode === "schedule" ? "schedule" : "publish"} (${readyAccounts.length})`}
-              </button>
+              {publishResults ? (
+                <>
+                  <button
+                    type="button"
+                    disabled={publishing}
+                    onClick={() => {
+                      const vid = upload.videoId;
+                      setPublishResults(null);
+                      setShowReview(false);
+                      if (vid && publishResults.some((r) => r.status === "created")) {
+                        onPublished(vid);
+                      }
+                    }}
+                    className="studio-btn-secondary text-xs"
+                  >
+                    {publishResults.some((r) => r.status === "created") ? "View queued posts" : "Cancel"}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={publishing || uploadingCover}
+                    onClick={() => {
+                      const ids = publishResults
+                        .filter((r) => r.status === "already_published")
+                        .map((r) => r.accountId);
+                      void handleConfirmPublish(true, ids);
+                    }}
+                    className="studio-btn-primary text-xs"
+                  >
+                    {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    Post again ({publishResults.filter((r) => r.status === "already_published").length})
+                  </button>
+                </>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    disabled={publishing}
+                    onClick={() => setShowReview(false)}
+                    className="studio-btn-secondary text-xs"
+                  >
+                    Back to edit
+                  </button>
+                  <button
+                    type="button"
+                    disabled={publishing || uploadingCover || (scheduleMode === "schedule" && scheduleExpiryBlockers.length > 0)}
+                    onClick={() => void handleConfirmPublish(false)}
+                    className="studio-btn-primary text-xs"
+                  >
+                    {publishing || uploadingCover ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                    {uploadingCover
+                      ? "Uploading cover..."
+                      : `Confirm & ${scheduleMode === "schedule" ? "schedule" : "publish"} (${readyAccounts.length})`}
+                  </button>
+                </>
+              )}
             </div>
           </div>
         </div>

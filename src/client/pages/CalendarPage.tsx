@@ -15,6 +15,7 @@ import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../
 import { PLATFORM_LABELS } from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
+import { SchedulerStatusNote } from "../components/SchedulerStatusNote";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
 
@@ -36,9 +37,11 @@ function sameDay(a: Date, b: Date): boolean {
 
 export function CalendarPage({
   displayTimezone,
+  lastCronTickAt,
   onOpenVideo
 }: {
   displayTimezone?: string;
+  lastCronTickAt?: string | null;
   onOpenVideo: (videoId: string) => void;
 }) {
   const { notify } = useToast();
@@ -215,6 +218,9 @@ export function CalendarPage({
           <p className="mt-1 text-sm text-ink-secondary">
             Unified UTC scheduler shown in your timezone (<span className="font-mono">{localTz}</span>).
           </p>
+          <div className="mt-1">
+            <SchedulerStatusNote lastCronTickAt={lastCronTickAt} />
+          </div>
         </div>
         <button
           type="button"
