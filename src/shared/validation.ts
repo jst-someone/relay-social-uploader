@@ -217,7 +217,8 @@ export function formatDuration(seconds: number | null): string {
 
 export function validateVideoForPlatforms(
   info: VideoProbeInfo,
-  probeError?: string | null
+  probeError?: string | null,
+  options?: { probeWarning?: string | null }
 ): ValidationMap {
   const mk = (): PlatformCompatibility => ({ compatible: true, blockers: [], warnings: [] });
   const result: ValidationMap = {
@@ -231,6 +232,10 @@ export function validateVideoForPlatforms(
   if (probeError) {
     for (const p of Object.keys(result) as Platform[]) {
       result[p].blockers.push(`Video inspection failed: ${probeError}`);
+    }
+  } else if (options?.probeWarning) {
+    for (const p of Object.keys(result) as Platform[]) {
+      result[p].warnings.push(options.probeWarning);
     }
   }
   const vCodec = (videoCodec ?? "").toLowerCase();

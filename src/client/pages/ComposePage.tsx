@@ -104,6 +104,7 @@ export function ComposePage({
   const { notify } = useToast();
   const fileInputRef = useRef<HTMLInputElement>(null);
   const abortRef = useRef<AbortController | null>(null);
+  const localProbeRef = useRef<{ durationSec?: number | null; width?: number | null; height?: number | null } | null>(null);
 
   const [dragOver, setDragOver] = useState(false);
   const [upload, setUpload] = useState<UploadState>(INITIAL_UPLOAD);
@@ -479,6 +480,11 @@ export function ComposePage({
         sizeBytes: file.size,
         mimeType: file.type || "video/mp4"
       };
+      localProbeRef.current = {
+        durationSec: localProbe.durationSec,
+        width: localProbe.width,
+        height: localProbe.height
+      };
       setProbe((prev) => prev ?? localProbe);
       setValidation((prev) => prev ?? validateVideoForPlatforms(localProbe));
     };
@@ -495,6 +501,7 @@ export function ComposePage({
     setLocalVideoUrl(objectUrl);
     coverGenRef.current++;
     pendingCoverRef.current = null;
+    localProbeRef.current = null;
     setUploadingCover(false);
     setAiAccountOverrides({});
     setPublishResults(null);
@@ -603,7 +610,11 @@ export function ComposePage({
       }
 
       setUpload((prev) => ({ ...prev, phase: "probing" }));
-      const complete = await api.completeUpload(init.videoId, completedParts);
+      const complete = await api.completeUpload(
+        init.videoId,
+        completedParts,
+        localProbeRef.current ?? undefined
+      );
       initializedVideoId = null;
       setProbe(complete.probe);
       setProbeError(complete.probeError);
@@ -618,7 +629,11 @@ export function ComposePage({
         pendingCoverRef.current = null;
         void uploadCoverBlobForVideo(init.videoId, pending.blob, pending.previewUrl, pending.contentType);
       }
-      notify("Upload complete & validated with FFprobe.", "success");
+      if (complete.probeError) {
+        notify("Upload complete — server video inspection skipped; using browser metadata.", "info");
+      } else {
+        notify("Upload complete & validated with FFprobe.", "success");
+      }
     } catch (err) {
       if (initializedVideoId) {
         await api.abortUpload(initializedVideoId).catch(() => undefined);

@@ -114,7 +114,15 @@ export const api = {
       method: "POST",
       body: JSON.stringify({ partNumbers })
     }),
-  completeUpload: (videoId: string, parts: Array<{ partNumber: number; etag: string }>) =>
+  completeUpload: (
+    videoId: string,
+    parts: Array<{ partNumber: number; etag: string }>,
+    clientProbe?: {
+      durationSec?: number | null;
+      width?: number | null;
+      height?: number | null;
+    }
+  ) =>
     request<{
       ok: boolean;
       videoId: string;
@@ -123,7 +131,7 @@ export const api = {
       validation: ValidationMap;
     }>(`/api/uploads/${videoId}/complete`, {
       method: "POST",
-      body: JSON.stringify({ parts })
+      body: JSON.stringify({ parts, ...(clientProbe ? { clientProbe } : {}) })
     }),
   abortUpload: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/abort`, { method: "POST" }),

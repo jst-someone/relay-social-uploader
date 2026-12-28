@@ -21,6 +21,51 @@ interface FfprobeOutput {
   };
 }
 
+/**
+ * Thrown when the ffprobe subprocess itself cannot complete (e.g. killed by OS
+ * SIGKILL/OOM on low-memory Render plans, timed out, or failed to spawn).
+ * Distinct from corrupt/non-video container errors so uploads aren't blocked.
+ */
+export class FfprobeUnavailableError extends Error {
+  readonly reason: "signal" | "timeout" | "spawn";
+  readonly signal: NodeJS.Signals | null;
+  constructor(message: string, reason: "signal" | "timeout" | "spawn", signal: NodeJS.Signals | null = null) {
+    super(message);
+    this.name = "FfprobeUnavailableError";
+    this.reason = reason;
+    this.signal = signal;
+  }
+}
+
+export function describeFfprobeExit(
+  code: number | null,
+  signal: NodeJS.Signals | null,
+  stderrText: string
+): Error {
+  const trimmed = stderrText.trim();
+  if (signal) {
+    const hint =
+      signal === "SIGKILL"
+        ? " (likely out of memory on server)"
+        : signal === "SIGSEGV" || signal === "SIGILL"
+        ? " (binary incompatible or crashed on server)"
+        : "";
+    return new FfprobeUnavailableError(
+      `ffprobe killed by signal ${signal}${hint}${trimmed ? `: ${trimmed}` : ""}`,
+      "signal",
+      signal
+    );
+  }
+  if (code === null) {
+    return new FfprobeUnavailableError(
+      `ffprobe exited without a status code${trimmed ? `: ${trimmed}` : " (process terminated externally)"}`,
+      "signal",
+      null
+    );
+  }
+  return new Error(trimmed || `ffprobe exited with code ${code}`);
+}
+
 function parseFps(rate?: string): number | null {
   if (!rate) return null;
   const parts = rate.split("/");
@@ -37,8 +82,9 @@ function parseFps(rate?: string): number | null {
 }
 
 /**
- * Probes a remote presigned R2 URL directly via ffprobe-static so nothing
- * is written to Render's ephemeral local disk.
+ * Probes a remote presigned Backblaze B2 URL directly via ffprobe-static so nothing
+ * is written to Render's ephemeral local disk. Uses low-memory flags (-threads 1,
+ * bounded probesize/analyzeduration) to avoid OOM SIGKILL on 512 MB instances.
  */
 export async function probeVideoUrl(
   url: string,
@@ -51,6 +97,12 @@ export async function probeVideoUrl(
     const args = [
       "-v",
       "error",
+      "-threads",
+      "1",
+      "-probesize",
+      "5000000",
+      "-analyzeduration",
+      "5000000",
       "-print_format",
       "json",
       "-show_format",
@@ -60,7 +112,10 @@ export async function probeVideoUrl(
       url
     ];
 
-    const proc = spawn(ffprobePath, args, { stdio: ["ignore", "pipe", "pipe"] });
+    const proc = spawn(ffprobePath, args, {
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, MALLOC_ARENA_MAX: "2" }
+    });
     const chunks: Buffer[] = [];
     const errChunks: Buffer[] = [];
     let stdoutBytes = 0;
@@ -72,7 +127,7 @@ export async function probeVideoUrl(
     const timer = setTimeout(() => {
       killed = true;
       proc.kill("SIGKILL");
-      reject(new Error("ffprobe timed out after 30 seconds."));
+      reject(new FfprobeUnavailableError("ffprobe timed out after 30 seconds.", "timeout", "SIGKILL"));
     }, 30_000);
 
     proc.stdout.on("data", (d: Buffer) => {
@@ -96,14 +151,16 @@ export async function probeVideoUrl(
     });
     proc.on("error", (err) => {
       clearTimeout(timer);
-      if (!killed) reject(err);
+      if (!killed) {
+        reject(new FfprobeUnavailableError(`ffprobe failed to start: ${err.message}`, "spawn", null));
+      }
     });
-    proc.on("close", (code) => {
+    proc.on("close", (code, signal) => {
       clearTimeout(timer);
       if (killed) return;
       if (code !== 0) {
-        const stderrText = Buffer.concat(errChunks).toString("utf8").trim();
-        reject(new Error(stderrText || `ffprobe exited with code ${code}`));
+        const stderrText = Buffer.concat(errChunks).toString("utf8");
+        reject(describeFfprobeExit(code, signal, stderrText));
         return;
       }
       resolve(Buffer.concat(chunks).toString("utf8"));

@@ -4,7 +4,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
 import { getPool, query, withAdvisoryLock } from "../db.js";
-import { probeVideoUrl } from "../media.js";
+import { FfprobeUnavailableError, probeVideoUrl } from "../media.js";
 import {
   abortMultipartUpload,
   completeMultipartUpload,
@@ -209,7 +209,14 @@ const completeSchema = z.object({
         etag: z.string().min(1)
       })
     )
-    .min(1)
+    .min(1),
+  clientProbe: z
+    .object({
+      durationSec: z.number().positive().max(86_400).nullable().optional(),
+      width: z.number().int().positive().max(16_384).nullable().optional(),
+      height: z.number().int().positive().max(16_384).nullable().optional()
+    })
+    .optional()
 });
 
 export async function withUploadVideoLock(videoId: string, fn: () => Promise<void>): Promise<boolean> {
@@ -363,6 +370,7 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     mimeType: row.mime_type
   };
   let probeError: string | null = null;
+  let probeWarning: string | null = null;
 
   try {
     const signedUrl = await getPresignedGetUrl(row.storage_key, 900);
@@ -372,11 +380,29 @@ uploadsRouter.post("/:id/complete", async (req, res) => {
     }
   } catch (err) {
     const { redactSecrets } = await import("../logger.js");
-    probeError = redactSecrets(err instanceof Error ? err.message : "Failed to inspect video metadata.");
-    console.warn(`[probe] Video ${id} probe warning:`, probeError);
+    const msg = redactSecrets(err instanceof Error ? err.message : "Failed to inspect video metadata.");
+    probeError = msg;
+    if (err instanceof FfprobeUnavailableError) {
+      // Server binary was killed (e.g. Render 512 MB OOM SIGKILL), timed out, or failed to spawn.
+      // Do NOT permanently block publishing a valid upload — fall back to browser metadata with a warning.
+      const cp = parsed.data.clientProbe;
+      if (cp) {
+        if (cp.durationSec != null) probeInfo.durationSec = Number(cp.durationSec.toFixed(2));
+        if (cp.width != null) probeInfo.width = cp.width;
+        if (cp.height != null) probeInfo.height = cp.height;
+      }
+      probeWarning = `Server video inspection skipped (${msg}); using browser metadata. Double-check codec/FPS if a platform rejects it.`;
+      console.warn(`[probe] Video ${id} ffprobe unavailable, falling back to browser metadata:`, msg);
+    } else {
+      console.warn(`[probe] Video ${id} probe error:`, msg);
+    }
   }
 
-  const validation = validateVideoForPlatforms(probeInfo, probeError);
+  const validation = validateVideoForPlatforms(
+    probeInfo,
+    probeWarning ? null : probeError,
+    probeWarning ? { probeWarning } : undefined
+  );
 
   const updRes = await query(
     `UPDATE videos
