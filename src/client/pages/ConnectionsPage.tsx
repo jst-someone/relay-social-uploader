@@ -20,6 +20,7 @@ import type {
   Platform,
   SocialAccountDTO
 } from "../../shared/types";
+import { formatAccountCompactLabel, formatAccountDisplay } from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { useToast } from "../components/Toast";
@@ -180,9 +181,10 @@ export function ConnectionsPage({
   }, [fbSelectionId, igSelectionId, selectingPage]);
 
   const handleDisconnect = async (acc: SocialAccountDTO) => {
+    const label = formatAccountCompactLabel(acc);
     if (
       !confirm(
-        `Disconnect ${acc.name} (${acc.platform})? Tokens will be revoked where supported and deleted along with associated post history rows.`
+        `Disconnect ${label} (${acc.platform})? Tokens will be revoked where supported and deleted along with associated post history rows.`
       )
     ) {
       return;
@@ -191,9 +193,9 @@ export function ConnectionsPage({
     try {
       const res = await api.disconnectAccount(acc.id);
       if (res?.warning) {
-        notify(`Disconnected ${acc.name}. ${res.warning}`, "info");
+        notify(`Disconnected ${label}. ${res.warning}`, "info");
       } else {
-        notify(`Disconnected ${acc.name}.`, "info");
+        notify(`Disconnected ${label}.`, "info");
       }
       onAccountsChanged();
     } catch (err) {
@@ -204,12 +206,13 @@ export function ConnectionsPage({
   };
 
   const handleToggleDefaultAi = async (acc: SocialAccountDTO) => {
+    const label = formatAccountCompactLabel(acc);
     try {
       await api.updateAccountDefaultAi(acc.id, !acc.defaultAiGenerated);
       notify(
         !acc.defaultAiGenerated
-          ? `Saved default "AI-generated" ON for ${acc.name}.`
-          : `Turned off default AI label for ${acc.name}.`,
+          ? `Saved default "AI-generated" ON for ${label}.`
+          : `Turned off default AI label for ${label}.`,
         "success"
       );
       onAccountsChanged();
@@ -349,11 +352,17 @@ export function ConnectionsPage({
                       const autoRefreshable =
                         card.platform === "youtube" ||
                         card.platform === "tiktok";
+                      const refreshExpired =
+                        autoRefreshable &&
+                        account.refreshExpiresAt !== null &&
+                        Date.parse(account.refreshExpiresAt) <= Date.now();
                       const isExpired =
-                        !autoRefreshable &&
-                        account.expiresAt !== null &&
-                        Date.parse(account.expiresAt) <= Date.now();
+                        (!autoRefreshable &&
+                          account.expiresAt !== null &&
+                          Date.parse(account.expiresAt) <= Date.now()) ||
+                        refreshExpired;
                       const needsReconnect = account.status === "needs_reconnect" || isExpired;
+                      const disp = formatAccountDisplay(account);
                       return (
                         <div
                           key={account.id}
@@ -361,18 +370,33 @@ export function ConnectionsPage({
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="flex items-center gap-2.5 min-w-0">
-                              {account.avatarUrl && (
-                                <img
-                                  src={account.avatarUrl}
-                                  alt=""
-                                  className="h-7 w-7 rounded-full object-cover border border-border"
-                                />
-                              )}
+                              <div className="relative shrink-0">
+                                {account.avatarUrl ? (
+                                  <img
+                                    src={account.avatarUrl}
+                                    alt=""
+                                    className="h-8 w-8 rounded-full object-cover border border-border"
+                                  />
+                                ) : (
+                                  <div className="flex h-8 w-8 items-center justify-center rounded-full border border-border bg-surface-muted">
+                                    <PlatformIcon platform={card.platform} className="h-4 w-4" />
+                                  </div>
+                                )}
+                                {account.avatarUrl && (
+                                  <span className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-border bg-surface">
+                                    <PlatformIcon platform={card.platform} className="h-2.5 w-2.5" />
+                                  </span>
+                                )}
+                              </div>
                               <div className="min-w-0">
-                                <p className="truncate text-sm font-medium text-ink">{account.name}</p>
+                                <p className="truncate text-sm font-semibold text-ink">{disp.primary}</p>
+                                {disp.secondary && (
+                                  <p className="truncate text-[11px] text-ink-secondary">{disp.secondary}</p>
+                                )}
                                 <p className="truncate font-mono text-[10px] text-ink-muted">
-                                  {account.username ? `${account.username} · ` : ""}
-                                  {formatExpiry(account.expiresAt, autoRefreshable)}
+                                  {refreshExpired
+                                    ? "Refresh token expired"
+                                    : formatExpiry(account.expiresAt, autoRefreshable)}
                                 </p>
                               </div>
                             </div>
@@ -523,15 +547,22 @@ export function ConnectionsPage({
                     onClick={() => handlePickPage(p.id)}
                     className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
                   >
-                    {p.pictureUrl ? (
-                      <img src={p.pictureUrl} alt="" className="h-9 w-9 rounded-lg object-cover" />
-                    ) : (
-                      <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-surface-muted">
-                        <PlatformIcon platform="facebook" className="h-5 w-5" />
-                      </div>
-                    )}
+                    <div className="relative shrink-0">
+                      {p.pictureUrl ? (
+                        <img src={p.pictureUrl} alt="" className="h-9 w-9 rounded-lg object-cover border border-border" />
+                      ) : (
+                        <div className="flex h-9 w-9 items-center justify-center rounded-lg bg-surface-muted border border-border">
+                          <PlatformIcon platform="facebook" className="h-5 w-5" />
+                        </div>
+                      )}
+                      {p.pictureUrl && (
+                        <span className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-border bg-surface">
+                          <PlatformIcon platform="facebook" className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                    </div>
                     <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-ink">{p.name}</p>
+                      <p className="truncate text-sm font-semibold text-ink">{p.name}</p>
                       <p className="truncate text-xs text-ink-muted">
                         {p.category || "Page"} · ID {p.id}
                       </p>
@@ -586,29 +617,43 @@ export function ConnectionsPage({
               <p className="py-4 text-center text-xs text-ink-muted">Loading available Instagram accounts…</p>
             ) : (
               <div className="space-y-2 max-h-72 overflow-y-auto">
-                {igAccounts.map((a) => (
-                  <button
-                    key={a.id}
-                    type="button"
-                    disabled={selectingPage}
-                    onClick={() => handlePickIgAccount(a.id)}
-                    className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
-                  >
-                    {a.avatarUrl ? (
-                      <img src={a.avatarUrl} alt="" className="h-9 w-9 rounded-full object-cover" />
-                    ) : (
-                      <div className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-muted">
-                        <PlatformIcon platform="instagram" className="h-5 w-5" />
+                {igAccounts.map((a) => {
+                  const disp = formatAccountDisplay({
+                    platform: "instagram",
+                    name: a.name,
+                    username: a.username
+                  });
+                  return (
+                    <button
+                      key={a.id}
+                      type="button"
+                      disabled={selectingPage}
+                      onClick={() => handlePickIgAccount(a.id)}
+                      className="flex w-full items-center gap-3 rounded-lg border border-border bg-surface-elevated p-3 text-left transition-colors hover:border-border-strong hover:bg-surface-muted"
+                    >
+                      <div className="relative shrink-0">
+                        {a.avatarUrl ? (
+                          <img src={a.avatarUrl} alt="" className="h-9 w-9 rounded-full object-cover border border-border" />
+                        ) : (
+                          <div className="flex h-9 w-9 items-center justify-center rounded-full bg-surface-muted border border-border">
+                            <PlatformIcon platform="instagram" className="h-5 w-5" />
+                          </div>
+                        )}
+                        {a.avatarUrl && (
+                          <span className="absolute -bottom-0.5 -right-0.5 flex h-4 w-4 items-center justify-center rounded-full border border-border bg-surface">
+                            <PlatformIcon platform="instagram" className="h-2.5 w-2.5" />
+                          </span>
+                        )}
                       </div>
-                    )}
-                    <div className="min-w-0">
-                      <p className="truncate text-sm font-medium text-ink">{a.name}</p>
-                      <p className="truncate text-xs text-ink-muted">
-                        {a.username || "Instagram"} · ID {a.id}
-                      </p>
-                    </div>
-                  </button>
-                ))}
+                      <div className="min-w-0">
+                        <p className="truncate text-sm font-semibold text-ink">{disp.primary}</p>
+                        <p className="truncate text-xs text-ink-muted">
+                          {disp.secondary ? `${disp.secondary} · ` : ""}ID {a.id}
+                        </p>
+                      </div>
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>

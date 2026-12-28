@@ -6,6 +6,16 @@ import { runJobTick } from "../jobs/runner.js";
 export const postsRouter = Router();
 postsRouter.use(requireAuth);
 
+const DEAD_REMOTE_OBJECT_CODES = [
+  "IG_CONTAINER_ERROR",
+  "IG_CONTAINER_EXPIRED",
+  "FB_VIDEO_PROCESSING_ERROR",
+  "YOUTUBE_UPLOAD_FAILED",
+  "YOUTUBE_UPLOAD_REJECTED",
+  "YOUTUBE_UPLOAD_DELETED",
+  "YOUTUBE_SESSION_EXPIRED"
+];
+
 postsRouter.post("/:id/retry", async (req, res) => {
   const id = String(req.params.id);
   const fresh = Boolean(req.body?.fresh);
@@ -30,10 +40,15 @@ postsRouter.post("/:id/retry", async (req, res) => {
          RETURNING id, status`
       : `UPDATE platform_posts
          SET status = CASE
+               WHEN status = 'failed' AND error_code = ANY($2::text[]) THEN 'queued'
                WHEN container_id IS NOT NULL OR remote_id IS NOT NULL THEN 'processing'
                WHEN upload_session_url IS NOT NULL THEN 'uploading'
                ELSE 'queued'
              END,
+             upload_session_url = CASE WHEN status = 'failed' AND error_code = ANY($2::text[]) THEN NULL ELSE upload_session_url END,
+             upload_offset = CASE WHEN status = 'failed' AND error_code = ANY($2::text[]) THEN 0 ELSE upload_offset END,
+             container_id = CASE WHEN status = 'failed' AND error_code = ANY($2::text[]) THEN NULL ELSE container_id END,
+             remote_id = CASE WHEN status = 'failed' AND error_code = ANY($2::text[]) THEN NULL ELSE remote_id END,
              attempts = 0,
              poll_count = 0,
              processing_started_at = NULL,
@@ -45,7 +60,7 @@ postsRouter.post("/:id/retry", async (req, res) => {
              updated_at = NOW()
          WHERE id = $1 AND status IN ('failed', 'needs_check')
          RETURNING id, status`,
-    [id]
+    fresh ? [id] : [id, DEAD_REMOTE_OBJECT_CODES]
   );
 
   if (resUpdate.rowCount === 0) {
@@ -72,6 +87,7 @@ postsRouter.post("/:id/mark-resolved", async (req, res) => {
          error_code = NULL,
          error_message = NULL,
          locked_at = NULL,
+         lock_token = NULL,
          published_at = CASE WHEN $2 = 'published' THEN COALESCE(published_at, NOW()) ELSE published_at END,
          updated_at = NOW()
      WHERE id = $1 AND status = 'needs_check'

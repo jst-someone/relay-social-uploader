@@ -63,6 +63,7 @@ interface PostDbRow {
   video_id: string;
   social_account_id: string;
   account_name?: string | null;
+  account_username?: string | null;
   platform: Platform;
   metadata_json: Record<string, unknown>;
   status: PlatformPostDTO["status"];
@@ -90,6 +91,7 @@ function postToDto(row: PostDbRow): PlatformPostDTO {
     videoId: row.video_id,
     socialAccountId: row.social_account_id,
     accountName: row.account_name ?? null,
+    accountUsername: row.account_username ?? null,
     platform: row.platform,
     metadata: row.metadata_json,
     status: row.status,
@@ -214,7 +216,7 @@ videosRouter.get("/", async (req, res) => {
 
   const ids = pageRows.map((v) => v.id);
   const postsRes = await query<PostDbRow>(
-    `SELECT pp.*, sa.name AS account_name
+    `SELECT pp.*, sa.name AS account_name, sa.username AS account_username
      FROM platform_posts pp
      LEFT JOIN social_accounts sa ON sa.id = pp.social_account_id
      WHERE pp.video_id = ANY($1::uuid[])
@@ -246,7 +248,7 @@ videosRouter.get("/:id", async (req, res) => {
     return;
   }
   const postsRes = await query<PostDbRow>(
-    `SELECT pp.*, sa.name AS account_name
+    `SELECT pp.*, sa.name AS account_name, sa.username AS account_username
      FROM platform_posts pp
      LEFT JOIN social_accounts sa ON sa.id = pp.social_account_id
      WHERE pp.video_id = $1
@@ -519,18 +521,20 @@ videosRouter.post("/:id/publish", async (req, res) => {
   const accRes = await query<{
     id: string;
     name: string;
+    username: string | null;
     platform: Platform;
     platform_account_id: string;
     status: string;
     expires_at: Date | null;
     refresh_expires_at: Date | null;
   }>(
-    `SELECT id, name, platform, platform_account_id, status, expires_at, refresh_expires_at
+    `SELECT id, name, username, platform, platform_account_id, status, expires_at, refresh_expires_at
      FROM social_accounts
      WHERE id = ANY($1::uuid[])`,
     [accountIds]
   );
   const accMap = new Map(accRes.rows.map((a) => [a.id, a]));
+  const nowMs = Date.now();
   for (const e of dedupedTargets) {
     const acc = accMap.get(e.accountId);
     if (!acc || acc.platform !== e.platform) {
@@ -538,23 +542,35 @@ videosRouter.post("/:id/publish", async (req, res) => {
       return;
     }
     if (acc.status !== "connected") {
-      res.status(400).json({ error: `Your ${e.platform} account needs reconnection before publishing.` });
+      res.status(400).json({ error: `Your ${e.platform} account (${acc.username || acc.name}) needs reconnection before publishing.` });
       return;
     }
-    // Preflight: scheduled time vs token expiry
-    const isFutureScheduled =
-      e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now() + 60_000;
-    if (isFutureScheduled) {
-      const expiryCheck = checkTokenExpiryForSchedule({
-        platform: e.platform,
-        accountName: acc.name,
-        expiresAt: acc.expires_at ? acc.expires_at.toISOString() : null,
-        refreshExpiresAt: acc.refresh_expires_at ? acc.refresh_expires_at.toISOString() : null,
-        scheduledFor: e.scheduledFor
-      });
-      if (!expiryCheck.ok && expiryCheck.blocker) {
-        res.status(400).json({ error: expiryCheck.blocker });
+    const metaExpiredNow =
+      (e.platform === "facebook" || e.platform === "instagram") &&
+      acc.expires_at !== null &&
+      acc.expires_at.getTime() <= nowMs;
+    if (metaExpiredNow) {
+      res.status(400).json({ error: `Your ${e.platform} token for ${acc.username || acc.name} has expired. Reconnect it in Connections before publishing.` });
+      return;
+    }
+    if (e.scheduledFor != null) {
+      const schedMs = Date.parse(e.scheduledFor);
+      if (Number.isNaN(schedMs) || schedMs < nowMs - 60_000) {
+        res.status(400).json({ error: "Scheduled time must be in the future." });
         return;
+      }
+      if (schedMs > nowMs) {
+        const expiryCheck = checkTokenExpiryForSchedule({
+          platform: e.platform,
+          accountName: acc.username || acc.name,
+          expiresAt: acc.expires_at ? acc.expires_at.toISOString() : null,
+          refreshExpiresAt: acc.refresh_expires_at ? acc.refresh_expires_at.toISOString() : null,
+          scheduledFor: e.scheduledFor
+        });
+        if (!expiryCheck.ok && expiryCheck.blocker) {
+          res.status(400).json({ error: expiryCheck.blocker });
+          return;
+        }
       }
     }
   }
@@ -577,30 +593,30 @@ videosRouter.post("/:id/publish", async (req, res) => {
   // Preflight: query Instagram content_publishing_limit for targets we are actually about to queue now
   for (const e of dedupedTargets) {
     if (e.platform !== "instagram") continue;
-    const isFutureScheduled =
-      e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now() + 60_000;
+    const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
     if (isFutureScheduled) continue;
     const existing = existingByAccount.get(e.accountId);
     if (existing && !allowRepublish) continue;
     const acc = accMap.get(e.accountId)!;
+    const accLabel = acc.username || acc.name;
     try {
       const token = await getValidToken(acc.id);
       const quota = await checkInstagramPublishingLimit(acc.platform_account_id, token.accessToken);
       if (quota.warning) {
-        warnings.push(`${acc.name}: ${quota.warning}`);
+        warnings.push(`${accLabel}: ${quota.warning}`);
       } else if (quota.exhausted) {
         const windowHours = quota.quotaDurationSec
           ? Math.max(1, Math.round(quota.quotaDurationSec / 3600))
           : 24;
         res.status(429).json({
-          error: `Instagram publishing limit reached for ${acc.name} (${quota.quotaUsage}/${quota.quotaTotal} used in the rolling ${windowHours}-hour window). Wait for a slot to roll off or schedule later.`,
+          error: `Instagram publishing limit reached for ${accLabel} (${quota.quotaUsage}/${quota.quotaTotal} used in the rolling ${windowHours}-hour window). Wait for a slot to roll off or schedule later.`,
           code: "IG_PUBLISHING_LIMIT_REACHED"
         });
         return;
       }
     } catch (err) {
       warnings.push(
-        `${acc.name}: Could not check Instagram publishing limit (${err instanceof Error ? err.message : "error"}).`
+        `${accLabel}: Could not check Instagram publishing limit (${err instanceof Error ? err.message : "error"}).`
       );
     }
   }
@@ -635,8 +651,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
 
     for (const e of dedupedTargets) {
       const acc = accMap.get(e.accountId)!;
-      const isFutureScheduled =
-        e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now() + 60_000;
+      const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
       const initialStatus = isFutureScheduled ? "scheduled" : "queued";
 
       // Lock latest existing row for this (video, account) inside transaction
@@ -659,6 +674,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
           accountId: e.accountId,
           platform: e.platform,
           accountName: acc.name,
+          accountUsername: acc.username,
           status: "active_exists",
           postId: prior.id,
           postStatus: prior.status,
@@ -672,6 +688,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
           accountId: e.accountId,
           platform: e.platform,
           accountName: acc.name,
+          accountUsername: acc.username,
           status: "already_published",
           postId: prior.id,
           postStatus: prior.status,
@@ -699,11 +716,16 @@ videosRouter.post("/:id/publish", async (req, res) => {
         ]
       );
       if (ins.rows[0]) {
-        createdRows.push(ins.rows[0]);
+        createdRows.push({
+          ...ins.rows[0],
+          account_name: acc.name,
+          account_username: acc.username
+        });
         results.push({
           accountId: e.accountId,
           platform: e.platform,
           accountName: acc.name,
+          accountUsername: acc.username,
           status: "created",
           postId: ins.rows[0].id,
           postStatus: ins.rows[0].status,
@@ -715,6 +737,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
           accountId: e.accountId,
           platform: e.platform,
           accountName: acc.name,
+          accountUsername: acc.username,
           status: "active_exists",
           postId: prior?.id ?? null,
           postStatus: prior?.status ?? null,
@@ -765,6 +788,7 @@ async function deleteObjectWithTimeout(key: string): Promise<void> {
 
 videosRouter.delete("/:id", async (req, res) => {
   const id = String(req.params.id);
+  const force = req.query.force === "1";
   const existing = await query<{
     storage_key: string;
     cover_key: string | null;
@@ -774,6 +798,22 @@ videosRouter.delete("/:id", async (req, res) => {
   if (existing.rowCount === 0) {
     res.status(404).json({ error: "Video not found." });
     return;
+  }
+  if (!force) {
+    const active = await query<{ cnt: string }>(
+      `SELECT COUNT(*)::text AS cnt
+       FROM platform_posts
+       WHERE video_id = $1
+         AND locked_at IS NOT NULL
+         AND locked_at >= NOW() - interval '5 minutes'`,
+      [id]
+    );
+    if (Number(active.rows[0]?.cnt ?? 0) > 0) {
+      res.status(409).json({
+        error: "An upload is currently running for this video. Wait for it to finish before deleting."
+      });
+      return;
+    }
   }
   const row = existing.rows[0];
   if (isR2Configured() && !row.r2_deleted_at) {

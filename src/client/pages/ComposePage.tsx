@@ -36,6 +36,8 @@ import {
   composePlatformCaption,
   ensureYouTubeShortHashtag,
   extractHashtags,
+  formatAccountCompactLabel,
+  formatAccountDisplay,
   formatBytes,
   formatDuration,
   formatHashtagTrimNote,
@@ -153,18 +155,27 @@ export function ComposePage({
   // Tabs & Preview
   const [activeTab, setActiveTab] = useState<TabKey>("common");
   const [previewPlatform, setPreviewPlatform] = useState<Platform>("instagram");
+  const [previewAccountId, setPreviewAccountId] = useState<string | null>(null);
 
   // Multi-account selection (select specific connected account IDs!)
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const didAutoSelectRef = useRef(false);
 
-  const isAccountSelectable = (a: SocialAccountDTO): boolean => {
-    if (a.status !== "connected") return false;
+  const isAccountExpired = (a: SocialAccountDTO): boolean => {
     const metaExpired =
       (a.platform === "facebook" || a.platform === "instagram") &&
       a.expiresAt !== null &&
       Date.parse(a.expiresAt) <= Date.now();
-    return !metaExpired;
+    const refreshExpired =
+      (a.platform === "youtube" || a.platform === "tiktok") &&
+      a.refreshExpiresAt !== null &&
+      Date.parse(a.refreshExpiresAt) <= Date.now();
+    return metaExpired || refreshExpired;
+  };
+
+  const isAccountSelectable = (a: SocialAccountDTO): boolean => {
+    if (a.status !== "connected") return false;
+    return !isAccountExpired(a);
   };
 
   useEffect(() => {
@@ -494,11 +505,7 @@ export function ComposePage({
     return accounts.filter((acc) => {
       if (!selectedAccountIds.includes(acc.id)) return false;
       if (acc.status !== "connected") return false;
-      const metaExpired =
-        (acc.platform === "facebook" || acc.platform === "instagram") &&
-        acc.expiresAt !== null &&
-        Date.parse(acc.expiresAt) <= Date.now();
-      if (metaExpired) return false;
+      if (isAccountExpired(acc)) return false;
       if (validation && !validation[acc.platform].compatible) return false;
       if (!metaChecks[acc.platform].valid) return false;
       return true;
@@ -521,7 +528,23 @@ export function ComposePage({
     setSelectedAccountIds([]);
   };
 
-  const inspectLocalVideo = (file: File, objectUrl: string) => {
+  const inferVideoMimeType = (file: File): string | null => {
+    if (file.type && file.type.startsWith("video/")) return file.type;
+    const ext = file.name.toLowerCase().split(".").pop() ?? "";
+    const map: Record<string, string> = {
+      mp4: "video/mp4",
+      m4v: "video/mp4",
+      mov: "video/quicktime",
+      webm: "video/webm",
+      mpeg: "video/mpeg",
+      mpg: "video/mpeg",
+      "3gp": "video/3gpp",
+      mkv: "video/x-matroska"
+    };
+    return map[ext] ?? null;
+  };
+
+  const inspectLocalVideo = (file: File, objectUrl: string, mimeType: string) => {
     const vid = document.createElement("video");
     vid.preload = "metadata";
     vid.src = objectUrl;
@@ -534,7 +557,7 @@ export function ComposePage({
         videoCodec: null,
         audioCodec: null,
         sizeBytes: file.size,
-        mimeType: file.type || "video/mp4"
+        mimeType
       };
       localProbeRef.current = {
         durationSec: localProbe.durationSec,
@@ -547,7 +570,8 @@ export function ComposePage({
   };
 
   const handleFileSelected = async (file: File) => {
-    if (!file.type.startsWith("video/")) {
+    const resolvedMime = inferVideoMimeType(file);
+    if (!resolvedMime) {
       notify("Please select a valid video file (MP4 or MOV recommended).", "error");
       return;
     }
@@ -569,7 +593,7 @@ export function ComposePage({
     setDuplicateMatches([]);
     const inferredTitle = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 95);
     if (!commonTitle) setCommonTitle(inferredTitle);
-    inspectLocalVideo(file, objectUrl);
+    inspectLocalVideo(file, objectUrl, resolvedMime);
 
     const controller = new AbortController();
     abortRef.current = controller;
@@ -595,7 +619,7 @@ export function ComposePage({
         api.checkDuplicates(hash).then((r) => setDuplicateMatches(r.matches)).catch(() => undefined);
       }
 
-      const init = await api.initUpload(file.name, file.size, file.type || "video/mp4", {
+      const init = await api.initUpload(file.name, file.size, resolvedMime, {
         folderId: folderId || null,
         fileHash: hash,
         keep: keepVideo,
@@ -738,11 +762,17 @@ export function ComposePage({
     } catch (err) {
       if (coverGenRef.current !== gen) return;
       const isRetryable = err instanceof ApiError && err.status >= 500;
+      setCoverKey(null);
       if (!isRetryable) {
         setCoverPreviewUrl(null);
-        setCoverKey(null);
       }
-      notify(err instanceof Error ? err.message : "Cover upload failed.", "error");
+      const baseMsg = err instanceof Error ? err.message : "Cover upload failed.";
+      notify(
+        isRetryable
+          ? `${baseMsg} Cover was NOT saved on the server yet — please retry uploading it before publishing.`
+          : baseMsg,
+        "error"
+      );
     } finally {
       if (coverGenRef.current === gen) setUploadingCover(false);
     }
@@ -789,7 +819,7 @@ export function ComposePage({
     for (const acc of readyAccounts) {
       const check = checkTokenExpiryForSchedule({
         platform: acc.platform,
-        accountName: acc.name,
+        accountName: formatAccountCompactLabel(acc),
         expiresAt: acc.expiresAt,
         refreshExpiresAt: acc.refreshExpiresAt,
         scheduledFor: scheduledIso
@@ -798,6 +828,12 @@ export function ComposePage({
     }
     return blockers;
   }, [scheduleMode, scheduleLocal, localTz, readyAccounts]);
+
+  const scheduleTooSoon = useMemo(() => {
+    if (scheduleMode !== "schedule" || !scheduleLocal) return false;
+    const parsedMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
+    return Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000;
+  }, [scheduleMode, scheduleLocal, localTz]);
 
   const handleConfirmPublish = async (allowRepublish = false, onlyAccountIds?: string[]) => {
     if (!upload.videoId) return;
@@ -883,6 +919,12 @@ export function ComposePage({
       const results = res.results ?? [];
       const alreadyPub = results.filter((r) => r.status === "already_published");
       const activeExists = results.filter((r) => r.status === "active_exists");
+      const formatResultLabel = (r: PublishTargetResult) =>
+        formatAccountCompactLabel({
+          platform: r.platform,
+          name: r.accountName,
+          username: r.accountUsername
+        });
 
       if (!allowRepublish && alreadyPub.length > 0) {
         setPublishResults(results);
@@ -893,7 +935,7 @@ export function ComposePage({
           );
         } else {
           notify(
-            `Already published to ${alreadyPub.map((r) => r.accountName).join(", ")}. Confirm below if you want to post again.`,
+            `Already published to ${alreadyPub.map(formatResultLabel).join(", ")}. Confirm below if you want to post again.`,
             "info"
           );
         }
@@ -905,7 +947,7 @@ export function ComposePage({
       if (res.createdCount === 0) {
         if (activeExists.length > 0) {
           notify(
-            `Already queued or scheduled for ${activeExists.map((r) => r.accountName).join(", ")}.`,
+            `Already queued or scheduled for ${activeExists.map(formatResultLabel).join(", ")}.`,
             "info"
           );
         } else {
@@ -922,7 +964,7 @@ export function ComposePage({
       } else {
         notify(
           scheduledForUtc
-            ? `Scheduled ${res.createdCount} account(s) for ${new Date(scheduledForUtc).toLocaleString()}.`
+            ? `Scheduled ${res.createdCount} account(s) for ${new Date(scheduledForUtc).toLocaleString(undefined, { timeZone: localTz })} (${localTz}).`
             : allowRepublish
             ? `Queued repeat post to ${res.createdCount} account(s).`
             : `Queued publishing to ${res.createdCount} account(s).`,
@@ -944,8 +986,8 @@ export function ComposePage({
 
   const accountNames: Partial<Record<Platform, string>> = {};
   for (const p of ["youtube", "instagram", "facebook", "tiktok"] as Platform[]) {
-    const first = accounts.find((a) => a.platform === p);
-    if (first) accountNames[p] = first.username || first.name;
+    const first = selectedAccounts.find((a) => a.platform === p) ?? accounts.find((a) => a.platform === p);
+    if (first) accountNames[p] = formatAccountDisplay(first).primary;
   }
 
   const enabledMap: Record<Platform, boolean> = {
@@ -994,6 +1036,34 @@ export function ComposePage({
         : selectedPlatforms[0]
       : previewPlatform;
 
+  const previewAccounts = useMemo(
+    () =>
+      selectedAccounts
+        .filter((a) => a.platform === effectivePreviewPlatform)
+        .map((a) => ({ id: a.id, name: a.name, username: a.username })),
+    [selectedAccounts, effectivePreviewPlatform]
+  );
+
+  const selectedTikTokAccounts = useMemo(
+    () => selectedAccounts.filter((a) => a.platform === "tiktok" && a.status === "connected"),
+    [selectedAccounts]
+  );
+
+  const selectedPlatformSummary = useMemo(() => {
+    const shortLabels: Record<Platform, string> = {
+      youtube: "YT",
+      instagram: "IG",
+      facebook: "FB",
+      tiktok: "TT"
+    };
+    return selectedPlatforms
+      .map((p) => {
+        const count = selectedAccounts.filter((a) => a.platform === p).length;
+        return count > 1 ? `${count} ${shortLabels[p]}` : PLATFORM_LABELS[p];
+      })
+      .join(" · ");
+  }, [selectedPlatforms, selectedAccounts]);
+
   const allSelectableChecked =
     selectableAccountIds.length > 0 &&
     selectableAccountIds.every((id) => selectedAccountIds.includes(id));
@@ -1027,10 +1097,8 @@ export function ComposePage({
                 ? `/${selectedAccountIds.length} ready`
                 : ""})
             </p>
-            {selectedPlatforms.length > 0 && (
-              <span className="text-[11px] text-ink-muted">
-                · {selectedPlatforms.map((p) => PLATFORM_LABELS[p]).join(", ")}
-              </span>
+            {selectedPlatformSummary && (
+              <span className="text-[11px] text-ink-muted">· {selectedPlatformSummary}</span>
             )}
           </div>
           <div className="flex flex-wrap items-center gap-3 text-[11px]">
@@ -1067,19 +1135,17 @@ export function ComposePage({
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             {accounts.map((acc) => {
               const checked = selectedAccountIds.includes(acc.id);
-              const metaExpired =
-                (acc.platform === "facebook" || acc.platform === "instagram") &&
-                acc.expiresAt !== null &&
-                Date.parse(acc.expiresAt) <= Date.now();
-              const acctReady = acc.status === "connected" && !metaExpired;
+              const acctReady = acc.status === "connected" && !isAccountExpired(acc);
               const isOk =
                 acctReady &&
                 (!validation || validation[acc.platform].compatible) &&
                 metaChecks[acc.platform].valid;
+              const disp = formatAccountDisplay(acc);
               return (
                 <label
                   key={acc.id}
-                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                  title={`${PLATFORM_LABELS[acc.platform]} · ${formatAccountCompactLabel(acc)}`}
+                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors min-w-0 ${
                     checked
                       ? "border-accent/50 bg-accent/5"
                       : "border-border bg-surface-elevated hover:border-border-strong"
@@ -1093,8 +1159,26 @@ export function ComposePage({
                       onChange={() => toggleAccount(acc.id)}
                       className="accent-accent shrink-0"
                     />
-                    <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5 shrink-0" />
-                    <span className="truncate font-medium text-ink">{acc.name}</span>
+                    <span className="relative shrink-0">
+                      {acc.avatarUrl ? (
+                        <img src={acc.avatarUrl} alt="" className="h-6 w-6 rounded-full object-cover border border-border" />
+                      ) : (
+                        <span className="flex h-6 w-6 items-center justify-center rounded-full border border-border bg-surface-muted">
+                          <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5" />
+                        </span>
+                      )}
+                      {acc.avatarUrl && (
+                        <span className="absolute -bottom-0.5 -right-0.5 flex h-3.5 w-3.5 items-center justify-center rounded-full border border-border bg-surface">
+                          <PlatformIcon platform={acc.platform} className="h-2.5 w-2.5" />
+                        </span>
+                      )}
+                    </span>
+                    <span className="min-w-0 flex flex-col leading-tight">
+                      <span className="truncate font-semibold text-ink">{disp.primary}</span>
+                      {disp.secondary && (
+                        <span className="truncate text-[10px] text-ink-muted">{disp.secondary}</span>
+                      )}
+                    </span>
                   </span>
                   <span className={`text-[10px] shrink-0 ${!acctReady ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
                     {!acctReady ? "Reconnect" : isOk ? (acc.defaultAiGenerated ? "AI ON" : "Ready") : "Check"}
@@ -1806,7 +1890,11 @@ export function ComposePage({
                         <div className="space-y-2.5 pt-2 border-t border-border">
                           {tiktokCreatorInfo && (
                             <p className="text-[11px] text-ink-muted">
-                              Creator settings loaded · max video duration:{" "}
+                              Creator settings loaded
+                              {selectedTikTokAccounts.length > 1
+                                ? ` from ${formatAccountCompactLabel(selectedTikTokAccounts[0])} (applies to all ${selectedTikTokAccounts.length} selected TikTok accounts)`
+                                : ""}{" "}
+                              · max video duration:{" "}
                               <span className="font-mono">{tiktokCreatorInfo.maxVideoPostDurationSec}s</span>
                             </p>
                           )}
@@ -1953,6 +2041,9 @@ export function ComposePage({
             accountNames={accountNames}
             youtubeMode={effectiveYtMode}
             availablePlatforms={selectedPlatforms}
+            previewAccounts={previewAccounts}
+            selectedAccountId={previewAccountId}
+            onSelectAccount={setPreviewAccountId}
           />
 
           {/* Unified Schedule + Publish CTA */}
@@ -1990,6 +2081,11 @@ export function ComposePage({
                       Use next free slot
                     </button>
                   </div>
+                  {scheduleTooSoon && (
+                    <p className="rounded-md border border-amber-500/25 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-300">
+                      Pick a time at least 1 minute in the future ({localTz}).
+                    </p>
+                  )}
                   <SchedulerStatusNote lastCronTickAt={configStatus?.lastCronTickAt} compact />
                   {scheduleExpiryBlockers.map((msg, i) => (
                     <p key={i} className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1.5 text-[10px] text-rose-400">
@@ -2002,7 +2098,11 @@ export function ComposePage({
 
             <button
               type="button"
-              disabled={upload.phase !== "ready" || readyAccounts.length === 0 || (scheduleMode === "schedule" && scheduleExpiryBlockers.length > 0)}
+              disabled={
+                upload.phase !== "ready" ||
+                readyAccounts.length === 0 ||
+                (scheduleMode === "schedule" && (scheduleTooSoon || scheduleExpiryBlockers.length > 0))
+              }
               onClick={() => {
                 setPublishResults(null);
                 setShowReview(true);
@@ -2034,7 +2134,13 @@ export function ComposePage({
                   {publishResults
                     ? "Choose whether to keep existing posts or explicitly post again."
                     : scheduleMode === "schedule" && scheduleLocal
-                    ? `Scheduled for ${new Date(scheduleLocal).toLocaleString()} (${localTz}).`
+                    ? (() => {
+                        const utcMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
+                        const formatted = Number.isNaN(utcMs)
+                          ? scheduleLocal
+                          : new Date(utcMs).toLocaleString(undefined, { timeZone: localTz });
+                        return `Scheduled for ${formatted} (${localTz}).`;
+                      })()
                     : "Confirm titles, captions, AI labels, and privacy settings — API labels often can't be edited later."}
                 </p>
               </div>
@@ -2057,10 +2163,16 @@ export function ComposePage({
                 <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs">
                   {publishResults.map((r) => (
                     <div key={r.accountId} className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 text-ink">
-                        <PlatformIcon platform={r.platform} className="h-3.5 w-3.5" />
-                        <span className="font-medium">{r.accountName}</span>
-                        <span className="text-ink-muted">
+                      <span className="inline-flex items-center gap-2 text-ink min-w-0">
+                        <PlatformIcon platform={r.platform} className="h-3.5 w-3.5 shrink-0" />
+                        <span className="font-medium truncate">
+                          {formatAccountCompactLabel({
+                            platform: r.platform,
+                            name: r.accountName,
+                            username: r.accountUsername
+                          })}
+                        </span>
+                        <span className="text-ink-muted shrink-0">
                           {r.status === "created"
                             ? `Queued (${r.postStatus})`
                             : r.status === "active_exists"
@@ -2073,7 +2185,7 @@ export function ComposePage({
                           href={r.publishedUrl}
                           target="_blank"
                           rel="noreferrer"
-                          className="text-amber-300 underline hover:text-amber-200"
+                          className="text-amber-300 underline hover:text-amber-200 shrink-0"
                         >
                           View existing
                         </a>
@@ -2085,6 +2197,7 @@ export function ComposePage({
 
               {readyAccounts.map((acc) => {
                 const p = acc.platform;
+                const disp = formatAccountDisplay(acc);
                 const title = p === "youtube" ? ytMeta.title : p === "facebook" ? fbMeta.title : null;
                 const body = p === "youtube" ? ytMeta.description : p === "instagram" ? igMeta.caption : p === "facebook" ? fbMeta.description : ttMeta.caption;
                 const hasOverride = Object.prototype.hasOwnProperty.call(aiAccountOverrides, acc.id);
@@ -2103,9 +2216,13 @@ export function ComposePage({
                 return (
                   <div key={acc.id} className="rounded-xl border border-border bg-surface-elevated p-3.5 sm:p-4 space-y-2">
                     <div className="flex flex-wrap items-center justify-between gap-2">
-                      <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink">
-                        <PlatformIcon platform={p} className="h-4 w-4" />
-                        {PLATFORM_LABELS[p]} · <span className="font-normal text-ink-secondary">{acc.name}</span>
+                      <span className="inline-flex items-center gap-2 text-sm font-semibold text-ink min-w-0">
+                        <PlatformIcon platform={p} className="h-4 w-4 shrink-0" />
+                        <span className="truncate">{disp.primary}</span>
+                        <span className="font-normal text-xs text-ink-muted shrink-0">
+                          · {PLATFORM_LABELS[p]}
+                          {disp.secondary ? ` (${disp.secondary})` : ""}
+                        </span>
                       </span>
                       <div className="flex flex-wrap items-center gap-1.5 text-[11px] font-mono">
                         <button
@@ -2147,39 +2264,41 @@ export function ComposePage({
             </div>
 
             <div className="flex flex-col-reverse sm:flex-row items-stretch sm:items-center justify-end gap-2 border-t border-border px-4 sm:px-5 py-3.5 bg-surface-elevated safe-pb">
-              {publishResults ? (
-                <>
-                  <button
-                    type="button"
-                    disabled={publishing}
-                    onClick={() => {
-                      const vid = upload.videoId;
-                      setPublishResults(null);
-                      setShowReview(false);
-                      if (vid && publishResults.some((r) => r.status === "created")) {
-                        onPublished(vid);
-                      }
-                    }}
-                    className="studio-btn-secondary text-xs"
-                  >
-                    {publishResults.some((r) => r.status === "created") ? "View queued posts" : "Cancel"}
-                  </button>
-                  <button
-                    type="button"
-                    disabled={publishing || uploadingCover}
-                    onClick={() => {
-                      const ids = publishResults
-                        .filter((r) => r.status === "already_published")
-                        .map((r) => r.accountId);
-                      void handleConfirmPublish(true, ids);
-                    }}
-                    className="studio-btn-primary text-xs"
-                  >
-                    {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
-                    Post again ({publishResults.filter((r) => r.status === "already_published").length})
-                  </button>
-                </>
-              ) : (
+              {publishResults ? (() => {
+                const alreadyPubIds = publishResults
+                  .filter((r) => r.status === "already_published")
+                  .map((r) => r.accountId);
+                return (
+                  <>
+                    <button
+                      type="button"
+                      disabled={publishing}
+                      onClick={() => {
+                        const vid = upload.videoId;
+                        setPublishResults(null);
+                        setShowReview(false);
+                        if (vid && publishResults.some((r) => r.status === "created")) {
+                          onPublished(vid);
+                        }
+                      }}
+                      className="studio-btn-secondary text-xs"
+                    >
+                      {publishResults.some((r) => r.status === "created") ? "View queued posts" : "Cancel"}
+                    </button>
+                    {alreadyPubIds.length > 0 && (
+                      <button
+                        type="button"
+                        disabled={publishing || uploadingCover}
+                        onClick={() => void handleConfirmPublish(true, alreadyPubIds)}
+                        className="studio-btn-primary text-xs"
+                      >
+                        {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
+                        Post again ({alreadyPubIds.length})
+                      </button>
+                    )}
+                  </>
+                );
+              })() : (
                 <>
                   <button
                     type="button"

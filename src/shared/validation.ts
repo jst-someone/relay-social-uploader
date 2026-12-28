@@ -755,6 +755,85 @@ export const PLATFORM_LABELS: Record<Platform, string> = {
   tiktok: "TikTok"
 };
 
+export interface AccountDisplayInput {
+  platform?: Platform | null;
+  name?: string | null;
+  username?: string | null;
+}
+
+/**
+ * Normalizes a platform handle with leading "@" for handle-based platforms
+ * (YouTube, Instagram, TikTok). For Facebook Pages, `username` holds the Page
+ * category (not an @handle), so it is returned without "@" when used as metadata.
+ */
+export function formatAccountHandle(
+  username: string | null | undefined,
+  platform?: Platform | null
+): string | null {
+  const raw = (username ?? "").trim();
+  if (!raw) return null;
+  if (platform === "facebook") return null;
+  return raw.startsWith("@") ? raw : `@${raw}`;
+}
+
+/**
+ * Builds consistent primary/secondary labels so multiple accounts on the same
+ * platform are immediately identifiable by handle + name without duplicating
+ * identical strings (e.g. `@studio` vs `Studio`).
+ */
+export function formatAccountDisplay(acc: AccountDisplayInput): {
+  primary: string;
+  secondary: string | null;
+  handle: string | null;
+} {
+  const name = (acc.name ?? "").trim();
+  const rawUsername = (acc.username ?? "").trim();
+  const handle = formatAccountHandle(rawUsername, acc.platform);
+
+  if (handle) {
+    const cleanHandle = handle.slice(1).toLowerCase();
+    const cleanName = name.replace(/^@/, "").trim().toLowerCase();
+    const distinctName = name && cleanName !== cleanHandle ? name : null;
+    return {
+      primary: handle,
+      secondary: distinctName,
+      handle
+    };
+  }
+
+  if (acc.platform === "facebook") {
+    return {
+      primary: name || "Facebook Page",
+      secondary: rawUsername && rawUsername.toLowerCase() !== name.toLowerCase() ? rawUsername : null,
+      handle: null
+    };
+  }
+
+  const fallback = name || (acc.platform ? PLATFORM_LABELS[acc.platform] : "Account");
+  return {
+    primary: fallback,
+    secondary: null,
+    handle: null
+  };
+}
+
+/**
+ * Single-line label suitable for toasts, notifications, logs, and modal headers.
+ * Example: "@myhandle (My Channel)" or "My Page" or "YouTube".
+ */
+export function formatAccountCompactLabel(acc: AccountDisplayInput): string {
+  const { primary, secondary } = formatAccountDisplay(acc);
+  return secondary ? `${primary} (${secondary})` : primary;
+}
+
+/**
+ * Ultra-compact label for dense pills/chips on mobile cards.
+ */
+export function formatAccountShortChip(acc: AccountDisplayInput): string {
+  const { primary } = formatAccountDisplay(acc);
+  return primary;
+}
+
 export const YOUTUBE_CATEGORIES = [
   { id: "22", label: "People & Blogs" },
   { id: "24", label: "Entertainment" },

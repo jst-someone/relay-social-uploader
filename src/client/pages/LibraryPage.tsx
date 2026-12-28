@@ -13,7 +13,12 @@ import {
   CopyCheck
 } from "lucide-react";
 import type { FolderDTO, Platform, PlatformPostDTO, VideoDTO } from "../../shared/types";
-import { formatBytes, formatDuration } from "../../shared/validation";
+import {
+  formatAccountCompactLabel,
+  formatAccountShortChip,
+  formatBytes,
+  formatDuration
+} from "../../shared/validation";
 import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
@@ -510,29 +515,38 @@ export function LibraryPage({
                         <span className="text-[10px] text-ink-muted">Unpublished</span>
                       ) : (
                         <>
-                          {visiblePosts.map(({ key, latest, count }) => (
-                            <button
-                              key={key}
-                              type="button"
-                              onClick={() => onOpenVideo(v.id)}
-                              title={
-                                latest.accountName
-                                  ? `${latest.accountName}${count > 1 ? ` (${count} posts)` : ""}`
-                                  : count > 1
-                                  ? `${count} posts`
-                                  : undefined
-                              }
-                              className="inline-flex max-w-full items-center gap-1 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5 hover:border-border-strong transition-colors"
-                            >
-                              <PlatformIcon platform={latest.platform} className="h-3 w-3 shrink-0" />
-                              <StatusBadge status={latest.status} compact />
-                              {count > 1 && (
-                                <span className="pr-1 font-mono text-[10px] text-ink-muted shrink-0">
-                                  ×{count}
+                          {visiblePosts.map(({ key, latest, count }) => {
+                            const accountChip = formatAccountShortChip({
+                              platform: latest.platform,
+                              name: latest.accountName,
+                              username: latest.accountUsername
+                            });
+                            const accountTitle = formatAccountCompactLabel({
+                              platform: latest.platform,
+                              name: latest.accountName,
+                              username: latest.accountUsername
+                            });
+                            return (
+                              <button
+                                key={key}
+                                type="button"
+                                onClick={() => onOpenVideo(v.id)}
+                                title={`${accountTitle}${count > 1 ? ` (${count} posts)` : ""}`}
+                                className="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5 hover:border-border-strong transition-colors"
+                              >
+                                <PlatformIcon platform={latest.platform} className="h-3 w-3 shrink-0" />
+                                <span className="max-w-[92px] truncate text-[10px] font-medium text-ink-secondary">
+                                  {accountChip}
                                 </span>
-                              )}
-                            </button>
-                          ))}
+                                <StatusBadge status={latest.status} compact />
+                                {count > 1 && (
+                                  <span className="pr-1 font-mono text-[10px] text-ink-muted shrink-0">
+                                    ×{count}
+                                  </span>
+                                )}
+                              </button>
+                            );
+                          })}
                           {hiddenPostCount > 0 && (
                             <button
                               type="button"

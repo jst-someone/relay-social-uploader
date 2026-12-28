@@ -232,10 +232,11 @@ export async function preflightMediaUrl(
         retryable: false
       });
     }
+    const msg = err instanceof Error ? err.message : "network error";
     throw new ProviderError({
       code: "STORAGE_MEDIA_UNREACHABLE",
-      message: `Storage media preflight check failed: ${err instanceof Error ? err.message : "network error"}. Verify Backblaze B2 is reachable and the object exists.`,
-      retryable: false
+      message: `Storage media preflight check failed: ${msg}. Verify Backblaze B2 is reachable and the object exists.`,
+      retryable: true
     });
   }
 
@@ -243,10 +244,11 @@ export async function preflightMediaUrl(
   await res.body?.cancel?.().catch(() => undefined);
 
   if (res.status !== 200 && res.status !== 206) {
+    const isTransient = res.status === 429 || res.status >= 500;
     throw new ProviderError({
       code: "STORAGE_MEDIA_UNREACHABLE",
       message: `Storage media URL returned HTTP ${res.status} during preflight check. Confirm the video still exists in Backblaze B2.`,
-      retryable: false,
+      retryable: isTransient,
       httpStatus: res.status
     });
   }

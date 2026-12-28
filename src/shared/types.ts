@@ -122,6 +122,7 @@ export interface PublishTargetResult {
   accountId: string;
   platform: Platform;
   accountName: string;
+  accountUsername?: string | null;
   status: "created" | "already_published" | "active_exists";
   postId: string | null;
   postStatus: PostStatus | null;
@@ -146,6 +147,7 @@ export interface PlatformPostDTO {
   videoId: string;
   socialAccountId: string;
   accountName?: string | null;
+  accountUsername?: string | null;
   platform: Platform;
   metadata: Record<string, unknown>;
   status: PostStatus;
@@ -283,6 +285,8 @@ export interface AnalyticsSummaryDTO {
     videoId: string;
     title: string;
     platform: Platform;
+    accountName?: string | null;
+    accountUsername?: string | null;
     publishedUrl: string | null;
     views: number | null;
     likes: number | null;

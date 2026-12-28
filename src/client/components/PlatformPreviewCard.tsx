@@ -1,8 +1,14 @@
 import { useEffect, useRef, useState } from "react";
 import { Sparkles, Volume2, VolumeX, Play, Heart, MessageCircle, Share2, Bookmark, Inbox } from "lucide-react";
 import type { Platform } from "../../shared/types";
-import { PLATFORM_LABELS } from "../../shared/validation";
+import { PLATFORM_LABELS, formatAccountDisplay } from "../../shared/validation";
 import { PlatformIcon } from "./Icons";
+
+interface PreviewAccountOption {
+  id: string;
+  name: string;
+  username: string | null;
+}
 
 interface PlatformPreviewCardProps {
   activePlatform: Platform;
@@ -17,6 +23,9 @@ interface PlatformPreviewCardProps {
   accountNames: Partial<Record<Platform, string>>;
   youtubeMode?: "short" | "video";
   availablePlatforms?: Platform[];
+  previewAccounts?: PreviewAccountOption[];
+  selectedAccountId?: string | null;
+  onSelectAccount?: (accountId: string) => void;
 }
 
 export function PlatformPreviewCard({
@@ -31,7 +40,10 @@ export function PlatformPreviewCard({
   enabledMap,
   accountNames,
   youtubeMode = "short",
-  availablePlatforms
+  availablePlatforms,
+  previewAccounts = [],
+  selectedAccountId = null,
+  onSelectAccount
 }: PlatformPreviewCardProps) {
   const platformsToShow = availablePlatforms ?? (["youtube", "instagram", "facebook", "tiktok"] as Platform[]);
   const hasPlatforms = platformsToShow.length > 0;
@@ -40,7 +52,15 @@ export function PlatformPreviewCard({
       ? activePlatform
       : platformsToShow[0]
     : activePlatform;
-  const handle = accountNames[effectivePlatform] || `Your ${PLATFORM_LABELS[effectivePlatform]}`;
+  const activeAccountObj =
+    previewAccounts.find((a) => a.id === selectedAccountId) ?? previewAccounts[0] ?? null;
+  const handle = activeAccountObj
+    ? formatAccountDisplay({
+        platform: effectivePlatform,
+        name: activeAccountObj.name,
+        username: activeAccountObj.username
+      }).primary
+    : accountNames[effectivePlatform] || `Your ${PLATFORM_LABELS[effectivePlatform]}`;
   const isTikTokDraft = effectivePlatform === "tiktok";
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
@@ -106,6 +126,35 @@ export function PlatformPreviewCard({
           <span className="text-[11px] text-ink-muted">No target</span>
         )}
       </div>
+
+      {hasPlatforms && previewAccounts.length > 1 && onSelectAccount && (
+        <div className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-border bg-surface-elevated px-3 py-1.5">
+          {previewAccounts.map((acc) => {
+            const label = formatAccountDisplay({
+              platform: effectivePlatform,
+              name: acc.name,
+              username: acc.username
+            }).primary;
+            const active = activeAccountObj?.id === acc.id;
+            return (
+              <button
+                key={acc.id}
+                type="button"
+                onClick={() => onSelectAccount(acc.id)}
+                className={`inline-flex shrink-0 items-center gap-1 rounded-full border px-2 py-0.5 text-[10px] font-medium max-w-[160px] transition-colors ${
+                  active
+                    ? "border-accent bg-accent text-accent-ink"
+                    : "border-border bg-surface text-ink-secondary hover:text-ink"
+                }`}
+                title={acc.name}
+              >
+                <PlatformIcon platform={effectivePlatform} className="h-3 w-3 shrink-0" />
+                <span className="truncate">{label}</span>
+              </button>
+            );
+          })}
+        </div>
+      )}
 
       <div className="p-4 flex flex-col items-center">
         {!hasPlatforms ? (

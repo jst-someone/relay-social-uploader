@@ -1,5 +1,6 @@
 import { useId } from "react";
 import type { Platform } from "../../shared/types";
+import { formatAccountDisplay } from "../../shared/validation";
 
 export function PlatformIcon({
   platform,
@@ -53,6 +54,35 @@ export function PlatformIcon({
         </svg>
       );
   }
+}
+
+export function AccountBadge({
+  platform,
+  name,
+  username,
+  iconClassName = "h-3.5 w-3.5",
+  showSecondary = false,
+  className = ""
+}: {
+  platform: Platform;
+  name?: string | null;
+  username?: string | null;
+  iconClassName?: string;
+  showSecondary?: boolean;
+  className?: string;
+}) {
+  const { primary, secondary } = formatAccountDisplay({ platform, name, username });
+  return (
+    <span className={`inline-flex items-center gap-1.5 min-w-0 ${className}`}>
+      <PlatformIcon platform={platform} className={`${iconClassName} shrink-0`} />
+      <span className="min-w-0 truncate">
+        <span className="font-medium text-ink">{primary}</span>
+        {showSecondary && secondary && (
+          <span className="ml-1 text-ink-muted font-normal">({secondary})</span>
+        )}
+      </span>
+    </span>
+  );
 }
 
 export function BrandMark({ className = "h-7 w-7" }: { className?: string }) {

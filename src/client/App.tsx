@@ -365,52 +365,50 @@ function AppShell() {
 
         {/* Quick account readiness indicator */}
         <div className="rounded-xl border border-border bg-surface-elevated p-3 space-y-2">
-          <div className="flex items-center justify-between">
-            <span className="text-[11px] font-medium text-ink-muted">Channels</span>
-            <span className="font-mono text-[10px] text-ink-muted">
-              {
-                accounts.filter(
-                  (a) =>
-                    a.status === "connected" &&
-                    !(
-                      (a.platform === "facebook" || a.platform === "instagram") &&
-                      a.expiresAt !== null &&
-                      Date.parse(a.expiresAt) <= Date.now()
-                    )
-                ).length
-              }{" "}
-              ready
-            </span>
-          </div>
-          <div className="grid grid-cols-4 gap-1.5">
-            {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
-              const pAccs = accounts.filter((a) => a.platform === p);
-              const isAccExpiredMeta = (a: SocialAccountDTO) =>
-                (a.platform === "facebook" || a.platform === "instagram") &&
+          {(() => {
+            const isAccExpired = (a: SocialAccountDTO) =>
+              ((a.platform === "facebook" || a.platform === "instagram") &&
                 a.expiresAt !== null &&
-                Date.parse(a.expiresAt) <= Date.now();
-              const anyOk = pAccs.some((a) => a.status === "connected" && !isAccExpiredMeta(a));
-              const anyWarn = pAccs.some((a) => a.status === "needs_reconnect" || isAccExpiredMeta(a));
-              return (
-                <button
-                  key={p}
-                  type="button"
-                  onClick={() => navigate({ page: "connections" })}
-                  title={`${p}: ${pAccs.length} account(s)`}
-                  className={`relative flex h-8 items-center justify-center rounded-lg border transition-opacity ${
-                    anyOk ? "border-border bg-surface opacity-100" : "border-border bg-canvas opacity-45 hover:opacity-80"
-                  }`}
-                >
-                  <PlatformIcon platform={p} className="h-4 w-4" />
-                  <span
-                    className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border border-surface ${
-                      anyWarn ? "bg-amber-500" : anyOk ? "bg-emerald-500" : "bg-neutral-500"
-                    }`}
-                  />
-                </button>
-              );
-            })}
-          </div>
+                Date.parse(a.expiresAt) <= Date.now()) ||
+              ((a.platform === "youtube" || a.platform === "tiktok") &&
+                a.refreshExpiresAt !== null &&
+                Date.parse(a.refreshExpiresAt) <= Date.now());
+            return (
+              <>
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-medium text-ink-muted">Channels</span>
+                  <span className="font-mono text-[10px] text-ink-muted">
+                    {accounts.filter((a) => a.status === "connected" && !isAccExpired(a)).length} ready
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 gap-1.5">
+                  {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
+                    const pAccs = accounts.filter((a) => a.platform === p);
+                    const anyOk = pAccs.some((a) => a.status === "connected" && !isAccExpired(a));
+                    const anyWarn = pAccs.some((a) => a.status === "needs_reconnect" || isAccExpired(a));
+                    return (
+                      <button
+                        key={p}
+                        type="button"
+                        onClick={() => navigate({ page: "connections" })}
+                        title={`${p}: ${pAccs.length} account(s)`}
+                        className={`relative flex h-8 items-center justify-center rounded-lg border transition-opacity ${
+                          anyOk ? "border-border bg-surface opacity-100" : "border-border bg-canvas opacity-45 hover:opacity-80"
+                        }`}
+                      >
+                        <PlatformIcon platform={p} className="h-4 w-4" />
+                        <span
+                          className={`absolute -right-0.5 -top-0.5 h-2 w-2 rounded-full border border-surface ${
+                            anyWarn ? "bg-amber-500" : anyOk ? "bg-emerald-500" : "bg-neutral-500"
+                          }`}
+                        />
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            );
+          })()}
         </div>
       </div>
 
@@ -619,6 +617,7 @@ function AppShell() {
           )}
           {route.page === "settings" && (
             <SettingsPage
+              lastCronTickAt={configStatus.lastCronTickAt}
               onBrowserNotifsChanged={handleBrowserNotifsChanged}
               onTimezoneChanged={setDisplayTimezone}
             />

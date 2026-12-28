@@ -48,6 +48,8 @@ analyticsRouter.get("/summary", async (req, res) => {
     video_id: string;
     title: string;
     platform: Platform;
+    account_name: string | null;
+    account_username: string | null;
     published_url: string | null;
     views: string | null;
     likes: string | null;
@@ -60,6 +62,8 @@ analyticsRouter.get("/summary", async (req, res) => {
        pp.video_id,
        COALESCE(v.title, v.original_filename) AS title,
        s.platform,
+       sa.name AS account_name,
+       sa.username AS account_username,
        pp.published_url,
        s.views::text,
        s.likes::text,
@@ -69,6 +73,7 @@ analyticsRouter.get("/summary", async (req, res) => {
      FROM analytics_snapshots s
      JOIN platform_posts pp ON pp.id = s.platform_post_id
      JOIN videos v ON v.id = pp.video_id
+     LEFT JOIN social_accounts sa ON sa.id = pp.social_account_id
      WHERE s.platform_post_id IS NOT NULL
        AND s.snapshot_date >= $2::date - ($1::int - 1)
      ORDER BY s.platform_post_id, s.snapshot_date DESC`,
@@ -124,6 +129,8 @@ analyticsRouter.get("/summary", async (req, res) => {
       videoId: r.video_id,
       title: r.title,
       platform: r.platform,
+      accountName: r.account_name,
+      accountUsername: r.account_username,
       publishedUrl: r.published_url,
       views: toNum(r.views),
       likes: toNum(r.likes),

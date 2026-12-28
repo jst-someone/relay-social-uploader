@@ -7,8 +7,9 @@ import type {
   SocialAccountDTO,
   TemplateDTO
 } from "../../shared/types";
+import { formatAccountDisplay } from "../../shared/validation";
 import { api } from "../api";
-import { PlatformIcon } from "../components/Icons";
+import { AccountBadge, PlatformIcon } from "../components/Icons";
 import { useToast } from "../components/Toast";
 
 export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
@@ -262,7 +263,10 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                   (acc.platform === "facebook" || acc.platform === "instagram") &&
                   acc.expiresAt !== null &&
                   Date.parse(acc.expiresAt) <= Date.now();
-                const unavailable = acc.status !== "connected" || metaExpired;
+                const refreshExpired =
+                  acc.refreshExpiresAt !== null && Date.parse(acc.refreshExpiresAt) <= Date.now();
+                const unavailable = acc.status !== "connected" || metaExpired || refreshExpired;
+                const disp = formatAccountDisplay(acc);
                 return (
                   <button
                     key={acc.id}
@@ -273,14 +277,16 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                         ? active
                           ? "Click to remove this unavailable account from the rule"
                           : "Reconnect this account in Connections before automating it"
-                        : undefined
+                        : disp.secondary
+                        ? `${disp.primary} (${disp.secondary})`
+                        : disp.primary
                     }
                     onClick={() =>
                       setAccountIds((prev) =>
                         active ? prev.filter((id) => id !== acc.id) : [...prev, acc.id]
                       )
                     }
-                    className={`inline-flex items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
+                    className={`inline-flex max-w-full items-center gap-2 rounded-lg border px-3 py-1.5 text-xs font-medium ${
                       unavailable
                         ? active
                           ? "border-amber-500/60 bg-amber-500/15 text-amber-300 hover:bg-amber-500/25"
@@ -290,10 +296,15 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                         : "border-border bg-surface-elevated text-ink-secondary hover:border-border-strong"
                     }`}
                   >
-                    <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5" />
-                    {acc.name}
+                    <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate">{disp.primary}</span>
+                    {disp.secondary && (
+                      <span className={`truncate text-[10px] font-normal ${active && !unavailable ? "opacity-75" : "text-ink-muted"}`}>
+                        ({disp.secondary})
+                      </span>
+                    )}
                     {unavailable && (
-                      <span className="text-[10px]">
+                      <span className="text-[10px] shrink-0">
                         {active ? "(Remove — Reconnect)" : "(Reconnect)"}
                       </span>
                     )}
@@ -370,9 +381,9 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
       ) : (
         <div className="space-y-3">
           {rules.map((r) => (
-            <div key={r.id} className="studio-card p-4 flex flex-wrap items-center justify-between gap-4">
-              <div className="space-y-1">
-                <div className="flex items-center gap-2">
+            <div key={r.id} className="studio-card p-4 flex flex-wrap items-center justify-between gap-4 min-w-0">
+              <div className="space-y-1.5 min-w-0 flex-1">
+                <div className="flex items-center gap-2 flex-wrap">
                   <h3 className="text-sm font-semibold text-ink">{r.name}</h3>
                   <span
                     className={`rounded-full border px-2 py-0.5 text-[10px] font-medium ${
@@ -384,12 +395,34 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
                     {globalPaused ? "Global pause" : r.paused ? "Paused" : "Active"}
                   </span>
                 </div>
+                <div className="flex flex-wrap items-center gap-1.5">
+                  {r.accountIds.map((aid) => {
+                    const acc = accounts.find((a) => a.id === aid);
+                    if (!acc) {
+                      return (
+                        <span
+                          key={aid}
+                          className="rounded-full border border-rose-500/30 bg-rose-500/10 px-2 py-0.5 text-[10px] text-rose-300"
+                        >
+                          Deleted ({aid.slice(0, 6)}…)
+                        </span>
+                      );
+                    }
+                    return (
+                      <span
+                        key={aid}
+                        className="inline-flex max-w-full items-center rounded-full border border-border bg-surface-elevated px-2 py-0.5 text-[11px]"
+                      >
+                        <AccountBadge platform={acc.platform} name={acc.name} username={acc.username} iconClassName="h-3 w-3" />
+                      </span>
+                    );
+                  })}
+                </div>
                 <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-ink-muted">
                   <span className="inline-flex items-center gap-1">
                     <Folder className="h-3.5 w-3.5" />
                     {r.folderName || "Folder"}
                   </span>
-                  <span>{r.accountIds.length} account(s)</span>
                   {r.useAi && <span>AI: {r.allowUnreviewedAi ? "Auto-publish" : "Draft only"}</span>}
                   {r.defaultAiGenerated && <span>AI label default: ON</span>}
                   {r.lastRunAt && <span>Last run: {new Date(r.lastRunAt).toLocaleString()}</span>}

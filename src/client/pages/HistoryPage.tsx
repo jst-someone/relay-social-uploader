@@ -10,6 +10,8 @@ import {
 } from "lucide-react";
 import type { PostStatus, VideoDTO } from "../../shared/types";
 import {
+  formatAccountCompactLabel,
+  formatAccountShortChip,
   formatBytes,
   formatDuration,
   formatProviderFailureReason,
@@ -229,23 +231,38 @@ export function HistoryPage({
                         Not published yet
                       </span>
                     ) : (
-                      video.posts.map((post) => (
-                        <div
-                          key={post.id}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5"
-                          title={
-                            post.errorCode || post.errorMessage
-                              ? `${PLATFORM_LABELS[post.platform]}: ${formatProviderFailureReason(post.errorCode, post.errorMessage, post.status).summary}`
-                              : PLATFORM_LABELS[post.platform]
-                          }
-                        >
-                          <PlatformIcon platform={post.platform} className="h-3.5 w-3.5" />
-                          <StatusBadge status={post.status as PostStatus} compact />
-                          {post.scheduledFor && post.status === "scheduled" && (
-                            <CalendarClock className="mr-1 h-3 w-3 text-indigo-400" />
-                          )}
-                        </div>
-                      ))
+                      video.posts.map((post) => {
+                        const accountChip = formatAccountShortChip({
+                          platform: post.platform,
+                          name: post.accountName,
+                          username: post.accountUsername
+                        });
+                        const accountLabel = formatAccountCompactLabel({
+                          platform: post.platform,
+                          name: post.accountName,
+                          username: post.accountUsername
+                        });
+                        return (
+                          <div
+                            key={post.id}
+                            className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5"
+                            title={
+                              post.errorCode || post.errorMessage
+                                ? `${PLATFORM_LABELS[post.platform]} · ${accountLabel}: ${formatProviderFailureReason(post.errorCode, post.errorMessage, post.status).summary}`
+                                : `${PLATFORM_LABELS[post.platform]} · ${accountLabel}`
+                            }
+                          >
+                            <PlatformIcon platform={post.platform} className="h-3.5 w-3.5 shrink-0" />
+                            <span className="max-w-[120px] truncate text-[10px] font-medium text-ink-secondary">
+                              {accountChip}
+                            </span>
+                            <StatusBadge status={post.status as PostStatus} compact />
+                            {post.scheduledFor && post.status === "scheduled" && (
+                              <CalendarClock className="mr-1 h-3 w-3 text-indigo-400 shrink-0" />
+                            )}
+                          </div>
+                        );
+                      })
                     )}
                   </div>
                   {(() => {
@@ -254,9 +271,14 @@ export function HistoryPage({
                     );
                     if (!failing) return null;
                     const reason = formatProviderFailureReason(failing.errorCode, failing.errorMessage, failing.status);
+                    const failingLabel = formatAccountCompactLabel({
+                      platform: failing.platform,
+                      name: failing.accountName,
+                      username: failing.accountUsername
+                    });
                     return (
                       <p className="text-[11px] text-rose-400/95 truncate">
-                        {PLATFORM_LABELS[failing.platform]}: {reason.summary}
+                        {PLATFORM_LABELS[failing.platform]} · {failingLabel}: {reason.summary}
                       </p>
                     );
                   })()}

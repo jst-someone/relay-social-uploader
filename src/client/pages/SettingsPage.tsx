@@ -10,12 +10,15 @@ import {
 } from "lucide-react";
 import type { AppLogDTO, AppSettingsDTO } from "../../shared/types";
 import { api } from "../api";
+import { SchedulerStatusNote } from "../components/SchedulerStatusNote";
 import { useToast } from "../components/Toast";
 
 export function SettingsPage({
+  lastCronTickAt,
   onBrowserNotifsChanged,
   onTimezoneChanged
 }: {
+  lastCronTickAt?: string | null;
   onBrowserNotifsChanged?: (enabled: boolean) => void;
   onTimezoneChanged?: (tz: string) => void;
 }) {
@@ -145,6 +148,9 @@ export function SettingsPage({
         <p className="mt-1 text-sm text-ink-secondary">
           Timezone, Backblaze B2 storage cleanup policy, browser alerts, token-free backups, and sanitized logs.
         </p>
+        <div className="mt-2">
+          <SchedulerStatusNote lastCronTickAt={lastCronTickAt} />
+        </div>
       </div>
 
       {loadError && (

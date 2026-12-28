@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useState } from "react";
 import { RefreshCw, BarChart3, ExternalLink, TrendingUp } from "lucide-react";
 import type { AnalyticsSummaryDTO } from "../../shared/types";
-import { PLATFORM_LABELS } from "../../shared/validation";
+import { formatAccountCompactLabel, PLATFORM_LABELS } from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { useToast } from "../components/Toast";
@@ -236,7 +236,18 @@ export function AnalyticsPage({ onOpenVideo }: { onOpenVideo: (videoId: string) 
                       className="flex items-center gap-2.5 text-left min-w-0 flex-1 hover:underline"
                     >
                       <PlatformIcon platform={v.platform} className="h-4 w-4 shrink-0" />
-                      <span className="truncate text-xs font-medium text-ink">{v.title}</span>
+                      <span className="min-w-0 truncate text-xs font-medium text-ink">
+                        {v.title}
+                        {(v.accountUsername || v.accountName) && (
+                          <span className="ml-1.5 font-normal text-[11px] text-ink-muted">
+                            · {formatAccountCompactLabel({
+                              platform: v.platform,
+                              name: v.accountName,
+                              username: v.accountUsername
+                            })}
+                          </span>
+                        )}
+                      </span>
                     </button>
                     <div className="flex items-center gap-4 text-[11px] font-mono text-ink-secondary">
                       <span>{v.views !== null ? `${v.views.toLocaleString()} views` : "views: n/a"}</span>

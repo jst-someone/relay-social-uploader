@@ -32,6 +32,7 @@ calendarRouter.get("/", async (req, res) => {
     video_id: string;
     social_account_id: string;
     account_name: string;
+    account_username: string | null;
     platform: Platform;
     metadata_json: Record<string, unknown>;
     status: CalendarPostDTO["status"];
@@ -53,7 +54,7 @@ calendarRouter.get("/", async (req, res) => {
     updated_at: Date;
     video_title: string;
   }>(
-    `SELECT pp.*, sa.name AS account_name, COALESCE(v.title, v.original_filename) AS video_title
+    `SELECT pp.*, sa.name AS account_name, sa.username AS account_username, COALESCE(v.title, v.original_filename) AS video_title
      FROM platform_posts pp
      JOIN videos v ON v.id = pp.video_id
      JOIN social_accounts sa ON sa.id = pp.social_account_id
@@ -71,6 +72,7 @@ calendarRouter.get("/", async (req, res) => {
     videoId: r.video_id,
     socialAccountId: r.social_account_id,
     accountName: r.account_name,
+    accountUsername: r.account_username ?? null,
     platform: r.platform,
     metadata: r.metadata_json,
     status: r.status,
@@ -111,27 +113,108 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
   }
 
   const id = String(req.params.id);
+  const existingRes = await query<{
+    id: string;
+    platform: Platform;
+    status: CalendarPostDTO["status"];
+    remote_id: string | null;
+    metadata_json: Record<string, unknown>;
+    locked_at: Date | null;
+    account_name: string;
+    account_username: string | null;
+    expires_at: Date | null;
+    refresh_expires_at: Date | null;
+  }>(
+    `SELECT pp.id, pp.platform, pp.status, pp.remote_id, pp.metadata_json, pp.locked_at,
+            sa.name AS account_name, sa.username AS account_username, sa.expires_at, sa.refresh_expires_at
+     FROM platform_posts pp
+     JOIN social_accounts sa ON sa.id = pp.social_account_id
+     WHERE pp.id = $1`,
+    [id]
+  );
+  if (existingRes.rowCount === 0) {
+    res.status(404).json({ error: "Scheduled post not found." });
+    return;
+  }
+  const existing = existingRes.rows[0];
+  if (
+    existing.locked_at &&
+    existing.locked_at.getTime() >= Date.now() - 5 * 60_000
+  ) {
+    res.status(409).json({ error: "Post is currently uploading. Wait for it to finish before rescheduling." });
+    return;
+  }
+
   const sets: string[] = ["updated_at = NOW()"];
   const params: unknown[] = [id];
+  let nextMeta: Record<string, unknown> | null = parsed.data.metadata !== undefined
+    ? { ...parsed.data.metadata }
+    : null;
 
   if (parsed.data.scheduledFor !== undefined) {
+    if (parsed.data.scheduledFor !== null) {
+      const targetMs = Date.parse(parsed.data.scheduledFor);
+      if (Number.isNaN(targetMs) || targetMs <= Date.now() + 60_000) {
+        res.status(400).json({ error: "Scheduled time must be at least 1 minute in the future." });
+        return;
+      }
+      const { checkTokenExpiryForSchedule, formatAccountCompactLabel } = await import("../../shared/validation.js");
+      const expiryCheck = checkTokenExpiryForSchedule({
+        platform: existing.platform,
+        accountName: formatAccountCompactLabel({
+          platform: existing.platform,
+          name: existing.account_name,
+          username: existing.account_username
+        }),
+        expiresAt: existing.expires_at ? existing.expires_at.toISOString() : null,
+        refreshExpiresAt: existing.refresh_expires_at ? existing.refresh_expires_at.toISOString() : null,
+        scheduledFor: parsed.data.scheduledFor
+      });
+      if (!expiryCheck.ok && expiryCheck.blocker) {
+        res.status(400).json({ error: expiryCheck.blocker });
+        return;
+      }
+      // Keep native provider schedule fields in sync when the video has not been uploaded yet
+      if (!existing.remote_id) {
+        const baseMeta = nextMeta ?? { ...existing.metadata_json };
+        if (existing.platform === "youtube" && typeof baseMeta.publishAt === "string" && baseMeta.publishAt) {
+          baseMeta.publishAt = new Date(targetMs).toISOString();
+          nextMeta = baseMeta;
+        } else if (
+          existing.platform === "facebook" &&
+          baseMeta.videoState === "SCHEDULED" &&
+          typeof baseMeta.scheduledPublishTime === "string" &&
+          baseMeta.scheduledPublishTime
+        ) {
+          baseMeta.scheduledPublishTime = new Date(targetMs).toISOString();
+          nextMeta = baseMeta;
+        }
+      }
+    }
     params.push(parsed.data.scheduledFor);
     sets.push(`scheduled_for = $${params.length}`);
+    // Clear stale retry backoff when rescheduling so the new time runs cleanly
+    sets.push(`next_attempt_at = NULL`);
+    sets.push(`poll_count = 0`);
     if (parsed.data.scheduledFor) {
       sets.push(`status = CASE WHEN status IN ('queued','scheduled','paused') THEN 'scheduled' ELSE status END`);
     }
   }
-  if (parsed.data.metadata !== undefined) {
-    params.push(JSON.stringify(parsed.data.metadata));
+  if (nextMeta !== null) {
+    params.push(JSON.stringify(nextMeta));
     sets.push(`metadata_json = $${params.length}::jsonb`);
   }
 
   const updated = await query(
-    `UPDATE platform_posts SET ${sets.join(", ")} WHERE id = $1 RETURNING id, status, scheduled_for`,
+    `UPDATE platform_posts
+     SET ${sets.join(", ")}
+     WHERE id = $1
+       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
+     RETURNING id, status, scheduled_for`,
     params
   );
   if (updated.rowCount === 0) {
-    res.status(404).json({ error: "Scheduled post not found." });
+    res.status(409).json({ error: "Post is currently uploading or changed state. Refresh and try again." });
     return;
   }
   res.json({ ok: true, post: updated.rows[0] });
@@ -140,9 +223,27 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
 // POST /api/calendar/posts/:id/publish-now
 calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
   const id = String(req.params.id);
+  // Strip native provider scheduling fields when remote_id IS NULL so immediate publish actually publishes now
   const updated = await query(
     `UPDATE platform_posts
-     SET status = 'queued', scheduled_for = NULL, next_attempt_at = NULL, locked_at = NULL, lock_token = NULL, updated_at = NOW()
+     SET status = 'queued',
+         scheduled_for = NULL,
+         next_attempt_at = NULL,
+         poll_count = 0,
+         locked_at = NULL,
+         lock_token = NULL,
+         metadata_json = CASE
+           WHEN remote_id IS NULL AND platform = 'youtube' AND metadata_json ? 'publishAt'
+             THEN jsonb_set(metadata_json, '{publishAt}', 'null'::jsonb)
+           WHEN remote_id IS NULL AND platform = 'facebook' AND metadata_json->>'videoState' = 'SCHEDULED'
+             THEN jsonb_set(
+                    jsonb_set(metadata_json, '{videoState}', '"PUBLISHED"'::jsonb),
+                    '{scheduledPublishTime}',
+                    'null'::jsonb
+                  )
+           ELSE metadata_json
+         END,
+         updated_at = NOW()
      WHERE id = $1
        AND status IN ('scheduled', 'paused', 'queued')
        AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
@@ -184,13 +285,16 @@ calendarRouter.post("/posts/:id/resume", async (req, res) => {
   const updated = await query(
     `UPDATE platform_posts
      SET status = CASE WHEN scheduled_for IS NOT NULL THEN 'scheduled' ELSE 'queued' END,
+         next_attempt_at = NULL,
          updated_at = NOW()
-     WHERE id = $1 AND status = 'paused'
+     WHERE id = $1
+       AND status = 'paused'
+       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
      RETURNING id, status`,
     [id]
   );
   if (updated.rowCount === 0) {
-    res.status(404).json({ error: "Post is not paused." });
+    res.status(409).json({ error: "Post is currently uploading or not paused." });
     return;
   }
   setImmediate(() => {

@@ -20,18 +20,38 @@ export async function waitForInternalTicksIdle(timeoutMs = 10_000): Promise<void
   ]);
 }
 
-async function recordCronTickTimestamp(): Promise<string> {
-  const nowIso = new Date().toISOString();
+const CRON_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
+const CRON_RESPONSE_WAIT_MS = 20_000;
+const CRON_DRAIN_TIME_BUDGET_MS = 40_000;
+const CRON_MAX_JOBS_PER_TICK = 5;
+
+async function readSchedulerStatus(): Promise<{ lastCronTickAt?: string | null; lastCleanupAt?: string | null }> {
+  try {
+    const r = await query<{ value_json: { lastCronTickAt?: string | null; lastCleanupAt?: string | null } | null }>(
+      `SELECT value_json FROM app_settings WHERE key = 'scheduler_status'`
+    );
+    return r.rows[0]?.value_json ?? {};
+  } catch {
+    return {};
+  }
+}
+
+async function patchSchedulerStatus(patch: Record<string, unknown>): Promise<void> {
   await query(
     `INSERT INTO app_settings (key, value_json, updated_at)
      VALUES ('scheduler_status', $1::jsonb, NOW())
      ON CONFLICT (key) DO UPDATE SET
        value_json = COALESCE(app_settings.value_json, '{}'::jsonb) || $1::jsonb,
        updated_at = NOW()`,
-    [JSON.stringify({ lastCronTickAt: nowIso })]
+    [JSON.stringify(patch)]
   ).catch((err) => {
-    console.warn("[internal] Failed to record lastCronTickAt:", err instanceof Error ? err.message : err);
+    console.warn("[internal] Failed to update scheduler_status:", err instanceof Error ? err.message : err);
   });
+}
+
+async function recordCronTickTimestamp(): Promise<string> {
+  const nowIso = new Date().toISOString();
+  await patchSchedulerStatus({ lastCronTickAt: nowIso });
   return nowIso;
 }
 
@@ -42,22 +62,70 @@ internalRouter.post("/tick", async (req, res) => {
     return;
   }
 
+  const lastCronTickAt = await recordCronTickTimestamp();
+  const forceCleanup = req.query.cleanup === "1";
+  const collectAnalytics = req.query.analytics === "1";
+
   const runPromise = (async () => {
-    const lastCronTickAt = await recordCronTickTimestamp();
+    const tickStartMs = Date.now();
     const tokensRefreshed = await refreshExpiringInstagramTokens().catch(() => 0);
-    const automated = await runAutomationTick();
-    const processed = await runJobTick();
-    const cleaned = await runR2Cleanup();
-    const collectAnalytics = req.query.analytics === "1";
-    const analyticsSaved = collectAnalytics ? await collectDailyAnalytics() : 0;
-    return { ok: true, lastCronTickAt, tokensRefreshed, automated, processed, cleaned, analyticsSaved };
+    const automated = await runAutomationTick().catch((err) => {
+      console.warn("[internal] Automation tick error:", err instanceof Error ? err.message : err);
+      return 0;
+    });
+
+    // Drain multiple due jobs sequentially (single-concurrency RAM safety) so multi-account
+    // schedules on Render free tier don't wait 10 min per account.
+    let processed = 0;
+    while (processed < CRON_MAX_JOBS_PER_TICK && Date.now() - tickStartMs < CRON_DRAIN_TIME_BUDGET_MS) {
+      const didWork = await runJobTick().catch((err) => {
+        console.warn("[internal] Job tick error:", err instanceof Error ? err.message : err);
+        return false;
+      });
+      if (!didWork) break;
+      processed++;
+    }
+
+    let cleaned = 0;
+    const status = await readSchedulerStatus();
+    const lastCleanupMs = status.lastCleanupAt ? Date.parse(status.lastCleanupAt) : 0;
+    const cleanupDue =
+      forceCleanup || !Number.isFinite(lastCleanupMs) || Date.now() - lastCleanupMs >= CRON_CLEANUP_INTERVAL_MS;
+    if (cleanupDue) {
+      await patchSchedulerStatus({ lastCleanupAt: new Date().toISOString() });
+      cleaned = await runR2Cleanup().catch((err) => {
+        console.warn("[internal] Cleanup error:", err instanceof Error ? err.message : err);
+        return 0;
+      });
+    }
+
+    const analyticsSaved = collectAnalytics
+      ? await collectDailyAnalytics().catch((err) => {
+          console.warn("[internal] Analytics error:", err instanceof Error ? err.message : err);
+          return 0;
+        })
+      : 0;
+
+    return { ok: true, lastCronTickAt, tokensRefreshed, automated, processed, cleaned, cleanupDue, analyticsSaved };
   })();
 
   activeInternalTicks.add(runPromise);
-  try {
-    const result = await runPromise;
-    res.json(result);
-  } finally {
+  void runPromise.finally(() => {
     activeInternalTicks.delete(runPromise);
-  }
+  });
+
+  // Respond quickly if a large upload runs past 20s so external cron services never time out and pause the job
+  let timeoutHandle: NodeJS.Timeout | undefined;
+  const raceResult = await Promise.race([
+    runPromise,
+    new Promise<{ ok: true; inProgress: true; lastCronTickAt: string }>((resolve) => {
+      timeoutHandle = setTimeout(
+        () => resolve({ ok: true, inProgress: true, lastCronTickAt }),
+        CRON_RESPONSE_WAIT_MS
+      );
+      timeoutHandle.unref?.();
+    })
+  ]);
+  if (timeoutHandle) clearTimeout(timeoutHandle);
+  res.json(raceResult);
 });

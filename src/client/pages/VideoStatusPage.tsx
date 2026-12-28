@@ -12,10 +12,12 @@ import {
   Radio,
   Sparkles,
   CheckCircle2,
-  HardDrive
+  HardDrive,
+  Film
 } from "lucide-react";
 import type { PlatformPostDTO, VideoDTO } from "../../shared/types";
 import {
+  formatAccountDisplay,
   formatBytes,
   formatDuration,
   formatProviderFailureReason,
@@ -176,7 +178,7 @@ export function VideoStatusPage({
           {video.coverUrl ? (
             <img src={video.coverUrl} alt="" className="h-full w-full object-cover" />
           ) : (
-            <PlatformIcon platform="youtube" className="h-5 w-5 opacity-40" />
+            <Film className="h-6 w-6 text-ink-muted" />
           )}
         </div>
         <div className="flex-1 min-w-0 space-y-1.5 w-full">
@@ -221,22 +223,26 @@ export function VideoStatusPage({
           const isTikTokDraft =
             post.platform === "tiktok" && (post.metadata.mode === "draft" || post.status === "draft_sent");
           const captionText = String(post.metadata.caption ?? post.metadata.description ?? "");
+          const accountDisp = formatAccountDisplay({
+            platform: post.platform,
+            name: post.accountName,
+            username: post.accountUsername
+          });
 
           return (
-            <div key={post.id} className="studio-card p-5 space-y-4">
+            <div key={post.id} className="studio-card p-5 space-y-4 min-w-0 overflow-hidden">
               <div className="flex flex-wrap items-start justify-between gap-3">
-                <div className="flex items-center gap-3">
-                  <div className="flex h-10 w-10 items-center justify-center rounded-xl border border-border bg-surface-elevated">
+                <div className="flex items-center gap-3 min-w-0">
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-xl border border-border bg-surface-elevated">
                     <PlatformIcon platform={post.platform} className="h-5 w-5" />
                   </div>
-                  <div>
-                    <h2 className="text-base font-semibold text-ink">
-                      {PLATFORM_LABELS[post.platform]}
-                      {post.accountName ? (
-                        <span className="ml-2 text-xs font-normal text-ink-secondary">
-                          {post.accountName}
-                        </span>
-                      ) : null}
+                  <div className="min-w-0">
+                    <h2 className="text-base font-semibold text-ink break-words">
+                      <span>{accountDisp.primary}</span>
+                      <span className="ml-2 text-xs font-normal text-ink-muted">
+                        {PLATFORM_LABELS[post.platform]}
+                        {accountDisp.secondary ? ` · ${accountDisp.secondary}` : ""}
+                      </span>
                     </h2>
                     <p className="font-mono text-[11px] text-ink-muted">
                       Attempts: {post.attempts}

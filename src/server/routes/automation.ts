@@ -116,7 +116,9 @@ async function validateRuleReferences(input: {
     const needsRecon = accRes.rows.find(
       (a) =>
         a.status !== "connected" ||
-        (a.platform === "facebook" && a.expires_at !== null && a.expires_at.getTime() <= Date.now())
+        ((a.platform === "facebook" || a.platform === "instagram") &&
+          a.expires_at !== null &&
+          a.expires_at.getTime() <= Date.now())
     );
     if (needsRecon) {
       return `Account "${needsRecon.name}" needs reconnection before it can be used in automation.`;

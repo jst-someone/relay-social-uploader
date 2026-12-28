@@ -12,7 +12,11 @@ import {
 } from "lucide-react";
 import type { CalendarPostDTO, Platform, ScheduleSlotDTO } from "../../shared/types";
 import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
-import { PLATFORM_LABELS } from "../../shared/validation";
+import {
+  formatAccountCompactLabel,
+  formatAccountShortChip,
+  PLATFORM_LABELS
+} from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { SchedulerStatusNote } from "../components/SchedulerStatusNote";
@@ -33,6 +37,27 @@ function sameDay(a: Date, b: Date): boolean {
     a.getMonth() === b.getMonth() &&
     a.getDate() === b.getDate()
   );
+}
+
+function dateKeyInTz(d: Date, tz: string): string {
+  try {
+    const parts = new Intl.DateTimeFormat("en-CA", {
+      timeZone: tz,
+      year: "numeric",
+      month: "2-digit",
+      day: "2-digit"
+    }).formatToParts(d);
+    const y = parts.find((p) => p.type === "year")?.value ?? "";
+    const m = parts.find((p) => p.type === "month")?.value ?? "";
+    const day = parts.find((p) => p.type === "day")?.value ?? "";
+    return `${y}-${m}-${day}`;
+  } catch {
+    return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  }
+}
+
+function localDayKey(d: Date): string {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
 }
 
 export function CalendarPage({
@@ -364,7 +389,8 @@ export function CalendarPage({
                     const isToday = sameDay(day, new Date());
                     const isSelected = sameDay(day, anchor);
                     const isOtherMonth = day.getMonth() !== anchor.getMonth();
-                    const dayPosts = posts.filter((p) => sameDay(postTime(p), day));
+                    const dayKey = localDayKey(day);
+                    const dayPosts = posts.filter((p) => dateKeyInTz(postTime(p), localTz) === dayKey);
                     return (
                       <button
                         key={day.toISOString()}
@@ -400,12 +426,19 @@ export function CalendarPage({
                 <p className="text-xs font-semibold text-ink">
                   {anchor.toLocaleDateString(undefined, { weekday: "long", month: "short", day: "numeric" })}
                 </p>
-                {posts.filter((p) => sameDay(postTime(p), anchor)).length === 0 ? (
-                  <p className="text-xs text-ink-muted py-3">No posts scheduled on this day.</p>
-                ) : (
-                  posts
-                    .filter((p) => sameDay(postTime(p), anchor))
-                    .map((p) => (
+                {(() => {
+                  const anchorKey = localDayKey(anchor);
+                  const anchorPosts = posts.filter((p) => dateKeyInTz(postTime(p), localTz) === anchorKey);
+                  if (anchorPosts.length === 0) {
+                    return <p className="text-xs text-ink-muted py-3">No posts scheduled on this day.</p>;
+                  }
+                  return anchorPosts.map((p) => {
+                    const chip = formatAccountShortChip({
+                      platform: p.platform,
+                      name: p.accountName,
+                      username: p.accountUsername
+                    });
+                    return (
                       <button
                         key={p.id}
                         type="button"
@@ -413,16 +446,24 @@ export function CalendarPage({
                         className="flex w-full items-center justify-between gap-2.5 rounded-lg border border-border bg-surface-elevated p-3 text-left"
                       >
                         <div className="min-w-0 flex-1 space-y-1">
-                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-ink-muted">
+                          <div className="flex items-center gap-1.5 text-[11px] font-mono text-ink-muted min-w-0">
                             <PlatformIcon platform={p.platform} className="h-3.5 w-3.5 shrink-0" />
-                            <span>{postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}</span>
+                            <span className="shrink-0">
+                              {postTime(p).toLocaleTimeString(undefined, {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                timeZone: localTz
+                              })}
+                            </span>
+                            <span className="truncate font-sans font-medium text-ink-secondary">{chip}</span>
                           </div>
                           <p className="truncate text-xs font-medium text-ink">{p.videoTitle}</p>
                         </div>
                         <StatusBadge status={p.status} compact />
                       </button>
-                    ))
-                )}
+                    );
+                  });
+                })()}
               </div>
             </div>
           )}
@@ -440,7 +481,8 @@ export function CalendarPage({
             {visibleDays.map((day) => {
               const isToday = sameDay(day, new Date());
               const isOtherMonth = view === "month" && day.getMonth() !== anchor.getMonth();
-              const dayPosts = posts.filter((p) => sameDay(postTime(p), day));
+              const dayKey = localDayKey(day);
+              const dayPosts = posts.filter((p) => dateKeyInTz(postTime(p), localTz) === dayKey);
 
               return (
                 <div
@@ -464,28 +506,46 @@ export function CalendarPage({
                     {dayPosts.length === 0 && view === "day" && (
                       <p className="text-xs text-ink-muted py-6 text-center">No posts scheduled for this day.</p>
                     )}
-                    {dayPosts.map((p) => (
-                      <button
-                        key={p.id}
-                        type="button"
-                        onClick={() => openPost(p)}
-                        className="w-full min-w-0 overflow-hidden rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1.5"
-                      >
-                        <div className="flex items-center justify-between gap-1 flex-wrap">
-                          <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted shrink-0">
-                            <PlatformIcon platform={p.platform} className="h-3 w-3" />
-                            {postTime(p).toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" })}
-                          </span>
-                          {view === "day" && <StatusBadge status={p.status} compact />}
-                        </div>
-                        <p className="truncate text-[11px] font-medium text-ink">{p.videoTitle}</p>
-                        {view !== "day" && (
-                          <div className="max-w-full overflow-hidden">
-                            <StatusBadge status={p.status} compact />
+                    {dayPosts.map((p) => {
+                      const chip = formatAccountShortChip({
+                        platform: p.platform,
+                        name: p.accountName,
+                        username: p.accountUsername
+                      });
+                      const fullLabel = formatAccountCompactLabel({
+                        platform: p.platform,
+                        name: p.accountName,
+                        username: p.accountUsername
+                      });
+                      return (
+                        <button
+                          key={p.id}
+                          type="button"
+                          onClick={() => openPost(p)}
+                          title={`${PLATFORM_LABELS[p.platform]} · ${fullLabel}`}
+                          className="w-full min-w-0 overflow-hidden rounded-lg border border-border bg-surface-elevated p-2 text-left transition-colors hover:border-border-strong hover:bg-surface-muted space-y-1"
+                        >
+                          <div className="flex items-center justify-between gap-1 flex-wrap">
+                            <span className="inline-flex items-center gap-1 text-[10px] font-mono text-ink-muted shrink-0">
+                              <PlatformIcon platform={p.platform} className="h-3 w-3" />
+                              {postTime(p).toLocaleTimeString(undefined, {
+                                hour: "2-digit",
+                                minute: "2-digit",
+                                timeZone: localTz
+                              })}
+                            </span>
+                            {view === "day" && <StatusBadge status={p.status} compact />}
                           </div>
-                        )}
-                      </button>
-                    ))}
+                          <p className="truncate text-[10px] font-medium text-ink-secondary">{chip}</p>
+                          <p className="truncate text-[11px] font-medium text-ink">{p.videoTitle}</p>
+                          {view !== "day" && (
+                            <div className="max-w-full overflow-hidden">
+                              <StatusBadge status={p.status} compact />
+                            </div>
+                          )}
+                        </button>
+                      );
+                    })}
                   </div>
                 </div>
               );
@@ -506,10 +566,15 @@ export function CalendarPage({
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
-                  <PlatformIcon platform={selected.platform} className="h-4 w-4" />
-                  <span className="text-xs font-medium text-ink-secondary">
-                    {PLATFORM_LABELS[selected.platform]}
+                  <PlatformIcon platform={selected.platform} className="h-4 w-4 shrink-0" />
+                  <span className="text-xs font-semibold text-ink">
+                    {formatAccountCompactLabel({
+                      platform: selected.platform,
+                      name: selected.accountName,
+                      username: selected.accountUsername
+                    })}
                   </span>
+                  <span className="text-[11px] text-ink-muted">· {PLATFORM_LABELS[selected.platform]}</span>
                   <StatusBadge status={selected.status} compact />
                 </div>
                 <h3 className="mt-1 text-base font-semibold text-ink break-words">{selected.videoTitle}</h3>

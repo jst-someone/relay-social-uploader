@@ -673,7 +673,7 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
       form.append("source", new Blob([coverBuf], { type: coverMime }), `cover.${coverExt}`);
       form.append("is_preferred", "true");
       form.append("access_token", ctx.accessToken);
-      await fetchWithTimeout(
+      const thumbRes = await fetchWithTimeout(
         `${graphBase()}/${encodeURIComponent(videoId)}/thumbnails`,
         {
           method: "POST",
@@ -682,7 +682,13 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         },
         undefined,
         fetchFn
-      ).catch(() => undefined);
+      ).catch((err) => {
+        console.warn(`[facebook] Thumbnail upload failed for ${videoId}:`, err instanceof Error ? err.message : err);
+        return null;
+      });
+      if (thumbRes && !thumbRes.ok) {
+        console.warn(`[facebook] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
+      }
     }
   }
 

@@ -14,6 +14,7 @@ import type {
 import {
   composePlatformCaption,
   ensureYouTubeShortHashtag,
+  formatAccountCompactLabel,
   validateFacebookMetadata,
   validateInstagramMetadata,
   validateTikTokMetadata,
@@ -142,9 +143,12 @@ export async function runAutomationTick(): Promise<number> {
         const accRes = await query<{
           id: string;
           platform: Platform;
+          name: string;
+          username: string | null;
+          expires_at: Date | null;
           default_ai_generated: boolean;
         }>(
-          `SELECT id, platform, default_ai_generated FROM social_accounts
+          `SELECT id, platform, name, username, expires_at, default_ai_generated FROM social_accounts
            WHERE id = ANY($1::uuid[])
              AND status = 'connected'
              AND NOT (
@@ -303,7 +307,7 @@ export async function runAutomationTick(): Promise<number> {
             continue;
           }
 
-          let baseCaption = video.default_caption || templateBody;
+          let baseCaption = video.default_caption?.trim() || templateBody;
           const baseTitle = (video.title || video.original_filename.replace(/\.[^.]+$/, "")).slice(0, 95);
           let tags = templateTags;
 
@@ -388,6 +392,19 @@ export async function runAutomationTick(): Promise<number> {
               );
               continue;
             }
+            if (
+              slotForAcc &&
+              (acc.platform === "facebook" || acc.platform === "instagram") &&
+              acc.expires_at &&
+              acc.expires_at.getTime() <= slotForAcc.getTime()
+            ) {
+              const label = formatAccountCompactLabel(acc);
+              await logStallThrottled(
+                `expiring-slot:${rule.id}:${acc.id}`,
+                `Rule "${rule.name}": skipping ${label} because its token expires before slot ${slotForAcc.toISOString()}.`
+              );
+              continue;
+            }
             slotEligibleAccounts.push(acc);
           }
 
@@ -457,6 +474,7 @@ export async function runAutomationTick(): Promise<number> {
               : "queued";
             const captionResult = composePlatformCaption(baseCaption, tags, acc.platform);
             const metadata = buildMetadata(acc, captionResult.caption, tags);
+            const accLabel = formatAccountCompactLabel(acc);
 
             // Validate final metadata before inserting so invalid automation posts fail loudly into logs
             const check = validateMeta(acc.platform, metadata);
@@ -465,7 +483,7 @@ export async function runAutomationTick(): Promise<number> {
               await recordLog(
                 "warn",
                 "automation",
-                `Skipped invalid ${acc.platform} metadata for rule "${rule.name}": ${check.errors.join("; ")}`
+                `Skipped invalid ${acc.platform} (${accLabel}) metadata for rule "${rule.name}": ${check.errors.join("; ")}`
               );
               continue;
             }
@@ -502,8 +520,8 @@ export async function runAutomationTick(): Promise<number> {
                   : "";
               createdSummaries.push(
                 slotForAcc
-                  ? `${acc.platform} scheduled ${slotForAcc.toISOString()}${trimSuffix}`
-                  : `${acc.platform} ${statusForAcc}${trimSuffix}`
+                  ? `${acc.platform} ${accLabel} scheduled ${slotForAcc.toISOString()}${trimSuffix}`
+                  : `${acc.platform} ${accLabel} ${statusForAcc}${trimSuffix}`
               );
             }
           }

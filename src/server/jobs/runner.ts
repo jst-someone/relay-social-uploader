@@ -13,6 +13,7 @@ import {
   NeedsReconnectError
 } from "../tokens.js";
 import type { Platform, PostStatus } from "../../shared/types.js";
+import { formatAccountCompactLabel } from "../../shared/validation.js";
 import { ProviderError, type PostJobContext, type PublishOutcome } from "../providers/types.js";
 import { BodySizeExceededError } from "../http.js";
 import { publishToYouTube } from "../providers/youtube.js";
@@ -101,6 +102,8 @@ interface ClaimedJobRow {
   id: string;
   video_id: string;
   social_account_id: string;
+  account_name?: string | null;
+  account_username?: string | null;
   platform: Platform;
   metadata_json: Record<string, unknown>;
   status: PostStatus;
@@ -168,11 +171,14 @@ async function claimNextJob(): Promise<ClaimedJobRow | null> {
            updated_at = NOW()
        FROM candidate c
        JOIN videos v ON v.id = (SELECT video_id FROM platform_posts WHERE id = c.id)
+       JOIN social_accounts sa ON sa.id = (SELECT social_account_id FROM platform_posts WHERE id = c.id)
        WHERE pp.id = c.id
        RETURNING
          pp.id,
          pp.video_id,
          pp.social_account_id,
+         sa.name AS account_name,
+         sa.username AS account_username,
          pp.platform,
          pp.metadata_json,
          pp.status,
@@ -231,6 +237,11 @@ async function safeNotify(input: Parameters<typeof createNotification>[0]): Prom
 
 export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void> {
   const lockToken = job.lock_token;
+  const accountLabel = formatAccountCompactLabel({
+    platform: job.platform,
+    name: job.account_name,
+    username: job.account_username
+  });
   let lockLost = false;
   let consecutiveHeartbeatFailures = 0;
   let lastHeartbeatOkMs = Date.now();
@@ -258,34 +269,27 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       values: [job.id, lockToken],
       query_timeout: 15_000
     } as unknown as string);
-  // Also handle late heartbeat settlement after Promise.race timeout (no spurious abort or missed lock-lost)
-  void hbQuery
-    .then((res) => {
-      if (lockLost) return;
-      consecutiveHeartbeatFailures = 0;
-      lastHeartbeatOkMs = Date.now();
-      if (res.rowCount === 0) {
-        lockLost = true;
-        lockAbort.abort(new Error("Job lock was lost to another worker."));
-      }
-    })
-    .finally(() => {
-      heartbeatInFlight = false;
-    })
-    .catch(() => undefined);
 
+    let timedOut = false;
     let hbTimer: NodeJS.Timeout | undefined;
-    void Promise.race([
-      hbQuery,
-      new Promise<never>((_, reject) => {
-        hbTimer = setTimeout(() => reject(new Error("Heartbeat query timed out after 15000ms.")), 15_000);
-        hbTimer.unref?.();
-      })
-    ])
-      .finally(() => {
-        if (hbTimer) clearTimeout(hbTimer);
-      })
+    hbTimer = setTimeout(() => {
+      timedOut = true;
+      if (lockLost) return;
+      consecutiveHeartbeatFailures++;
+      const msSinceOk = Date.now() - lastHeartbeatOkMs;
+      console.warn(
+        `[runner] Heartbeat timeout (${consecutiveHeartbeatFailures}/${MAX_HEARTBEAT_FAILURES}, ${Math.round(msSinceOk / 1000)}s since last ok) for post ${job.id}`
+      );
+      if (consecutiveHeartbeatFailures >= MAX_HEARTBEAT_FAILURES && msSinceOk >= staleRiskMs) {
+        lockLost = true;
+        lockAbort.abort(new Error("Job lock heartbeat failed repeatedly near stale window; aborting to prevent duplicate publish."));
+      }
+    }, 15_000);
+    hbTimer.unref?.();
+
+    void hbQuery
       .then((res) => {
+        if (lockLost) return;
         consecutiveHeartbeatFailures = 0;
         lastHeartbeatOkMs = Date.now();
         if (res.rowCount === 0) {
@@ -294,6 +298,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         }
       })
       .catch((err) => {
+        if (timedOut || lockLost) return;
         consecutiveHeartbeatFailures++;
         const msSinceOk = Date.now() - lastHeartbeatOkMs;
         console.warn(
@@ -304,6 +309,10 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           lockLost = true;
           lockAbort.abort(new Error("Job lock heartbeat failed repeatedly near stale window; aborting to prevent duplicate publish."));
         }
+      })
+      .finally(() => {
+        if (hbTimer) clearTimeout(hbTimer);
+        heartbeatInFlight = false;
       });
   }, LOCK_HEARTBEAT_MS);
   heartbeat.unref?.();
@@ -395,7 +404,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           await safeNotify({
             kind: "needs_check",
             title: `Missing schedule time on ${job.platform}`,
-            message: `"${job.video_title}" was paused before dispatch because its scheduled time is missing.`,
+            message: `"${job.video_title}" (${accountLabel}) was paused before dispatch because its scheduled time is missing.`,
             videoId: job.video_id
           });
         }
@@ -595,13 +604,13 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           await safeRecordLog("warn", "runner", `Lost lock writing PROCESSING_TIMEOUT for post ${job.id}.`);
           return;
         }
-        await safeRecordLog("warn", "runner", `${job.platform} processing poll limit reached.`, {
+        await safeRecordLog("warn", "runner", `${job.platform} (${accountLabel}) processing poll limit reached.`, {
           postId: job.id
         });
         await safeNotify({
           kind: "needs_check",
-          title: `Check ${job.platform} processing`,
-          message: `"${job.video_title}" exceeded polling timeout. Check on ${job.platform} before retrying.`,
+          title: `Check ${job.platform} (${accountLabel}) processing`,
+          message: `"${job.video_title}" exceeded polling timeout on ${accountLabel}. Check before retrying.`,
           videoId: job.video_id
         });
         return;
@@ -694,7 +703,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         await safeNotify({
           kind: "needs_check",
           title: `Missing schedule time on ${job.platform}`,
-          message: `"${job.video_title}" needs manual confirmation because its scheduled time is missing.`,
+          message: `"${job.video_title}" (${accountLabel}) needs manual confirmation because its scheduled time is missing.`,
           videoId: job.video_id
         });
         return;
@@ -719,7 +728,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
               job.id,
               lockToken,
               nextPollCount,
-              `Scheduled publish time passed on ${job.platform}, but live status could not be confirmed yet. Check the post in ${job.platform}.`
+              `Scheduled publish time passed on ${job.platform} (${accountLabel}), but live status could not be confirmed yet. Check the post in ${job.platform}.`
             ]
           );
           if (!timeoutRes.rowCount) {
@@ -729,8 +738,8 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           }
           await safeNotify({
             kind: "needs_check",
-            title: `Check scheduled ${job.platform} post`,
-            message: `"${job.video_title}" passed its scheduled time. Confirm it went live.`,
+            title: `Check scheduled ${job.platform} (${accountLabel}) post`,
+            message: `"${job.video_title}" passed its scheduled time on ${accountLabel}. Confirm it went live.`,
             videoId: job.video_id
           });
           return;
@@ -816,31 +825,34 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
     }
 
     if (outcome.status === "published") {
-      await safeRecordLog("info", "runner", `Published "${job.video_title}" to ${job.platform}.`, {
+      await safeRecordLog("info", "runner", `Published "${job.video_title}" to ${job.platform} (${accountLabel}).`, {
         postId: job.id,
         remoteId: outcome.remoteId
       });
       await safeNotify({
         kind: "success",
-        title: `Published to ${job.platform}`,
-        message: `"${job.video_title}" is now live.`,
+        title: `Published to ${job.platform} (${accountLabel})`,
+        message: `"${job.video_title}" is now live on ${accountLabel}.`,
         videoId: job.video_id
       });
     } else if (outcome.status === "draft_sent") {
-      await safeRecordLog("info", "runner", `Sent "${job.video_title}" draft to ${job.platform}.`, {
+      await safeRecordLog("info", "runner", `Sent "${job.video_title}" draft to ${job.platform} (${accountLabel}).`, {
         postId: job.id
       });
       await safeNotify({
         kind: job.platform === "tiktok" ? "tiktok_draft" : "success",
-        title: job.platform === "tiktok" ? "TikTok draft ready in inbox" : `Draft sent to ${job.platform}`,
+        title:
+          job.platform === "tiktok"
+            ? `TikTok draft ready (${accountLabel})`
+            : `Draft sent to ${job.platform} (${accountLabel})`,
         message:
           job.platform === "tiktok"
-            ? `Open TikTok to finish posting "${job.video_title}". Copy caption from the status page.`
-            : `"${job.video_title}" saved as draft.`,
+            ? `Open TikTok (${accountLabel}) to finish posting "${job.video_title}". Copy caption from the status page.`
+            : `"${job.video_title}" saved as draft on ${accountLabel}.`,
         videoId: job.video_id
       });
     } else if (outcome.status === "scheduled") {
-      await safeRecordLog("info", "runner", `Uploaded and scheduled "${job.video_title}" on ${job.platform}.`, {
+      await safeRecordLog("info", "runner", `Uploaded and scheduled "${job.video_title}" on ${job.platform} (${accountLabel}).`, {
         postId: job.id,
         remoteId: outcome.remoteId,
         nextAttemptAt
@@ -868,7 +880,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
         if (res.rowCount) {
           await safeNotify({
             kind: "reconnect",
-            title: `Reconnect ${job.platform}`,
+            title: `Reconnect ${job.platform} (${accountLabel})`,
             message: err.message,
             videoId: job.video_id
           });
@@ -905,10 +917,10 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           [job.id, lockToken, pErr.code, pErr.message]
         );
         if (res.rowCount) {
-          await safeRecordLog("warn", "runner", `Auth expired for ${job.platform}: ${pErr.code}`, { postId: job.id });
+          await safeRecordLog("warn", "runner", `Auth expired for ${job.platform} (${accountLabel}): ${pErr.code}`, { postId: job.id });
           await safeNotify({
             kind: "reconnect",
-            title: `Reconnect ${job.platform}`,
+            title: `Reconnect ${job.platform} (${accountLabel})`,
             message: pErr.message,
             videoId: job.video_id
           });
@@ -930,12 +942,12 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           [job.id, lockToken, pErr.code, pErr.message]
         );
         if (res.rowCount) {
-          await safeRecordLog("warn", "runner", `${job.platform} needs check (${pErr.code}): ${pErr.message}`, {
+          await safeRecordLog("warn", "runner", `${job.platform} (${accountLabel}) needs check (${pErr.code}): ${pErr.message}`, {
             postId: job.id
           });
           await safeNotify({
             kind: "needs_check",
-            title: `Check ${job.platform} before retry`,
+            title: `Check ${job.platform} (${accountLabel}) before retry`,
             message: pErr.message,
             videoId: job.video_id
           });
@@ -963,7 +975,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           await safeRecordLog(
             "warn",
             "runner",
-            `Retrying ${job.platform} job (attempt ${nextAttempts}/${MAX_JOB_ATTEMPTS}): ${pErr.code}`,
+            `Retrying ${job.platform} (${accountLabel}) job (attempt ${nextAttempts}/${MAX_JOB_ATTEMPTS}): ${pErr.code}`,
             { postId: job.id }
           );
         }
@@ -982,12 +994,12 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
           [job.id, lockToken, nextAttempts, pErr.code, pErr.message]
         );
         if (res.rowCount) {
-          await safeRecordLog("error", "runner", `Failed ${job.platform} job (${pErr.code}): ${pErr.message}`, {
+          await safeRecordLog("error", "runner", `Failed ${job.platform} (${accountLabel}) job (${pErr.code}): ${pErr.message}`, {
             postId: job.id
           });
           await safeNotify({
             kind: "failure",
-            title: `${job.platform} upload failed`,
+            title: `${job.platform} (${accountLabel}) upload failed`,
             message: `${pErr.code}: ${pErr.message}`,
             videoId: job.video_id
           });

@@ -25,7 +25,7 @@ export function buildGoogleAuthUrl(state: string): string {
     response_type: "code",
     scope: YOUTUBE_SCOPES.join(" "),
     access_type: "offline",
-    prompt: "consent",
+    prompt: "select_account consent",
     include_granted_scopes: "true",
     state
   });
@@ -342,6 +342,9 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         if (confirmed !== null) {
           offset = confirmed;
           await ctx.saveProgress({ uploadOffset: offset });
+        } else if (offset !== 0) {
+          offset = 0;
+          await ctx.saveProgress({ uploadOffset: 0 });
         }
       } else if (probeRes.status === 404 || probeRes.status === 410) {
         await ctx.saveProgress({ uploadSessionUrl: null, uploadOffset: 0 });
