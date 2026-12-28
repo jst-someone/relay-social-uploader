@@ -16,6 +16,7 @@ interface PlatformPreviewCardProps {
   enabledMap: Record<Platform, boolean>;
   accountNames: Partial<Record<Platform, string>>;
   youtubeMode?: "short" | "video";
+  availablePlatforms?: Platform[];
 }
 
 export function PlatformPreviewCard({
@@ -29,10 +30,18 @@ export function PlatformPreviewCard({
   paidPromotion,
   enabledMap,
   accountNames,
-  youtubeMode = "short"
+  youtubeMode = "short",
+  availablePlatforms
 }: PlatformPreviewCardProps) {
-  const handle = accountNames[activePlatform] || `Your ${PLATFORM_LABELS[activePlatform]}`;
-  const isTikTokDraft = activePlatform === "tiktok";
+  const platformsToShow = availablePlatforms ?? (["youtube", "instagram", "facebook", "tiktok"] as Platform[]);
+  const hasPlatforms = platformsToShow.length > 0;
+  const effectivePlatform = hasPlatforms
+    ? platformsToShow.includes(activePlatform)
+      ? activePlatform
+      : platformsToShow[0]
+    : activePlatform;
+  const handle = accountNames[effectivePlatform] || `Your ${PLATFORM_LABELS[effectivePlatform]}`;
+  const isTikTokDraft = effectivePlatform === "tiktok";
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -68,29 +77,44 @@ export function PlatformPreviewCard({
 
   return (
     <div className="studio-card overflow-hidden">
-      <div className="flex items-center justify-between border-b border-border px-4 py-3">
+      <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
         <span className="text-xs font-medium text-ink-secondary">Live preview</span>
-        <div className="flex items-center gap-1 rounded-lg bg-surface-muted p-0.5">
-          {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => (
-            <button
-              key={p}
-              type="button"
-              onClick={() => onSelectPlatform(p)}
-              className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all ${
-                activePlatform === p
-                  ? "bg-surface text-ink shadow-sm"
-                  : "text-ink-muted hover:text-ink"
-              } ${!enabledMap[p] ? "opacity-45" : ""}`}
-              title={`${PLATFORM_LABELS[p]}${enabledMap[p] ? "" : " (disabled)"}`}
-            >
-              <PlatformIcon platform={p} className="h-3.5 w-3.5" />
-            </button>
-          ))}
-        </div>
+        {platformsToShow.length > 1 ? (
+          <div className="flex items-center gap-1 rounded-lg bg-surface-muted p-0.5">
+            {platformsToShow.map((p) => (
+              <button
+                key={p}
+                type="button"
+                onClick={() => onSelectPlatform(p)}
+                className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all ${
+                  effectivePlatform === p
+                    ? "bg-surface text-ink shadow-sm"
+                    : "text-ink-muted hover:text-ink"
+                } ${!enabledMap[p] ? "opacity-45" : ""}`}
+                title={`${PLATFORM_LABELS[p]}${enabledMap[p] ? "" : " (check issues)"}`}
+              >
+                <PlatformIcon platform={p} className="h-3.5 w-3.5" />
+              </button>
+            ))}
+          </div>
+        ) : platformsToShow.length === 1 ? (
+          <span className="inline-flex items-center gap-1.5 rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink">
+            <PlatformIcon platform={effectivePlatform} className="h-3.5 w-3.5" />
+            {PLATFORM_LABELS[effectivePlatform]}
+          </span>
+        ) : (
+          <span className="text-[11px] text-ink-muted">No target</span>
+        )}
       </div>
 
       <div className="p-4 flex flex-col items-center">
-        {/* 9:16 Vertical Phone Frame */}
+        {!hasPlatforms ? (
+          <div className="flex aspect-[9/16] w-full max-w-[238px] flex-col items-center justify-center gap-2 rounded-[22px] border border-dashed border-border-strong bg-surface-elevated px-6 text-center text-ink-muted">
+            <p className="text-xs font-medium text-ink">No publish targets selected</p>
+            <p className="text-[11px]">Select one or more accounts at the top to see the live preview.</p>
+          </div>
+        ) : (
+        /* 9:16 Vertical Phone Frame */
         <div className="relative aspect-[9/16] w-full max-w-[238px] overflow-hidden rounded-[22px] border border-border-strong bg-neutral-950 shadow-soft">
           {videoUrl ? (
             <>
@@ -128,21 +152,21 @@ export function PlatformPreviewCard({
             <img src={coverPreviewUrl} alt="Preview cover" className="h-full w-full object-cover" />
           ) : (
             <div className="flex h-full w-full flex-col items-center justify-center gap-2 px-6 text-center text-neutral-500">
-              <PlatformIcon platform={activePlatform} className="h-8 w-8 opacity-75" />
-              <p className="text-xs">Upload a video to preview how it renders on {PLATFORM_LABELS[activePlatform]}</p>
+              <PlatformIcon platform={effectivePlatform} className="h-8 w-8 opacity-75" />
+              <p className="text-xs">Upload a video to preview how it renders on {PLATFORM_LABELS[effectivePlatform]}</p>
             </div>
           )}
 
           {/* Top platform bar */}
           <div className="pointer-events-none absolute inset-x-0 top-0 flex items-center justify-between bg-gradient-to-b from-black/70 via-black/25 to-transparent px-3 pt-3 pb-6">
             <div className="flex items-center gap-1.5 text-[11px] font-medium text-white/95">
-              <PlatformIcon platform={activePlatform} className="h-3.5 w-3.5" />
+              <PlatformIcon platform={effectivePlatform} className="h-3.5 w-3.5" />
               <span>
-                {activePlatform === "youtube"
+                {effectivePlatform === "youtube"
                   ? youtubeMode === "video"
                     ? "Video"
                     : "Shorts"
-                  : activePlatform === "tiktok"
+                  : effectivePlatform === "tiktok"
                   ? "Draft Inbox"
                   : "Reels"}
               </span>
@@ -168,7 +192,7 @@ export function PlatformPreviewCard({
               <Heart className="h-5 w-5 drop-shadow" />
               <MessageCircle className="h-5 w-5 drop-shadow" />
               <Share2 className="h-5 w-5 drop-shadow" />
-              {activePlatform === "instagram" && <Bookmark className="h-5 w-5 drop-shadow" />}
+              {effectivePlatform === "instagram" && <Bookmark className="h-5 w-5 drop-shadow" />}
             </div>
           )}
 
@@ -201,7 +225,7 @@ export function PlatformPreviewCard({
                     AI info
                   </div>
                 )}
-                {activePlatform === "youtube" && title && (
+                {effectivePlatform === "youtube" && title && (
                   <p className="text-xs font-semibold leading-snug line-clamp-2">{title}</p>
                 )}
                 <p className="mt-0.5 text-[11px] leading-snug text-white/85 line-clamp-3 whitespace-pre-wrap">
@@ -211,10 +235,13 @@ export function PlatformPreviewCard({
             )}
           </div>
         </div>
+        )}
 
-        <p className="mt-3 text-[11px] text-ink-muted text-center">
-          Approximate {PLATFORM_LABELS[activePlatform]} layout — tap play to preview with sound.
-        </p>
+        {hasPlatforms && (
+          <p className="mt-3 text-[11px] text-ink-muted text-center">
+            Approximate {PLATFORM_LABELS[effectivePlatform]} layout — tap play to preview with sound.
+          </p>
+        )}
       </div>
     </div>
   );

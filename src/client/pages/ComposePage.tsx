@@ -156,6 +156,16 @@ export function ComposePage({
 
   // Multi-account selection (select specific connected account IDs!)
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
+  const didAutoSelectRef = useRef(false);
+
+  const isAccountSelectable = (a: SocialAccountDTO): boolean => {
+    if (a.status !== "connected") return false;
+    const metaExpired =
+      (a.platform === "facebook" || a.platform === "instagram") &&
+      a.expiresAt !== null &&
+      Date.parse(a.expiresAt) <= Date.now();
+    return !metaExpired;
+  };
 
   useEffect(() => {
     api
@@ -164,23 +174,43 @@ export function ComposePage({
       .catch(() => undefined);
   }, []);
 
-  // Pre-select connected, non-expired accounts on first load
+  // Pre-select all connected, non-expired accounts once on first load
   useEffect(() => {
-    if (accounts.length > 0 && selectedAccountIds.length === 0) {
-      setSelectedAccountIds(
-        accounts
-          .filter((a) => {
-            if (a.status !== "connected") return false;
-            const metaExpired =
-              (a.platform === "facebook" || a.platform === "instagram") &&
-              a.expiresAt !== null &&
-              Date.parse(a.expiresAt) <= Date.now();
-            return !metaExpired;
-          })
-          .map((a) => a.id)
-      );
+    if (accounts.length > 0 && !didAutoSelectRef.current) {
+      didAutoSelectRef.current = true;
+      setSelectedAccountIds(accounts.filter(isAccountSelectable).map((a) => a.id));
     }
   }, [accounts]);
+
+  const selectableAccountIds = useMemo(
+    () => accounts.filter(isAccountSelectable).map((a) => a.id),
+    [accounts]
+  );
+
+  // Track all SELECTED platforms (including invalid ones) so tab error dots actually show
+  const selectedAccounts = useMemo(
+    () => accounts.filter((a) => selectedAccountIds.includes(a.id)),
+    [accounts, selectedAccountIds]
+  );
+
+  const selectedPlatforms = useMemo(() => {
+    const order: Platform[] = ["youtube", "instagram", "facebook", "tiktok"];
+    return order.filter((p) => selectedAccounts.some((a) => a.platform === p));
+  }, [selectedAccounts]);
+
+  // Keep description tab and live preview synced to selected platforms
+  useEffect(() => {
+    if (selectedPlatforms.length === 0) {
+      if (activeTab !== "common") setActiveTab("common");
+      return;
+    }
+    if (activeTab !== "common" && !selectedPlatforms.includes(activeTab)) {
+      setActiveTab(selectedPlatforms.length === 1 ? selectedPlatforms[0] : "common");
+    }
+    if (!selectedPlatforms.includes(previewPlatform)) {
+      setPreviewPlatform(selectedPlatforms[0]);
+    }
+  }, [selectedPlatforms, activeTab, previewPlatform]);
 
   // Reuse an unpublished video from Library
   useEffect(() => {
@@ -310,20 +340,20 @@ export function ComposePage({
 
   const hashtagTrimNotes = useMemo(() => {
     const notes: Array<{ platform: Platform; text: string }> = [];
-    if (!igCaptionCustomized) {
+    if (selectedPlatforms.includes("instagram") && !igCaptionCustomized) {
       const note = formatHashtagTrimNote("instagram", captionResults.instagram);
       if (note) notes.push({ platform: "instagram", text: note });
     }
-    if (!ytDescCustomized) {
+    if (selectedPlatforms.includes("youtube") && !ytDescCustomized) {
       const note = formatHashtagTrimNote("youtube", captionResults.youtube);
       if (note) notes.push({ platform: "youtube", text: note });
     }
-    const ttNote = formatHashtagTrimNote("tiktok", captionResults.tiktok);
-    if (ttOverride.caption === undefined && ttNote) {
-      notes.push({ platform: "tiktok", text: ttNote });
+    if (selectedPlatforms.includes("tiktok") && ttOverride.caption === undefined) {
+      const ttNote = formatHashtagTrimNote("tiktok", captionResults.tiktok);
+      if (ttNote) notes.push({ platform: "tiktok", text: ttNote });
     }
     return notes;
-  }, [captionResults, igCaptionCustomized, ytDescCustomized, ttOverride.caption]);
+  }, [selectedPlatforms, captionResults, igCaptionCustomized, ytDescCustomized, ttOverride.caption]);
 
   const isYouTubeOnlySelected = useMemo(() => {
     const picked = accounts.filter((a) => selectedAccountIds.includes(a.id));
@@ -481,6 +511,14 @@ export function ComposePage({
     setSelectedAccountIds((prev) =>
       prev.includes(id) ? prev.filter((x) => x !== id) : [...prev, id]
     );
+  };
+
+  const selectAllAccounts = () => {
+    setSelectedAccountIds(selectableAccountIds);
+  };
+
+  const clearSelectedAccounts = () => {
+    setSelectedAccountIds([]);
   };
 
   const inspectLocalVideo = (file: File, objectUrl: string) => {
@@ -910,13 +948,11 @@ export function ComposePage({
     if (first) accountNames[p] = first.username || first.name;
   }
 
-  // Track all SELECTED platforms (including invalid ones) so tab error dots actually show
-  const selectedAccounts = accounts.filter((a) => selectedAccountIds.includes(a.id));
   const enabledMap: Record<Platform, boolean> = {
-    youtube: selectedAccounts.some((a) => a.platform === "youtube"),
-    instagram: selectedAccounts.some((a) => a.platform === "instagram"),
-    facebook: selectedAccounts.some((a) => a.platform === "facebook"),
-    tiktok: selectedAccounts.some((a) => a.platform === "tiktok")
+    youtube: selectedPlatforms.includes("youtube"),
+    instagram: selectedPlatforms.includes("instagram"),
+    facebook: selectedPlatforms.includes("facebook"),
+    tiktok: selectedPlatforms.includes("tiktok")
   };
   const validEnabledMap: Record<Platform, boolean> = {
     youtube: readyAccounts.some((a) => a.platform === "youtube"),
@@ -925,13 +961,50 @@ export function ComposePage({
     tiktok: readyAccounts.some((a) => a.platform === "tiktok")
   };
 
+  const hasYouTube = enabledMap.youtube;
+  const hasInstagram = enabledMap.instagram;
+  const hasFacebook = enabledMap.facebook;
+  const hasTikTok = enabledMap.tiktok;
+  const showCommonTitle = hasYouTube || hasFacebook;
+  const commonTitleLabel =
+    hasYouTube && hasFacebook
+      ? "Video title (YouTube & Facebook Page)"
+      : hasYouTube
+      ? "Video title (YouTube)"
+      : "Video title (Facebook Page)";
+
+  const captionLimitHints: string[] = [];
+  if (hasInstagram) captionLimitHints.push("IG 2,200");
+  if (hasTikTok) captionLimitHints.push("TT 2,200");
+  if (hasFacebook && composedCommonCaption.length > 2200) captionLimitHints.push("FB 2,200 warn");
+  const showCaptionCharWarn =
+    composedCommonCaption.length > 2200 && (hasInstagram || hasTikTok || hasFacebook);
+
+  const anySelectedHashtagsTrimmed = hashtagTrimNotes.length > 0;
+  const paidPromotionHint = hasYouTube
+    ? hasInstagram || hasFacebook || hasTikTok
+      ? "Sets YouTube paid placement flag. Meta/TikTok APIs show a reminder to tag in-app."
+      : "Sets the YouTube paid product placement disclosure flag."
+    : "Shows a reminder to apply paid partnership disclosure in the selected app(s).";
+
+  const effectivePreviewPlatform: Platform =
+    selectedPlatforms.length > 0
+      ? selectedPlatforms.includes(previewPlatform)
+        ? previewPlatform
+        : selectedPlatforms[0]
+      : previewPlatform;
+
+  const allSelectableChecked =
+    selectableAccountIds.length > 0 &&
+    selectableAccountIds.every((id) => selectedAccountIds.includes(id));
+
   return (
     <div className="mx-auto max-w-6xl space-y-6">
       <div className="flex flex-wrap items-end justify-between gap-4">
         <div>
           <h1 className="text-2xl font-semibold tracking-tight text-ink">New Upload</h1>
           <p className="mt-1 text-sm text-ink-secondary">
-            Upload once to Backblaze B2, fine-tune each platform, review exact final text, and publish or schedule.
+            Pick your target pages, upload once to Backblaze B2, and edit captions & previews tailored to what you selected.
           </p>
         </div>
         <button
@@ -942,6 +1015,95 @@ export function ComposePage({
           <Sparkles className="h-3.5 w-3.5" />
           AI Assistant & Templates
         </button>
+      </div>
+
+      {/* 0. Publish Targets (top, full-width, all connected non-expired accounts selected by default) */}
+      <div className="studio-card p-4 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex flex-wrap items-center gap-2">
+            <p className="text-xs font-semibold text-ink">
+              Publish targets ({readyAccounts.length}
+              {selectedAccountIds.length !== readyAccounts.length
+                ? `/${selectedAccountIds.length} ready`
+                : ""})
+            </p>
+            {selectedPlatforms.length > 0 && (
+              <span className="text-[11px] text-ink-muted">
+                · {selectedPlatforms.map((p) => PLATFORM_LABELS[p]).join(", ")}
+              </span>
+            )}
+          </div>
+          <div className="flex flex-wrap items-center gap-3 text-[11px]">
+            {accounts.length > 0 && (
+              <>
+                <button
+                  type="button"
+                  onClick={selectAllAccounts}
+                  disabled={selectableAccountIds.length === 0 || allSelectableChecked}
+                  className="font-medium text-ink-secondary hover:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Select all
+                </button>
+                <button
+                  type="button"
+                  onClick={clearSelectedAccounts}
+                  disabled={selectedAccountIds.length === 0}
+                  className="font-medium text-ink-secondary hover:text-ink disabled:opacity-40 disabled:cursor-not-allowed"
+                >
+                  Clear
+                </button>
+                <span className="text-border-strong">|</span>
+              </>
+            )}
+            <button type="button" onClick={onGoConnections} className="text-ink-muted hover:text-ink">
+              Manage accounts
+            </button>
+          </div>
+        </div>
+
+        {accounts.length === 0 ? (
+          <p className="text-xs text-ink-muted">No connected accounts yet. Link channels on Connections.</p>
+        ) : (
+          <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
+            {accounts.map((acc) => {
+              const checked = selectedAccountIds.includes(acc.id);
+              const metaExpired =
+                (acc.platform === "facebook" || acc.platform === "instagram") &&
+                acc.expiresAt !== null &&
+                Date.parse(acc.expiresAt) <= Date.now();
+              const acctReady = acc.status === "connected" && !metaExpired;
+              const isOk =
+                acctReady &&
+                (!validation || validation[acc.platform].compatible) &&
+                metaChecks[acc.platform].valid;
+              return (
+                <label
+                  key={acc.id}
+                  className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors ${
+                    checked
+                      ? "border-accent/50 bg-accent/5"
+                      : "border-border bg-surface-elevated hover:border-border-strong"
+                  } ${!acctReady && !checked ? "opacity-60 cursor-not-allowed" : "cursor-pointer"}`}
+                >
+                  <span className="flex items-center gap-2 min-w-0">
+                    <input
+                      type="checkbox"
+                      checked={checked}
+                      disabled={!acctReady && !checked}
+                      onChange={() => toggleAccount(acc.id)}
+                      className="accent-accent shrink-0"
+                    />
+                    <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5 shrink-0" />
+                    <span className="truncate font-medium text-ink">{acc.name}</span>
+                  </span>
+                  <span className={`text-[10px] shrink-0 ${!acctReady ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
+                    {!acctReady ? "Reconnect" : isOk ? (acc.defaultAiGenerated ? "AI ON" : "Ready") : "Check"}
+                  </span>
+                </label>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       <div className="grid gap-6 lg:grid-cols-12 items-start">
@@ -1123,6 +1285,15 @@ export function ComposePage({
 
           {/* 2. Metadata Workbench Tabs */}
           <div className="studio-card overflow-hidden">
+            {selectedPlatforms.length === 0 ? (
+              <div className="p-6 text-center space-y-1.5">
+                <p className="text-sm font-medium text-ink">No publish targets selected</p>
+                <p className="text-xs text-ink-muted">
+                  Select one or more target accounts above to configure captions, hashtags, and platform options.
+                </p>
+              </div>
+            ) : (
+            <>
             <div className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-border bg-surface-elevated px-2.5 sm:px-3 py-2">
               <button
                 type="button"
@@ -1131,9 +1302,9 @@ export function ComposePage({
                   activeTab === "common" ? "bg-surface text-ink shadow-sm border border-border" : "text-ink-secondary hover:text-ink"
                 }`}
               >
-                All platforms
+                {selectedPlatforms.length > 1 ? "All selected" : "Caption & details"}
               </button>
-              {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
+              {selectedPlatforms.map((p) => {
                 const isErr = enabledMap[p] && (!metaChecks[p].valid || (validation ? !validation[p].compatible : false));
                 return (
                   <button
@@ -1158,29 +1329,33 @@ export function ComposePage({
             <div className="p-5 space-y-5">
               {activeTab === "common" && (
                 <>
-                  <div className="space-y-1.5">
-                    <div className="flex items-center justify-between">
-                      <label htmlFor="common-title" className="studio-label">
-                        Video title (YouTube & Facebook)
-                      </label>
-                      <span className={`font-mono text-[11px] ${commonTitle.length > 100 ? "text-rose-400" : "text-ink-muted"}`}>
-                        {commonTitle.length}/100
-                      </span>
+                  {showCommonTitle && (
+                    <div className="space-y-1.5">
+                      <div className="flex items-center justify-between">
+                        <label htmlFor="common-title" className="studio-label">
+                          {commonTitleLabel}
+                        </label>
+                        <span className={`font-mono text-[11px] ${commonTitle.length > 100 ? "text-rose-400" : "text-ink-muted"}`}>
+                          {commonTitle.length}/100
+                        </span>
+                      </div>
+                      <input
+                        id="common-title"
+                        type="text"
+                        value={commonTitle}
+                        onChange={(e) => setCommonTitle(e.target.value)}
+                        placeholder="Short, clear title for your video"
+                        className="studio-input"
+                      />
                     </div>
-                    <input
-                      id="common-title"
-                      type="text"
-                      value={commonTitle}
-                      onChange={(e) => setCommonTitle(e.target.value)}
-                      placeholder="Short, clear title for your video"
-                      className="studio-input"
-                    />
-                  </div>
+                  )}
 
                   <div className="space-y-1.5">
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
                       <label htmlFor="common-caption" className="studio-label">
-                        Caption / description
+                        {selectedPlatforms.length === 1
+                          ? `${PLATFORM_LABELS[selectedPlatforms[0]]} caption / description`
+                          : "Caption / description"}
                       </label>
                       <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
                         <button
@@ -1191,8 +1366,9 @@ export function ComposePage({
                           <Sparkles className="h-3 w-3" />
                           Draft with AI
                         </button>
-                        <span className={`font-mono text-[11px] ${composedCommonCaption.length > 2200 ? "text-amber-400" : "text-ink-muted"}`}>
-                          {composedCommonCaption.length} chars (IG 2,200)
+                        <span className={`font-mono text-[11px] ${showCaptionCharWarn ? "text-amber-400" : "text-ink-muted"}`}>
+                          {composedCommonCaption.length} chars
+                          {captionLimitHints.length > 0 ? ` (${captionLimitHints.join(" · ")})` : ""}
                         </span>
                       </div>
                     </div>
@@ -1201,7 +1377,11 @@ export function ComposePage({
                       rows={4}
                       value={commonCaption}
                       onChange={(e) => setCommonCaption(e.target.value)}
-                      placeholder="Write your main caption once. Override per platform inside each tab if needed."
+                      placeholder={
+                        selectedPlatforms.length === 1
+                          ? `Write your caption for ${PLATFORM_LABELS[selectedPlatforms[0]]}. Fine-tune platform settings in the ${PLATFORM_LABELS[selectedPlatforms[0]]} tab.`
+                          : "Write your main caption once. Override per platform inside each tab if needed."
+                      }
                       className="studio-input resize-y"
                     />
                   </div>
@@ -1212,9 +1392,9 @@ export function ComposePage({
                         <Hash className="h-3 w-3" />
                         Hashtags
                       </label>
-                      <span className={`font-mono text-[11px] ${captionResults.instagram.droppedHashtags > 0 ? "text-amber-400" : "text-ink-muted"}`}>
+                      <span className={`font-mono text-[11px] ${anySelectedHashtagsTrimmed ? "text-amber-400" : "text-ink-muted"}`}>
                         {captionResults.facebook.totalHashtags} total
-                        {captionResults.instagram.droppedHashtags > 0 ? " · auto-trimmed per platform" : ""}
+                        {anySelectedHashtagsTrimmed ? " · auto-trimmed per platform" : ""}
                       </span>
                     </div>
                     <div className="flex gap-2">
@@ -1348,7 +1528,7 @@ export function ComposePage({
                           Paid promotion
                         </span>
                         <p className="text-[11px] leading-relaxed text-ink-muted">
-                          Sets YouTube paid placement flag. Meta APIs show a reminder to tag in-app.
+                          {paidPromotionHint}
                         </p>
                       </div>
                     </label>
@@ -1745,23 +1925,25 @@ export function ComposePage({
                 </div>
               )}
             </div>
+            </>
+            )}
           </div>
         </div>
 
         {/* RIGHT STICKY COLUMN */}
         <div className="min-w-0 lg:col-span-5 xl:col-span-4 space-y-4 lg:sticky lg:top-6 lg:max-h-[calc(100vh-3rem)] lg:overflow-y-auto lg:pr-0.5">
           <PlatformPreviewCard
-            activePlatform={previewPlatform}
+            activePlatform={effectivePreviewPlatform}
             onSelectPlatform={setPreviewPlatform}
             videoUrl={localVideoUrl}
             coverPreviewUrl={coverPreviewUrl}
             title={ytMeta.title}
             caption={
-              previewPlatform === "youtube"
+              effectivePreviewPlatform === "youtube"
                 ? ytMeta.description
-                : previewPlatform === "instagram"
+                : effectivePreviewPlatform === "instagram"
                 ? igMeta.caption
-                : previewPlatform === "facebook"
+                : effectivePreviewPlatform === "facebook"
                 ? fbMeta.description
                 : ttMeta.caption
             }
@@ -1770,67 +1952,12 @@ export function ComposePage({
             enabledMap={validEnabledMap}
             accountNames={accountNames}
             youtubeMode={effectiveYtMode}
+            availablePlatforms={selectedPlatforms}
           />
 
-          {/* Multi-account Target Picker + Unified Schedule */}
+          {/* Unified Schedule + Publish CTA */}
           <div className="studio-card p-4 space-y-3">
-            <div className="flex items-center justify-between">
-              <p className="text-xs font-semibold text-ink">
-                Publish targets ({readyAccounts.length}
-                {selectedAccountIds.length !== readyAccounts.length
-                  ? `/${selectedAccountIds.length} ready`
-                  : ""}
-                )
-              </p>
-              <button type="button" onClick={onGoConnections} className="text-[11px] text-ink-muted hover:text-ink">
-                Manage accounts
-              </button>
-            </div>
-
-            {accounts.length === 0 ? (
-              <p className="text-xs text-ink-muted">No connected accounts yet. Link channels on Connections.</p>
-            ) : (
-              <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
-                {accounts.map((acc) => {
-                  const checked = selectedAccountIds.includes(acc.id);
-                  const metaExpired =
-                    (acc.platform === "facebook" || acc.platform === "instagram") &&
-                    acc.expiresAt !== null &&
-                    Date.parse(acc.expiresAt) <= Date.now();
-                  const acctReady = acc.status === "connected" && !metaExpired;
-                  const isOk =
-                    acctReady &&
-                    (!validation || validation[acc.platform].compatible) &&
-                    metaChecks[acc.platform].valid;
-                  return (
-                    <label
-                      key={acc.id}
-                      className={`flex items-center justify-between gap-2 rounded-lg border border-border bg-surface-elevated px-2.5 py-2 text-xs ${
-                        !acctReady && !checked ? "opacity-60 cursor-not-allowed" : "cursor-pointer"
-                      }`}
-                    >
-                      <span className="flex items-center gap-2 min-w-0">
-                        <input
-                          type="checkbox"
-                          checked={checked}
-                          disabled={!acctReady && !checked}
-                          onChange={() => toggleAccount(acc.id)}
-                          className="accent-accent"
-                        />
-                        <PlatformIcon platform={acc.platform} className="h-3.5 w-3.5 shrink-0" />
-                        <span className="truncate font-medium text-ink">{acc.name}</span>
-                      </span>
-                      <span className={`text-[10px] shrink-0 ${!acctReady ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
-                        {!acctReady ? "Reconnect" : isOk ? (acc.defaultAiGenerated ? "AI ON" : "Ready") : "Check"}
-                      </span>
-                    </label>
-                  );
-                })}
-              </div>
-            )}
-
-            {/* Unified Scheduler */}
-            <div className="space-y-2 pt-2 border-t border-border">
+            <div className="space-y-2">
               <div className="flex gap-1 rounded-lg bg-surface-muted p-0.5 text-xs">
                 <button
                   type="button"
