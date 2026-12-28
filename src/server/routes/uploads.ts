@@ -3,7 +3,7 @@ import path from "node:path";
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
-import { getPool, query } from "../db.js";
+import { getPool, query, withAdvisoryLock } from "../db.js";
 import { probeVideoUrl } from "../media.js";
 import {
   abortMultipartUpload,
@@ -213,28 +213,18 @@ const completeSchema = z.object({
 });
 
 export async function withUploadVideoLock(videoId: string, fn: () => Promise<void>): Promise<boolean> {
-  const client = await getPool().connect();
-  let acquired = false;
-  let destroyClient = false;
-  try {
-    const lockRes = await client.query<{ ok: boolean }>(
-      `SELECT pg_try_advisory_lock(hashtextextended('upload:' || $1, 0)) AS ok`,
-      [videoId]
-    );
-    acquired = Boolean(lockRes.rows[0]?.ok);
-    if (!acquired) return false;
-    await fn();
-    return true;
-  } finally {
-    if (acquired) {
-      try {
-        await client.query(`SELECT pg_advisory_unlock(hashtextextended('upload:' || $1, 0))`, [videoId]);
-      } catch {
-        destroyClient = true;
-      }
+  const result = await withAdvisoryLock(
+    {
+      name: `upload:${videoId}`,
+      key: { kind: "text", value: `upload:${videoId}` },
+      mode: "session",
+      tryOnly: true
+    },
+    async () => {
+      await fn();
     }
-    client.release(destroyClient);
-  }
+  );
+  return result.acquired;
 }
 
 uploadsRouter.post("/:id/complete", async (req, res) => {

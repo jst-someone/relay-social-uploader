@@ -150,7 +150,8 @@ export async function getValidToken(
 
   try {
     return await withTransaction(async (client) => {
-      // Serialize concurrent refreshes for this account; auto-released on COMMIT/ROLLBACK
+      // Bound lock wait and serialize concurrent refreshes for this account; auto-released on COMMIT/ROLLBACK
+      await client.query(`SET LOCAL lock_timeout = '15000ms'`);
       await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
 
       const res = await client.query<SocialAccountRow>(

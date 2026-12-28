@@ -422,54 +422,41 @@ oauthRouter.post("/facebook/select-page", requireAuth, async (req, res) => {
     return;
   }
 
-  const { getPool } = await import("../db.js");
-  const lockClient = await getPool().connect();
-  let acquired = false;
-  let destroyClient = false;
-  try {
-    const lk = await lockClient.query<{ ok: boolean }>(
-      `SELECT pg_try_advisory_lock(hashtextextended('pending:' || $1, 0)) AS ok`,
-      [parsed.data.selectionId]
-    );
-    acquired = Boolean(lk.rows[0]?.ok);
-    if (!acquired) {
-      res.status(409).json({ error: "Page selection is already being processed." });
-      return;
+  const { withAdvisoryLock } = await import("../db.js");
+  const lockRes = await withAdvisoryLock(
+    {
+      name: `oauth-pending:${parsed.data.selectionId}`,
+      key: { kind: "text", value: `pending:${parsed.data.selectionId}` },
+      mode: "session",
+      tryOnly: true
+    },
+    async () => {
+      await upsertAccount({
+        platform: "facebook",
+        platformAccountId: chosen.id,
+        name: chosen.name,
+        username: chosen.category ?? null,
+        avatarUrl: chosen.pictureUrl ?? null,
+        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
+        refreshToken: null,
+        expiresAt: null,
+        refreshExpiresAt: null,
+        scopes: FACEBOOK_SCOPES.join(",")
+      });
+
+      await query(
+        `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
+        [parsed.data.selectionId, req.session!.idHash]
+      ).catch((err) => {
+        console.warn(`[oauth] Failed to delete pending FB selection ${parsed.data.selectionId}:`, err instanceof Error ? err.message : err);
+      });
     }
-
-    await upsertAccount({
-      platform: "facebook",
-      platformAccountId: chosen.id,
-      name: chosen.name,
-      username: chosen.category ?? null,
-      avatarUrl: chosen.pictureUrl ?? null,
-      accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
-      refreshToken: null,
-      expiresAt: null,
-      refreshExpiresAt: null,
-      scopes: FACEBOOK_SCOPES.join(",")
-    });
-
-    await query(
-      `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
-      [parsed.data.selectionId, req.session!.idHash]
-    ).catch((err) => {
-      console.warn(`[oauth] Failed to delete pending FB selection ${parsed.data.selectionId}:`, err instanceof Error ? err.message : err);
-    });
-
-    res.json({ ok: true });
-  } finally {
-    if (acquired) {
-      try {
-        await lockClient.query(`SELECT pg_advisory_unlock(hashtextextended('pending:' || $1, 0))`, [
-          parsed.data.selectionId
-        ]);
-      } catch {
-        destroyClient = true;
-      }
-    }
-    lockClient.release(destroyClient);
+  );
+  if (!lockRes.acquired) {
+    res.status(409).json({ error: "Page selection is already being processed." });
+    return;
   }
+  res.json({ ok: true });
 });
 
 oauthRouter.delete("/pending/:id", requireAuth, async (req, res) => {
@@ -553,52 +540,39 @@ oauthRouter.post("/instagram/select-account", requireAuth, async (req, res) => {
     return;
   }
 
-  const { getPool } = await import("../db.js");
-  const lockClient = await getPool().connect();
-  let acquired = false;
-  let destroyClient = false;
-  try {
-    const lk = await lockClient.query<{ ok: boolean }>(
-      `SELECT pg_try_advisory_lock(hashtextextended('pending:' || $1, 0)) AS ok`,
-      [parsed.data.selectionId]
-    );
-    acquired = Boolean(lk.rows[0]?.ok);
-    if (!acquired) {
-      res.status(409).json({ error: "Account selection is already being processed." });
-      return;
+  const { withAdvisoryLock } = await import("../db.js");
+  const lockRes = await withAdvisoryLock(
+    {
+      name: `oauth-pending:${parsed.data.selectionId}`,
+      key: { kind: "text", value: `pending:${parsed.data.selectionId}` },
+      mode: "session",
+      tryOnly: true
+    },
+    async () => {
+      await upsertAccount({
+        platform: "instagram",
+        platformAccountId: chosen.id,
+        name: chosen.name,
+        username: chosen.username,
+        avatarUrl: chosen.avatarUrl ?? null,
+        accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
+        refreshToken: null,
+        expiresAt: result.rows[0].user_expires_at,
+        refreshExpiresAt: null,
+        scopes: INSTAGRAM_SCOPES.join(",")
+      });
+
+      await query(
+        `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
+        [parsed.data.selectionId, req.session!.idHash]
+      ).catch((err) => {
+        console.warn(`[oauth] Failed to delete pending IG selection ${parsed.data.selectionId}:`, err instanceof Error ? err.message : err);
+      });
     }
-
-    await upsertAccount({
-      platform: "instagram",
-      platformAccountId: chosen.id,
-      name: chosen.name,
-      username: chosen.username,
-      avatarUrl: chosen.avatarUrl ?? null,
-      accessToken: decryptToken(chosen.accessTokenEnc, config.tokenEncKey),
-      refreshToken: null,
-      expiresAt: result.rows[0].user_expires_at,
-      refreshExpiresAt: null,
-      scopes: INSTAGRAM_SCOPES.join(",")
-    });
-
-    await query(
-      `DELETE FROM pending_fb_selections WHERE id = $1 AND session_id_hash = $2`,
-      [parsed.data.selectionId, req.session!.idHash]
-    ).catch((err) => {
-      console.warn(`[oauth] Failed to delete pending IG selection ${parsed.data.selectionId}:`, err instanceof Error ? err.message : err);
-    });
-
-    res.json({ ok: true });
-  } finally {
-    if (acquired) {
-      try {
-        await lockClient.query(`SELECT pg_advisory_unlock(hashtextextended('pending:' || $1, 0))`, [
-          parsed.data.selectionId
-        ]);
-      } catch {
-        destroyClient = true;
-      }
-    }
-    lockClient.release(destroyClient);
+  );
+  if (!lockRes.acquired) {
+    res.status(409).json({ error: "Account selection is already being processed." });
+    return;
   }
+  res.json({ ok: true });
 });

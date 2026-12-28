@@ -4,6 +4,20 @@ import { isB2Configured } from "../storage.js";
 
 export const healthRouter = Router();
 
+export type ReadinessState = "starting" | "ready" | "failed";
+
+let readinessState: ReadinessState = "ready";
+let startupError: string | null = null;
+
+export function setReadinessState(state: ReadinessState, errorMessage?: string | null): void {
+  readinessState = state;
+  startupError = errorMessage ?? null;
+}
+
+export function getReadinessState(): ReadinessState {
+  return readinessState;
+}
+
 const HEALTH_CACHE_TTL_MS = 5_000;
 const HEALTH_ERROR_CACHE_TTL_MS = 2_000;
 const HEALTH_QUERY_TIMEOUT_MS = 2_000;
@@ -57,6 +71,26 @@ async function checkDbHealthy(): Promise<boolean> {
 }
 
 healthRouter.get("/healthz", async (_req, res) => {
+  if (readinessState === "starting") {
+    res.status(503).json({
+      ok: false,
+      status: "starting",
+      db: "migrating",
+      uptimeSec: Math.round(process.uptime())
+    });
+    return;
+  }
+  if (readinessState === "failed") {
+    res.status(503).json({
+      ok: false,
+      status: "failed",
+      db: "error",
+      error: startupError ?? "Startup failed.",
+      uptimeSec: Math.round(process.uptime())
+    });
+    return;
+  }
+
   const now = Date.now();
   const storageReady = isB2Configured();
   const ttl = cachedHealthy ? HEALTH_CACHE_TTL_MS : HEALTH_ERROR_CACHE_TTL_MS;
@@ -64,13 +98,14 @@ healthRouter.get("/healthz", async (_req, res) => {
     if (cachedHealthy) {
       res.json({
         ok: true,
+        status: "ready",
         db: "ok",
         b2Configured: storageReady,
         r2Configured: storageReady,
         uptimeSec: Math.round(process.uptime())
       });
     } else {
-      res.status(503).json({ ok: false, db: "error" });
+      res.status(503).json({ ok: false, status: "degraded", db: "error" });
     }
     return;
   }
@@ -79,12 +114,13 @@ healthRouter.get("/healthz", async (_req, res) => {
   if (ok) {
     res.json({
       ok: true,
+      status: "ready",
       db: "ok",
       b2Configured: storageReady,
       r2Configured: storageReady,
       uptimeSec: Math.round(process.uptime())
     });
   } else {
-    res.status(503).json({ ok: false, db: "error" });
+    res.status(503).json({ ok: false, status: "degraded", db: "error" });
   }
 });

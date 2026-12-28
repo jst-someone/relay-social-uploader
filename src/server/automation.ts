@@ -1,5 +1,5 @@
 import { isLlmConfigured } from "./config.js";
-import { getPool, query } from "./db.js";
+import { query, withAdvisoryLock } from "./db.js";
 import { recordLog } from "./logger.js";
 import { createNotification } from "./notifications.js";
 import { generateWithLlm } from "./providers/llm.js";
@@ -72,15 +72,14 @@ async function logStallThrottled(key: string, message: string): Promise<void> {
  * validates metadata before spending LLM calls, and only notifies when rows are created.
  */
 export async function runAutomationTick(): Promise<number> {
-  const lockClient = await getPool().connect();
-  let acquired = false;
-  try {
-    const lockRes = await lockClient.query<{ locked: boolean }>(
-      `SELECT pg_try_advisory_lock($1) AS locked`,
-      [AUTOMATION_ADVISORY_LOCK_ID]
-    );
-    acquired = Boolean(lockRes.rows[0]?.locked);
-    if (!acquired) return 0;
+  const lockResult = await withAdvisoryLock(
+    {
+      name: "automation-tick",
+      key: { kind: "int", id: AUTOMATION_ADVISORY_LOCK_ID },
+      mode: "session",
+      tryOnly: true
+    },
+    async () => {
 
     const settingsRes = await query<{ value_json: { automationGlobalPaused?: boolean } }>(
       `SELECT value_json FROM app_settings WHERE key = 'general'`
@@ -540,15 +539,7 @@ export async function runAutomationTick(): Promise<number> {
     }
 
     return totalQueuedCount;
-  } finally {
-    let destroyClient = false;
-    if (acquired) {
-      try {
-        await lockClient.query(`SELECT pg_advisory_unlock($1)`, [AUTOMATION_ADVISORY_LOCK_ID]);
-      } catch {
-        destroyClient = true;
-      }
     }
-    lockClient.release(destroyClient);
-  }
+  );
+  return lockResult.acquired ? lockResult.value : 0;
 }
