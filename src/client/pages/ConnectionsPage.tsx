@@ -60,7 +60,7 @@ const CARDS: CardSpec[] = [
     subtitle: "3-phase Page Reels publishing via Meta Graph API",
     tokenNote: "Stores each selected Page token minted from a long-lived user token. Reconnect on auth errors.",
     envHint: "META_APP_ID / META_APP_SECRET",
-    scopes: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "read_insights (optional)"]
+    scopes: ["pages_show_list", "pages_read_engagement", "pages_manage_posts", "business_management", "read_insights (optional)"]
   },
   {
     platform: "tiktok",

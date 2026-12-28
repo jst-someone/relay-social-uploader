@@ -111,10 +111,11 @@ Set `APP_URL` to your deployed Render URL (e.g. `https://relay-studio.onrender.c
 2. Add Valid OAuth Redirect URI:
    `{APP_URL}/api/oauth/facebook/callback`
 3. Add your Facebook account as Administrator/Developer role holder in App Roles.
-4. Scopes requested: `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`.
+4. In **Use cases → Manage everything on your Page → Customize → Permissions and features**, add `pages_show_list`, `pages_read_engagement`, `pages_manage_posts`, and **`business_management`** *(required so Pages managed via a Business Portfolio / New Pages Experience are discoverable; without it Facebook login fails with Invalid Scopes)*.
 5. Set `META_APP_ID`, `META_APP_SECRET`, and optionally `META_GRAPH_VERSION` (default `v26.0`).
-6. If your account manages multiple Pages, the Connections page opens a Page picker modal after OAuth.
-7. *Limit:* 30 API Reels per 24 hours per Page; Reels must be 3–90 seconds.
+6. Ensure your Facebook user has **Full Control** (or `MANAGE` / `CREATE_CONTENT` task) on the Page inside your Business Portfolio.
+7. If your account manages multiple Pages, the Connections page opens a Page picker modal after OAuth; a single Page auto-connects.
+8. *Limit:* 30 API Reels per 24 hours per Page; Reels must be 3–90 seconds.
 
 ### 4. Instagram (Instagram API with Unified Login)
 Meta no longer offers the standalone "API setup with Instagram login" for newer apps; Relay Studio uses **Instagram API with Unified Login** (built on **Facebook Login for Business** with `config_id`).

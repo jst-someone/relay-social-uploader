@@ -12,9 +12,13 @@ import { classifyHttpError, ProviderError, type PostJobContext, type PublishOutc
 export const FACEBOOK_SCOPES = [
   "pages_show_list",
   "pages_read_engagement",
-  "pages_manage_posts"
+  "pages_manage_posts",
+  "business_management"
 ];
 const TOKEN_TIMEOUT_MS = 20_000;
+const PAGE_FIELDS = "id,name,access_token,category,picture{url},tasks";
+const MAX_BUSINESSES = 25;
+const MAX_GRAPH_PAGES = 10;
 
 function graphBase(): string {
   return `https://graph.facebook.com/${config.facebook.graphVersion}`;
@@ -104,6 +108,31 @@ export interface FacebookPageRecord {
   accessToken: string;
   category?: string;
   pictureUrl?: string | null;
+  tasks?: string[];
+}
+
+export interface FacebookPageDiscoveryDiagnostics {
+  accountsCount: number;
+  debugTargetCount: number;
+  directNodeCount: number;
+  businessCount: number;
+  ownedPagesCount: number;
+  clientPagesCount: number;
+  uniqueDiscovered: number;
+  recoveredTokenCount: number;
+  droppedMissingToken: number;
+  droppedMissingTask: number;
+  usableCount: number;
+  warnings: string[];
+}
+
+interface DiscoveredPageCandidate {
+  id: string;
+  name: string;
+  accessToken: string | null;
+  category?: string;
+  pictureUrl?: string | null;
+  tasks?: string[];
 }
 
 function isAllowedGraphNextUrl(rawNext: string): boolean {
@@ -115,67 +144,39 @@ function isAllowedGraphNextUrl(rawNext: string): boolean {
   }
 }
 
-export async function fetchFacebookPages(
-  userAccessToken: string,
-  fetchFn: typeof fetch = fetch
-): Promise<FacebookPageRecord[]> {
-  const initialUrl = new URL(`${graphBase()}/me/accounts`);
-  initialUrl.searchParams.set("fields", "id,name,access_token,category,picture{url}");
-  initialUrl.searchParams.set("limit", "100");
-
-  const pages: FacebookPageRecord[] = [];
-  let nextUrl: string | null = initialUrl.toString();
+async function fetchPagedGraphList(
+  initialUrl: string,
+  accessToken: string,
+  fetchFn: typeof fetch,
+  errorCode: string
+): Promise<unknown[]> {
+  const out: unknown[] = [];
+  let nextUrl: string | null = initialUrl;
   let pageCount = 0;
 
-  while (nextUrl && pageCount < 10) {
-    if (!isAllowedGraphNextUrl(nextUrl)) {
-      break;
-    }
+  while (nextUrl && pageCount < MAX_GRAPH_PAGES) {
+    if (!isAllowedGraphNextUrl(nextUrl)) break;
     pageCount++;
     const { res, text } = await fetchTextWithTimeout(
       nextUrl,
-      { headers: { Authorization: `Bearer ${userAccessToken}` } },
-      undefined,
+      { headers: { Authorization: `Bearer ${accessToken}` } },
+      TOKEN_TIMEOUT_MS,
       fetchFn
     );
-    if (!res.ok) throw classifyHttpError(res.status, text, "FB_PAGES_FETCH_FAILED");
+    if (!res.ok) throw classifyHttpError(res.status, text, errorCode);
 
     const data = safeJsonParse<{
       data?: unknown;
       paging?: { next?: string };
-    } | null>(text, { code: "FB_PAGES_BAD_JSON", retryable: true });
+    } | null>(text, { code: `${errorCode}_BAD_JSON`, retryable: true });
 
-    const items = data && typeof data === "object" && Array.isArray(data.data) ? data.data : [];
-    for (const rawItem of items) {
-      if (!rawItem || typeof rawItem !== "object") continue;
-      const p = rawItem as {
-        id?: unknown;
-        name?: unknown;
-        access_token?: unknown;
-        category?: unknown;
-        picture?: { data?: { url?: unknown } };
-      };
-      if (
-        typeof p.id !== "string" ||
-        !p.id ||
-        typeof p.name !== "string" ||
-        !p.name ||
-        typeof p.access_token !== "string" ||
-        !p.access_token
-      ) {
-        continue;
-      }
-      pages.push({
-        id: p.id,
-        name: p.name,
-        accessToken: p.access_token,
-        category: typeof p.category === "string" ? p.category : undefined,
-        pictureUrl: typeof p.picture?.data?.url === "string" ? p.picture.data.url : null
-      });
+    if (data && typeof data === "object" && Array.isArray(data.data)) {
+      out.push(...data.data);
     }
-    const nextRaw = data && typeof data === "object" && typeof data.paging?.next === "string"
-      ? data.paging.next
-      : null;
+    const nextRaw =
+      data && typeof data === "object" && typeof data.paging?.next === "string"
+        ? data.paging.next
+        : null;
     if (nextRaw) {
       try {
         const u = new URL(nextRaw);
@@ -188,7 +189,326 @@ export async function fetchFacebookPages(
       nextUrl = null;
     }
   }
+  return out;
+}
 
+function parsePageCandidate(rawItem: unknown): DiscoveredPageCandidate | null {
+  if (!rawItem || typeof rawItem !== "object") return null;
+  const p = rawItem as {
+    id?: unknown;
+    name?: unknown;
+    access_token?: unknown;
+    category?: unknown;
+    picture?: { data?: { url?: unknown } };
+    tasks?: unknown;
+  };
+  if (typeof p.id !== "string" || !p.id || typeof p.name !== "string" || !p.name) {
+    return null;
+  }
+  const tasks = Array.isArray(p.tasks)
+    ? p.tasks.filter((t): t is string => typeof t === "string")
+    : undefined;
+  return {
+    id: p.id,
+    name: p.name,
+    accessToken: typeof p.access_token === "string" && p.access_token ? p.access_token : null,
+    category: typeof p.category === "string" ? p.category : undefined,
+    pictureUrl: typeof p.picture?.data?.url === "string" ? p.picture.data.url : null,
+    tasks
+  };
+}
+
+function mergeCandidate(
+  map: Map<string, DiscoveredPageCandidate>,
+  incoming: DiscoveredPageCandidate
+): void {
+  const existing = map.get(incoming.id);
+  if (!existing) {
+    map.set(incoming.id, incoming);
+    return;
+  }
+  const chosenToken = existing.accessToken || incoming.accessToken || null;
+  map.set(incoming.id, {
+    id: existing.id,
+    name: existing.name || incoming.name,
+    accessToken: chosenToken,
+    category: existing.category ?? incoming.category,
+    pictureUrl: existing.pictureUrl ?? incoming.pictureUrl ?? null,
+    tasks: existing.tasks ?? incoming.tasks
+  });
+}
+
+function hasPublishTask(tasks?: string[]): boolean {
+  // If Meta omits tasks on a response, do not reject a Page that has a valid Page token
+  if (!Array.isArray(tasks) || tasks.length === 0) return true;
+  return tasks.includes("MANAGE") || tasks.includes("CREATE_CONTENT");
+}
+
+export async function fetchFacebookPagesDetailed(
+  userAccessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<{ pages: FacebookPageRecord[]; diagnostics: FacebookPageDiscoveryDiagnostics }> {
+  const merged = new Map<string, DiscoveredPageCandidate>();
+  const diagnostics: FacebookPageDiscoveryDiagnostics = {
+    accountsCount: 0,
+    debugTargetCount: 0,
+    directNodeCount: 0,
+    businessCount: 0,
+    ownedPagesCount: 0,
+    clientPagesCount: 0,
+    uniqueDiscovered: 0,
+    recoveredTokenCount: 0,
+    droppedMissingToken: 0,
+    droppedMissingTask: 0,
+    usableCount: 0,
+    warnings: []
+  };
+
+  // Source 1: Classic direct Page roles via /me/accounts
+  try {
+    const accountsUrl = new URL(`${graphBase()}/me/accounts`);
+    accountsUrl.searchParams.set("fields", PAGE_FIELDS);
+    accountsUrl.searchParams.set("limit", "100");
+    const rawItems = await fetchPagedGraphList(
+      accountsUrl.toString(),
+      userAccessToken,
+      fetchFn,
+      "FB_PAGES_FETCH_FAILED"
+    );
+    for (const raw of rawItems) {
+      const parsed = parsePageCandidate(raw);
+      if (!parsed) continue;
+      diagnostics.accountsCount++;
+      mergeCandidate(merged, parsed);
+    }
+  } catch (err) {
+    if (err instanceof ProviderError && err.needsReconnect) throw err;
+    const msg = err instanceof Error ? err.message : String(err);
+    diagnostics.warnings.push(`/me/accounts failed: ${msg.slice(0, 160)}`);
+  }
+
+  // Source 2: /debug_token granular_scopes target_ids (Pages selected on consent screen)
+  if (config.facebook.appId && config.facebook.appSecret) {
+    try {
+      const debugUrl = new URL(`${graphBase()}/debug_token`);
+      debugUrl.searchParams.set("input_token", userAccessToken);
+      const { res: dbgRes, text: dbgText } = await fetchTextWithTimeout(
+        debugUrl.toString(),
+        {
+          headers: {
+            Authorization: `Bearer ${config.facebook.appId}|${config.facebook.appSecret}`
+          }
+        },
+        TOKEN_TIMEOUT_MS,
+        fetchFn
+      );
+      if (dbgRes.ok) {
+        const dbg = safeJsonParse<{
+          data?: {
+            is_valid?: boolean;
+            granular_scopes?: Array<{ scope?: string; target_ids?: unknown }>;
+            error?: { message?: string };
+          };
+        } | null>(dbgText, { code: "FB_DEBUG_TOKEN_BAD_JSON", retryable: true });
+
+        if (dbg?.data?.is_valid === false) {
+          throw new ProviderError({
+            code: "FB_TOKEN_INVALID",
+            message: dbg.data.error?.message || "Facebook token returned invalid from Meta debug_token.",
+            needsReconnect: true
+          });
+        }
+
+        const targetIds = new Set<string>();
+        const granular = Array.isArray(dbg?.data?.granular_scopes) ? dbg.data.granular_scopes : [];
+        for (const gs of granular) {
+          if (
+            gs &&
+            (gs.scope === "pages_manage_posts" ||
+              gs.scope === "pages_read_engagement" ||
+              gs.scope === "pages_show_list") &&
+            Array.isArray(gs.target_ids)
+          ) {
+            for (const id of gs.target_ids) {
+              if (typeof id === "string" && id) targetIds.add(id);
+            }
+          }
+        }
+        diagnostics.debugTargetCount = targetIds.size;
+
+        for (const pageId of targetIds) {
+          if (merged.get(pageId)?.accessToken) continue;
+          try {
+            const nodeUrl = new URL(`${graphBase()}/${encodeURIComponent(pageId)}`);
+            nodeUrl.searchParams.set("fields", PAGE_FIELDS);
+            const { res: nodeRes, text: nodeText } = await fetchTextWithTimeout(
+              nodeUrl.toString(),
+              { headers: { Authorization: `Bearer ${userAccessToken}` } },
+              TOKEN_TIMEOUT_MS,
+              fetchFn
+            );
+            if (!nodeRes.ok) {
+              const classified = classifyHttpError(nodeRes.status, nodeText, "FB_PAGE_NODE_FAILED");
+              if (classified.needsReconnect) throw classified;
+              diagnostics.warnings.push(`GET /${pageId} failed (HTTP ${nodeRes.status})`);
+              continue;
+            }
+            const parsed = parsePageCandidate(
+              safeJsonParse<unknown>(nodeText, { code: "FB_PAGE_NODE_BAD_JSON", retryable: true })
+            );
+            if (parsed) {
+              diagnostics.directNodeCount++;
+              mergeCandidate(merged, parsed);
+            }
+          } catch (err) {
+            if (err instanceof ProviderError && err.needsReconnect) throw err;
+            diagnostics.warnings.push(
+              `GET /${pageId} error: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+            );
+          }
+        }
+      } else {
+        diagnostics.warnings.push(`/debug_token returned HTTP ${dbgRes.status}`);
+      }
+    } catch (err) {
+      if (err instanceof ProviderError && err.needsReconnect) throw err;
+      diagnostics.warnings.push(
+        `/debug_token error: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+      );
+    }
+  }
+
+  // Source 3: Business Portfolio owned_pages & client_pages via /me/businesses (requires business_management)
+  try {
+    const bizUrl = new URL(`${graphBase()}/me/businesses`);
+    bizUrl.searchParams.set("fields", "id,name");
+    bizUrl.searchParams.set("limit", "100");
+    const bizItems = await fetchPagedGraphList(
+      bizUrl.toString(),
+      userAccessToken,
+      fetchFn,
+      "FB_BUSINESSES_FETCH_FAILED"
+    );
+    const bizIds: string[] = [];
+    for (const rawBiz of bizItems) {
+      if (rawBiz && typeof rawBiz === "object") {
+        const b = rawBiz as { id?: unknown };
+        if (typeof b.id === "string" && b.id && !bizIds.includes(b.id)) {
+          bizIds.push(b.id);
+        }
+      }
+      if (bizIds.length >= MAX_BUSINESSES) break;
+    }
+    diagnostics.businessCount = bizIds.length;
+
+    for (const bizId of bizIds) {
+      for (const edge of ["owned_pages", "client_pages"] as const) {
+        try {
+          const edgeUrl = new URL(`${graphBase()}/${encodeURIComponent(bizId)}/${edge}`);
+          edgeUrl.searchParams.set("fields", PAGE_FIELDS);
+          edgeUrl.searchParams.set("limit", "100");
+          const rawPages = await fetchPagedGraphList(
+            edgeUrl.toString(),
+            userAccessToken,
+            fetchFn,
+            `FB_${edge.toUpperCase()}_FAILED`
+          );
+          for (const raw of rawPages) {
+            const parsed = parsePageCandidate(raw);
+            if (!parsed) continue;
+            if (edge === "owned_pages") diagnostics.ownedPagesCount++;
+            else diagnostics.clientPagesCount++;
+            mergeCandidate(merged, parsed);
+          }
+        } catch (err) {
+          if (err instanceof ProviderError && err.needsReconnect) throw err;
+          diagnostics.warnings.push(
+            `/${bizId}/${edge} failed: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+          );
+        }
+      }
+    }
+  } catch (err) {
+    if (err instanceof ProviderError && err.needsReconnect) throw err;
+    diagnostics.warnings.push(
+      `/me/businesses skipped: ${(err instanceof Error ? err.message : String(err)).slice(0, 120)}`
+    );
+  }
+
+  diagnostics.uniqueDiscovered = merged.size;
+
+  // Fallback: recover missing Page access_token via direct GET /{page-id}?fields=access_token
+  for (const candidate of merged.values()) {
+    if (candidate.accessToken) continue;
+    try {
+      const tokUrl = new URL(`${graphBase()}/${encodeURIComponent(candidate.id)}`);
+      tokUrl.searchParams.set("fields", "access_token");
+      const { res: tokRes, text: tokText } = await fetchTextWithTimeout(
+        tokUrl.toString(),
+        { headers: { Authorization: `Bearer ${userAccessToken}` } },
+        TOKEN_TIMEOUT_MS,
+        fetchFn
+      );
+      if (!tokRes.ok) {
+        const classified = classifyHttpError(tokRes.status, tokText, "FB_PAGE_TOKEN_FAILED");
+        if (classified.needsReconnect) throw classified;
+        continue;
+      }
+      const parsedTok = safeJsonParse<{ access_token?: unknown } | null>(tokText, {
+        code: "FB_PAGE_TOKEN_BAD_JSON",
+        retryable: true
+      });
+      if (parsedTok && typeof parsedTok.access_token === "string" && parsedTok.access_token) {
+        candidate.accessToken = parsedTok.access_token;
+        diagnostics.recoveredTokenCount++;
+      }
+    } catch (err) {
+      if (err instanceof ProviderError && err.needsReconnect) throw err;
+    }
+  }
+
+  const pages: FacebookPageRecord[] = [];
+  for (const candidate of merged.values()) {
+    if (!candidate.accessToken) {
+      diagnostics.droppedMissingToken++;
+      continue;
+    }
+    if (!hasPublishTask(candidate.tasks)) {
+      diagnostics.droppedMissingTask++;
+      continue;
+    }
+    pages.push({
+      id: candidate.id,
+      name: candidate.name,
+      accessToken: candidate.accessToken,
+      category: candidate.category,
+      pictureUrl: candidate.pictureUrl ?? null,
+      tasks: candidate.tasks
+    });
+  }
+  diagnostics.usableCount = pages.length;
+
+  console.info(
+    `[facebook] Page discovery: me/accounts=${diagnostics.accountsCount}, debug_targets=${diagnostics.debugTargetCount}, direct_nodes=${diagnostics.directNodeCount}, businesses=${diagnostics.businessCount}, owned_pages=${diagnostics.ownedPagesCount}, client_pages=${diagnostics.clientPagesCount}, unique=${diagnostics.uniqueDiscovered}, recovered_tokens=${diagnostics.recoveredTokenCount}, dropped_missing_token=${diagnostics.droppedMissingToken}, dropped_missing_task=${diagnostics.droppedMissingTask}, usable=${diagnostics.usableCount}` +
+      (diagnostics.warnings.length > 0 ? ` warnings=[${diagnostics.warnings.join(" | ")}]` : "")
+  );
+
+  // If every single source failed with non-auth errors and zero Pages were found, surface the error
+  if (diagnostics.uniqueDiscovered === 0 && diagnostics.warnings.some((w) => w.startsWith("/me/accounts failed:"))) {
+    throw new ProviderError({
+      code: "FB_PAGES_DISCOVERY_FAILED",
+      message: `Could not discover Facebook Pages (${diagnostics.warnings.join("; ")}). Check Meta app permissions and reconnect.`
+    });
+  }
+
+  return { pages, diagnostics };
+}
+
+export async function fetchFacebookPages(
+  userAccessToken: string,
+  fetchFn: typeof fetch = fetch
+): Promise<FacebookPageRecord[]> {
+  const { pages } = await fetchFacebookPagesDetailed(userAccessToken, fetchFn);
   return pages;
 }
 

@@ -20,7 +20,7 @@ import {
   buildFacebookAuthUrl,
   exchangeFacebookCode,
   FACEBOOK_SCOPES,
-  fetchFacebookPages,
+  fetchFacebookPagesDetailed,
   type FacebookPageRecord
 } from "../providers/facebook.js";
 import {
@@ -288,11 +288,26 @@ oauthRouter.get("/:provider/callback", async (req, res) => {
 
     // Facebook Page flow
     const fb = await exchangeFacebookCode(code);
-    const pages = await fetchFacebookPages(fb.userAccessToken);
+    const { pages, diagnostics } = await fetchFacebookPagesDetailed(fb.userAccessToken);
     if (pages.length === 0) {
-      redirectWithResult(res, {
-        error: "No Facebook Pages found on this account. Create a Page or grant pages_show_list."
-      });
+      let errorMsg: string;
+      if (diagnostics.uniqueDiscovered === 0) {
+        errorMsg =
+          "Meta returned 0 Facebook Pages (checked /me/accounts, granted token targets, and Business Portfolios). " +
+          "Confirm you selected your Page on the consent screen and added business_management in Meta App Dashboard → Permissions and features.";
+      } else if (diagnostics.droppedMissingToken > 0 && diagnostics.droppedMissingTask === 0) {
+        errorMsg =
+          `Meta returned ${diagnostics.uniqueDiscovered} Facebook Page(s), but none included a usable Page access token. ` +
+          "Assign yourself Full Control (or Manage/Create Content) on the Page in Business Portfolio and reconnect.";
+      } else if (diagnostics.droppedMissingTask > 0 && diagnostics.droppedMissingToken === 0) {
+        errorMsg =
+          `Meta returned ${diagnostics.uniqueDiscovered} Facebook Page(s), but none have the MANAGE or CREATE_CONTENT task required to publish Reels.`;
+      } else {
+        errorMsg =
+          `Meta returned ${diagnostics.uniqueDiscovered} Facebook Page(s), but none were usable ` +
+          `(${diagnostics.droppedMissingToken} missing Page token, ${diagnostics.droppedMissingTask} missing MANAGE/CREATE_CONTENT task).`;
+      }
+      redirectWithResult(res, { error: errorMsg });
       return;
     }
 
