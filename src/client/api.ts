@@ -140,9 +140,9 @@ export const api = {
   clearCover: (videoId: string) =>
     request<{ ok: boolean }>(`/api/uploads/${videoId}/cover`, { method: "DELETE" }),
 
-  listVideos: (limit = 100, folderId?: string) =>
+  listVideos: (limit = 100, folderId?: string, uploadedOnly = false) =>
     request<{ videos: VideoDTO[]; hasMore?: boolean }>(
-      `/api/videos?limit=${limit}${folderId ? `&folderId=${encodeURIComponent(folderId)}` : ""}`
+      `/api/videos?limit=${limit}${folderId ? `&folderId=${encodeURIComponent(folderId)}` : ""}${uploadedOnly ? "&uploadedOnly=1" : ""}`
     ),
   getVideo: (videoId: string) => request<{ video: VideoDTO }>(`/api/videos/${videoId}`),
   publishVideo: (

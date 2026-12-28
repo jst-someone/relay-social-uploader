@@ -186,14 +186,22 @@ videosRouter.get("/", async (req, res) => {
   const rawLimit = Number(req.query.limit ?? 100);
   const limit = Number.isFinite(rawLimit) ? Math.min(500, Math.max(1, Math.floor(rawLimit))) : 100;
   const folderId = typeof req.query.folderId === "string" && req.query.folderId ? req.query.folderId : null;
+  const uploadedOnly = req.query.uploadedOnly === "1" || req.query.uploadedOnly === "true";
   const cleanupCfg = await getCleanupSettings();
+
+  const statusFilter = uploadedOnly
+    ? `upload_status = 'uploaded'`
+    : `(upload_status = 'uploaded' OR (upload_status IN ('deleting', 'deleted') AND EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)))`;
 
   const videosRes = folderId
     ? await query<VideoDbRow>(
-        `SELECT * FROM videos WHERE folder_id = $1 ORDER BY created_at DESC LIMIT $2`,
+        `SELECT * FROM videos WHERE folder_id = $1 AND ${statusFilter} ORDER BY created_at DESC LIMIT $2`,
         [folderId, limit + 1]
       )
-    : await query<VideoDbRow>(`SELECT * FROM videos ORDER BY created_at DESC LIMIT $1`, [limit + 1]);
+    : await query<VideoDbRow>(
+        `SELECT * FROM videos WHERE ${statusFilter} ORDER BY created_at DESC LIMIT $1`,
+        [limit + 1]
+      );
 
   if (videosRes.rows.length === 0) {
     res.json({ videos: [], hasMore: false });

@@ -187,6 +187,10 @@ export function ComposePage({
       .getVideo(initialVideoId)
       .then((res) => {
         const v = res.video;
+        if (v.uploadStatus !== "uploaded") {
+          notify(`"${v.title || v.originalFilename}" has not finished uploading to Backblaze B2 and cannot be published.`, "error");
+          return;
+        }
         setUpload({
           phase: "ready",
           videoId: v.id,
@@ -519,6 +523,7 @@ export function ComposePage({
       error: null
     });
 
+    let initializedVideoId: string | null = null;
     try {
       // Compute SHA-256 fingerprint for duplicate detection
       const hash = await computeFileSha256(file);
@@ -533,6 +538,7 @@ export function ComposePage({
         keep: keepVideo,
         title: commonTitle || inferredTitle
       });
+      initializedVideoId = init.videoId;
       const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
       const completedParts: Array<{ partNumber: number; etag: string }> = [];
 
@@ -598,6 +604,7 @@ export function ComposePage({
 
       setUpload((prev) => ({ ...prev, phase: "probing" }));
       const complete = await api.completeUpload(init.videoId, completedParts);
+      initializedVideoId = null;
       setProbe(complete.probe);
       setProbeError(complete.probeError);
       setValidation(complete.validation);
@@ -613,6 +620,9 @@ export function ComposePage({
       }
       notify("Upload complete & validated with FFprobe.", "success");
     } catch (err) {
+      if (initializedVideoId) {
+        await api.abortUpload(initializedVideoId).catch(() => undefined);
+      }
       if (err instanceof DOMException && err.name === "AbortError") {
         setUpload(INITIAL_UPLOAD);
         notify("Upload canceled.", "info");

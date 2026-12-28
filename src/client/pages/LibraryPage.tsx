@@ -57,7 +57,7 @@ export function LibraryPage({
     try {
       const [fRes, vRes, sRes] = await Promise.all([
         api.listFolders(),
-        api.listVideos(targetLimit),
+        api.listVideos(targetLimit, undefined, true),
         api.getStorageStats()
       ]);
       if (loadSeqRef.current !== seq) return;
@@ -117,6 +117,7 @@ export function LibraryPage({
     let failed = 0;
     for (let i = 0; i < arr.length; i++) {
       const file = arr[i];
+      let initializedVideoId: string | null = null;
       setBulkQueue((prev) =>
         prev.map((it, idx) => (idx === i ? { ...it, status: "Hashing..." } : it))
       );
@@ -132,6 +133,7 @@ export function LibraryPage({
           fileHash: hash,
           title: file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ")
         });
+        initializedVideoId = init.videoId;
         const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
         const parts: Array<{ partNumber: number; etag: string }> = [];
         let committed = 0;
@@ -176,11 +178,15 @@ export function LibraryPage({
         }
 
         await api.completeUpload(init.videoId, parts);
+        initializedVideoId = null;
         succeeded++;
         setBulkQueue((prev) =>
           prev.map((it, idx) => (idx === i ? { ...it, pct: 100, status: "Done" } : it))
         );
       } catch (err) {
+        if (initializedVideoId) {
+          await api.abortUpload(initializedVideoId).catch(() => undefined);
+        }
         failed++;
         setBulkQueue((prev) =>
           prev.map((it, idx) =>
@@ -509,14 +515,16 @@ export function LibraryPage({
                       >
                         {v.keep ? <PinOff className="h-3.5 w-3.5 text-emerald-500" /> : <Pin className="h-3.5 w-3.5" />}
                       </button>
-                      <button
-                        type="button"
-                        onClick={() => (v.posts.length > 0 ? onOpenVideo(v.id) : onReuseVideo(v.id))}
-                        className="studio-btn-secondary py-1 px-2 text-[11px]"
-                        title={v.posts.length > 0 ? "View status" : "Publish"}
-                      >
-                        <ArrowUpRight className="h-3 w-3" />
-                      </button>
+                      {(v.posts.length > 0 || v.uploadStatus === "uploaded") && (
+                        <button
+                          type="button"
+                          onClick={() => (v.posts.length > 0 ? onOpenVideo(v.id) : onReuseVideo(v.id))}
+                          className="studio-btn-secondary py-1 px-2 text-[11px]"
+                          title={v.posts.length > 0 ? "View status" : "Publish"}
+                        >
+                          <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      )}
                       <button
                         type="button"
                         disabled={deletingId === v.id}
