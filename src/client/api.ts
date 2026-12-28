@@ -340,10 +340,22 @@ export const api = {
     }),
   getLogs: (limit = 100) => request<{ logs: AppLogDTO[] }>(`/api/settings/logs?limit=${limit}`),
   restoreBackup: (payload: Record<string, unknown>) =>
-    request<{ ok: boolean }>("/api/settings/restore", {
+    request<{ ok: boolean; note?: string; restored?: Record<string, number | boolean> }>("/api/settings/restore", {
       method: "POST",
       body: JSON.stringify(payload)
-    })
+    }),
+  reencryptTokens: () =>
+    request<{ ok: boolean; reencrypted: number; failed: number }>("/api/settings/reencrypt-tokens", {
+      method: "POST"
+    }),
+  getTikTokCreatorInfo: (accountId: string) =>
+    request<{
+      privacyLevelOptions: string[];
+      maxVideoPostDurationSec: number;
+      commentDisabled: boolean;
+      duetDisabled: boolean;
+      stitchDisabled: boolean;
+    }>(`/api/accounts/${accountId}/tiktok-creator-info`)
 };
 
 export function uploadChunkWithProgress(
@@ -385,21 +397,37 @@ export function uploadChunkWithProgress(
 
 export async function computeFileSha256(file: File): Promise<string | null> {
   try {
-    // Fast fingerprint for very large files (>80 MB): hash first 4 MB + last 4 MB + size
-    const sampleSize = 4 * 1024 * 1024;
-    let buf: ArrayBuffer;
-    if (file.size > 80 * 1024 * 1024) {
-      const head = await file.slice(0, sampleSize).arrayBuffer();
-      const tail = await file.slice(file.size - sampleSize, file.size).arrayBuffer();
+    const LARGE_THRESHOLD = 80 * 1024 * 1024;
+    if (file.size > LARGE_THRESHOLD) {
+      // Sample 5 evenly-spaced 2 MB slices (head, 25%, 50%, 75%, tail) + exact byte size;
+      // prefix with "s:" so sampled fingerprints are never confused with full SHA-256 digests.
+      const sliceSize = 2 * 1024 * 1024;
+      const offsets = [
+        0,
+        Math.floor(file.size * 0.25),
+        Math.floor(file.size * 0.5),
+        Math.floor(file.size * 0.75),
+        Math.max(0, file.size - sliceSize)
+      ];
+      const parts = await Promise.all(
+        offsets.map((start) => file.slice(start, Math.min(file.size, start + sliceSize)).arrayBuffer())
+      );
       const sizeBytes = new TextEncoder().encode(`:${file.size}`);
-      const combined = new Uint8Array(head.byteLength + tail.byteLength + sizeBytes.byteLength);
-      combined.set(new Uint8Array(head), 0);
-      combined.set(new Uint8Array(tail), head.byteLength);
-      combined.set(sizeBytes, head.byteLength + tail.byteLength);
-      buf = combined.buffer;
-    } else {
-      buf = await file.arrayBuffer();
+      const total = parts.reduce((sum, p) => sum + p.byteLength, 0) + sizeBytes.byteLength;
+      const combined = new Uint8Array(total);
+      let cursor = 0;
+      for (const p of parts) {
+        combined.set(new Uint8Array(p), cursor);
+        cursor += p.byteLength;
+      }
+      combined.set(sizeBytes, cursor);
+      const digest = await crypto.subtle.digest("SHA-256", combined.buffer);
+      const hex = Array.from(new Uint8Array(digest))
+        .map((b) => b.toString(16).padStart(2, "0"))
+        .join("");
+      return `s:${hex}`;
     }
+    const buf = await file.arrayBuffer();
     const digest = await crypto.subtle.digest("SHA-256", buf);
     return Array.from(new Uint8Array(digest))
       .map((b) => b.toString(16).padStart(2, "0"))

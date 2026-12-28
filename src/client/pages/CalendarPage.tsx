@@ -11,6 +11,7 @@ import {
   X
 } from "lucide-react";
 import type { CalendarPostDTO, Platform, ScheduleSlotDTO } from "../../shared/types";
+import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
 import { PLATFORM_LABELS } from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
@@ -33,15 +34,11 @@ function sameDay(a: Date, b: Date): boolean {
   );
 }
 
-function toLocalDatetimeInput(iso: string): string {
-  const d = new Date(iso);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
-}
-
 export function CalendarPage({
+  displayTimezone,
   onOpenVideo
 }: {
+  displayTimezone?: string;
   onOpenVideo: (videoId: string) => void;
 }) {
   const { notify } = useToast();
@@ -60,7 +57,7 @@ export function CalendarPage({
   const [slotLabel, setSlotLabel] = useState("");
   const [slotDay, setSlotDay] = useState<string>("daily");
   const [slotTime, setSlotTime] = useState("18:00");
-  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const localTz = displayTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   const [actionBusy, setActionBusy] = useState(false);
   const loadSeqRef = useRef(0);
@@ -146,12 +143,14 @@ export function CalendarPage({
 
   const openPost = (p: CalendarPostDTO) => {
     setSelected(p);
-    setRescheduleVal(toLocalDatetimeInput(p.scheduledFor || new Date(Date.now() + 3600_000).toISOString()));
+    setRescheduleVal(
+      formatUtcToDatetimeLocalInTz(p.scheduledFor || new Date(Date.now() + 3600_000).toISOString(), localTz)
+    );
   };
 
   const handleReschedule = async () => {
     if (!selected || !rescheduleVal) return;
-    const targetMs = Date.parse(rescheduleVal);
+    const targetMs = parseDatetimeLocalInTzToUtcMs(rescheduleVal, localTz);
     if (Number.isNaN(targetMs) || targetMs <= Date.now() + 60_000) {
       notify("Pick a future date/time at least 1 minute from now.", "error");
       return;

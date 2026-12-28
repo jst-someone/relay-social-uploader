@@ -13,9 +13,11 @@ import { api } from "../api";
 import { useToast } from "../components/Toast";
 
 export function SettingsPage({
-  onBrowserNotifsChanged
+  onBrowserNotifsChanged,
+  onTimezoneChanged
 }: {
   onBrowserNotifsChanged?: (enabled: boolean) => void;
+  onTimezoneChanged?: (tz: string) => void;
 }) {
   const { notify } = useToast();
   const restoreRef = useRef<HTMLInputElement>(null);
@@ -39,6 +41,7 @@ export function SettingsPage({
       const [sRes, lRes] = await Promise.all([api.getSettings(), api.getLogs(80)]);
       setSettings(sRes.settings);
       onBrowserNotifsChanged?.(Boolean(sRes.settings.browserNotificationsEnabled));
+      onTimezoneChanged?.(sRes.settings.timezone);
       setLogs(lRes.logs);
       setLoaded(true);
     } catch (err) {
@@ -46,7 +49,7 @@ export function SettingsPage({
       setLoadError(msg);
       notify(msg, "error");
     }
-  }, [notify, onBrowserNotifsChanged]);
+  }, [notify, onBrowserNotifsChanged, onTimezoneChanged]);
 
   useEffect(() => {
     void load();
@@ -59,6 +62,7 @@ export function SettingsPage({
       const res = await api.updateSettings(settings);
       setSettings(res.settings);
       onBrowserNotifsChanged?.(Boolean(res.settings.browserNotificationsEnabled));
+      onTimezoneChanged?.(res.settings.timezone);
       notify("Settings saved.", "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Save failed.", "error");
@@ -117,22 +121,17 @@ export function SettingsPage({
       const slotCount = Array.isArray(parsed.scheduleSlots) ? parsed.scheduleSlots.length : 0;
       const note =
         ruleCount > 0
-          ? `\n\nNote: ${ruleCount} automation rule(s) in the backup are excluded because OAuth tokens/accounts are not backed up.`
+          ? `\n\nNote: ${ruleCount} automation rule(s) will be restored PAUSED with no attached accounts (attach accounts in Automation to enable them).`
           : "";
       if (
         !confirm(
-          `Restore settings, ${folderCount} folder(s), ${tplCount} template(s), and ${slotCount} slot(s) from "${file.name}"?${note}`
+          `Restore settings, ${folderCount} folder(s), ${tplCount} template(s), ${slotCount} slot(s), and ${ruleCount} automation rule(s) from "${file.name}"?${note}`
         )
       ) {
         return;
       }
-      await api.restoreBackup(parsed);
-      notify(
-        ruleCount > 0
-          ? `Backup restored (${ruleCount} automation rule(s) skipped — re-create them after connecting accounts).`
-          : "Backup restored (tokens excluded).",
-        "success"
-      );
+      const result = await api.restoreBackup(parsed);
+      notify(result.note || "Backup restored (tokens excluded).", "success");
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Invalid backup JSON.", "error");
@@ -259,6 +258,31 @@ export function SettingsPage({
           <button type="button" disabled={!loaded} onClick={() => restoreRef.current?.click()} className="studio-btn-secondary text-xs">
             <Upload className="h-3.5 w-3.5" />
             Restore backup JSON
+          </button>
+          <button
+            type="button"
+            disabled={!loaded || saving}
+            onClick={async () => {
+              if (!confirm("Re-encrypt all stored OAuth tokens with the active TOKEN_ENC_KEY and AAD binding (v2)?")) return;
+              setSaving(true);
+              try {
+                const res = await api.reencryptTokens();
+                notify(
+                  res.failed > 0
+                    ? `Re-encrypted ${res.reencrypted} account(s); ${res.failed} failed (check logs).`
+                    : `Re-encrypted ${res.reencrypted} account(s) to v2 AAD format.`,
+                  res.failed > 0 ? "info" : "success"
+                );
+              } catch (err) {
+                notify(err instanceof Error ? err.message : "Re-encryption failed.", "error");
+              } finally {
+                setSaving(false);
+              }
+            }}
+            className="studio-btn-secondary text-xs"
+          >
+            <RefreshCw className="h-3.5 w-3.5" />
+            Re-encrypt tokens
           </button>
         </div>
       </div>

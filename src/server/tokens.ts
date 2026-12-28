@@ -170,7 +170,8 @@ export async function getValidToken(
         );
       }
 
-      const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey);
+      const accountAad = `${account.platform}:${account.platform_account_id}`;
+      const currentAccess = decryptToken(account.access_token_enc, config.tokenEncKey, accountAad);
 
       // If another caller already rotated this token while we waited for the lock, reuse it!
       if (
@@ -195,11 +196,11 @@ export async function getValidToken(
         if (!account.refresh_token_enc) {
           throw new NeedsReconnectError("youtube", "Missing Google refresh token. Reconnect YouTube.");
         }
-        const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
+        const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey, accountAad);
         const refreshed = await refreshGoogleToken(refreshToken, fetch, options.signal);
-        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
+        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey, accountAad);
         const newRefreshEnc = refreshed.refreshToken
-          ? encryptToken(refreshed.refreshToken, config.tokenEncKey)
+          ? encryptToken(refreshed.refreshToken, config.tokenEncKey, accountAad)
           : account.refresh_token_enc;
         const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 3600));
 
@@ -226,10 +227,10 @@ export async function getValidToken(
         if (!account.refresh_token_enc) {
           throw new NeedsReconnectError("tiktok", "Missing TikTok refresh token. Reconnect TikTok.");
         }
-        const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey);
+        const refreshToken = decryptToken(account.refresh_token_enc, config.tokenEncKey, accountAad);
         const refreshed = await refreshTikTokToken(refreshToken, fetch, options.signal);
-        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey);
-        const newRefreshEnc = encryptToken(refreshed.refreshToken, config.tokenEncKey);
+        const newAccessEnc = encryptToken(refreshed.accessToken, config.tokenEncKey, accountAad);
+        const newRefreshEnc = encryptToken(refreshed.refreshToken, config.tokenEncKey, accountAad);
         const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 86_400));
         const newRefreshExpiresAt = new Date(
           Date.now() + safeExpiresInMs(refreshed.refreshExpiresIn, 365 * 86_400)

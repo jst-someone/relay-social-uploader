@@ -92,21 +92,59 @@ settingsRouter.get("/logs", async (req, res) => {
 settingsRouter.get("/backup", async (_req, res) => {
   const [settingsRes, foldersRes, templatesRes, slotsRes, rulesRes] = await Promise.all([
     query(`SELECT value_json FROM app_settings WHERE key = 'general'`),
-    query(`SELECT id, name, description, color FROM folders ORDER BY name ASC`),
-    query(`SELECT id, name, kind, platform, body, hashtags FROM templates ORDER BY name ASC`),
-    query(`SELECT id, label, day_of_week, time_of_day, timezone, platforms, enabled FROM schedule_slots`),
-    query(`SELECT id, name, folder_id, template_id, use_ai, allow_unreviewed_ai, default_ai_generated, slot_ids, paused FROM automation_rules`)
+    query<{ id: string; name: string; description: string | null; color: string }>(
+      `SELECT id, name, description, color FROM folders ORDER BY name ASC`
+    ),
+    query<{ id: string; name: string; kind: string; platform: string | null; body: string; hashtags: string[] }>(
+      `SELECT id, name, kind, platform, body, hashtags FROM templates ORDER BY name ASC`
+    ),
+    query<{ id: string; label: string | null; day_of_week: number | null; time_of_day: string; timezone: string; platforms: string[]; enabled: boolean }>(
+      `SELECT id, label, day_of_week, time_of_day, timezone, platforms, enabled FROM schedule_slots`
+    ),
+    query<{
+      id: string;
+      name: string;
+      folder_id: string;
+      template_id: string | null;
+      use_ai: boolean;
+      allow_unreviewed_ai: boolean;
+      default_ai_generated: boolean;
+      slot_ids: string[];
+      paused: boolean;
+    }>(
+      `SELECT id, name, folder_id, template_id, use_ai, allow_unreviewed_ai, default_ai_generated, slot_ids, paused FROM automation_rules`
+    )
   ]);
 
+  const folderNameById = new Map(foldersRes.rows.map((f) => [f.id, f.name]));
+  const templateNameById = new Map(templatesRes.rows.map((t) => [t.id, t.name]));
+  const slotKeyById = new Map(
+    slotsRes.rows.map((s) => [
+      s.id,
+      { day_of_week: s.day_of_week, time_of_day: s.time_of_day, timezone: s.timezone }
+    ])
+  );
+
+  const portableRules = rulesRes.rows.map((r) => ({
+    name: r.name,
+    folder_name: folderNameById.get(r.folder_id) ?? null,
+    template_name: r.template_id ? templateNameById.get(r.template_id) ?? null : null,
+    use_ai: r.use_ai,
+    allow_unreviewed_ai: r.allow_unreviewed_ai,
+    default_ai_generated: r.default_ai_generated,
+    slot_keys: (r.slot_ids ?? []).map((sid) => slotKeyById.get(sid)).filter(Boolean),
+    paused: true
+  }));
+
   const backup = {
-    version: 2,
+    version: 3,
     exportedAt: new Date().toISOString(),
-    note: "Tokens and account credentials are strictly excluded from Relay backups.",
+    note: "Tokens and account credentials are strictly excluded from Relay backups. Restored automation rules start paused with no attached accounts.",
     settings: settingsRes.rows[0]?.value_json ?? DEFAULT_SETTINGS,
     folders: foldersRes.rows,
     templates: templatesRes.rows,
     scheduleSlots: slotsRes.rows,
-    automationRules: rulesRes.rows
+    automationRules: portableRules
   };
 
   res.setHeader("Content-Type", "application/json");
@@ -114,13 +152,22 @@ settingsRouter.get("/backup", async (_req, res) => {
   res.send(JSON.stringify(backup, null, 2));
 });
 
-// Backup restore (settings, folders, templates, slots — never touches social_accounts/tokens)
+// Backup restore (settings, folders, templates, slots, paused automation rules — never touches social_accounts/tokens)
 settingsRouter.post("/restore", async (req, res) => {
   const payload = req.body as {
     settings?: Partial<AppSettingsDTO>;
     folders?: Array<{ name: string; description?: string | null; color?: string }>;
     templates?: Array<{ name: string; kind?: string; platform?: string | null; body: string; hashtags?: string[] }>;
     scheduleSlots?: Array<{ label?: string | null; day_of_week?: number | null; time_of_day: string; timezone?: string; platforms?: string[]; enabled?: boolean }>;
+    automationRules?: Array<{
+      name?: string;
+      folder_name?: string | null;
+      template_name?: string | null;
+      use_ai?: boolean;
+      allow_unreviewed_ai?: boolean;
+      default_ai_generated?: boolean;
+      slot_keys?: Array<{ day_of_week?: number | null; time_of_day?: string; timezone?: string }>;
+    }>;
   };
   if (!payload || typeof payload !== "object" || Array.isArray(payload)) {
     res.status(400).json({ error: "Invalid backup JSON: expected a JSON object." });
@@ -133,10 +180,9 @@ settingsRouter.post("/restore", async (req, res) => {
     folders: 0,
     templates: 0,
     scheduleSlots: 0,
+    automationRules: 0,
     skippedInvalidSlots: 0,
-    skippedAutomationRules: Array.isArray((payload as { automationRules?: unknown[] }).automationRules)
-      ? (payload as { automationRules: unknown[] }).automationRules.length
-      : 0
+    skippedAutomationRules: 0
   };
 
   await withTransaction(async (client) => {
@@ -194,12 +240,110 @@ settingsRouter.post("/restore", async (req, res) => {
       );
       if (ins.rowCount) restored.scheduleSlots += ins.rowCount;
     }
+
+    // Restore automation rules safely as PAUSED with empty account_ids (no auto-posting until user attaches accounts)
+    if (Array.isArray(payload.automationRules) && payload.automationRules.length > 0) {
+      const fRows = await client.query<{ id: string; name: string }>(`SELECT id, name FROM folders`);
+      const tRows = await client.query<{ id: string; name: string }>(`SELECT id, name FROM templates`);
+      const sRows = await client.query<{ id: string; day_of_week: number | null; time_of_day: string; timezone: string }>(
+        `SELECT id, day_of_week, time_of_day, timezone FROM schedule_slots`
+      );
+      const folderIdByName = new Map(fRows.rows.map((r) => [r.name.trim().toLowerCase(), r.id]));
+      const templateIdByName = new Map(tRows.rows.map((r) => [r.name.trim().toLowerCase(), r.id]));
+      const slotIdByKey = new Map(
+        sRows.rows.map((r) => [`${r.day_of_week ?? "*"}|${r.time_of_day}|${r.timezone}`, r.id])
+      );
+
+      for (const r of payload.automationRules) {
+        if (!r || typeof r.name !== "string" || !r.name.trim() || typeof r.folder_name !== "string") {
+          restored.skippedAutomationRules++;
+          continue;
+        }
+        const folderId = folderIdByName.get(r.folder_name.trim().toLowerCase());
+        if (!folderId) {
+          restored.skippedAutomationRules++;
+          continue;
+        }
+        const templateId =
+          typeof r.template_name === "string"
+            ? templateIdByName.get(r.template_name.trim().toLowerCase()) ?? null
+            : null;
+        const slotIds = Array.isArray(r.slot_keys)
+          ? r.slot_keys
+              .map((k) =>
+                k && typeof k.time_of_day === "string"
+                  ? slotIdByKey.get(`${k.day_of_week ?? "*"}|${k.time_of_day}|${k.timezone || "UTC"}`)
+                  : undefined
+              )
+              .filter((id): id is string => Boolean(id))
+          : [];
+        const ins = await client.query(
+          `INSERT INTO automation_rules (
+             name, folder_id, account_ids, template_id,
+             use_ai, allow_unreviewed_ai, default_ai_generated, slot_ids, paused
+           )
+           SELECT $1, $2, ARRAY[]::uuid[], $3, $4, $5, $6, $7::uuid[], TRUE
+           WHERE NOT EXISTS (SELECT 1 FROM automation_rules WHERE name = $1)`,
+          [
+            r.name.trim(),
+            folderId,
+            templateId,
+            Boolean(r.use_ai),
+            Boolean(r.allow_unreviewed_ai),
+            Boolean(r.default_ai_generated),
+            slotIds
+          ]
+        );
+        if (ins.rowCount) restored.automationRules += ins.rowCount;
+      }
+    }
   });
 
-  const note =
-    restored.skippedAutomationRules > 0
-      ? `Restored backup. ${restored.skippedAutomationRules} automation rule(s) were skipped because account IDs are not portable across instances — recreate them in Automation.`
-      : undefined;
+  const noteParts: string[] = [];
+  if (restored.automationRules > 0) {
+    noteParts.push(`${restored.automationRules} automation rule(s) restored paused — attach connected accounts in Automation to enable them.`);
+  }
+  if (restored.skippedAutomationRules > 0) {
+    noteParts.push(`${restored.skippedAutomationRules} legacy/unmatched automation rule(s) skipped (missing folder name).`);
+  }
 
-  res.json({ ok: true, restored, note });
+  res.json({ ok: true, restored, note: noteParts.length > 0 ? noteParts.join(" ") : undefined });
+});
+
+// Re-encrypt stored OAuth tokens into v2 (AAD-bound to platform:platform_account_id) with active TOKEN_ENC_KEY
+settingsRouter.post("/reencrypt-tokens", async (_req, res) => {
+  const { config } = await import("../config.js");
+  const { decryptToken, encryptToken } = await import("../crypto.js");
+  const rows = await query<{
+    id: string;
+    platform: string;
+    platform_account_id: string;
+    access_token_enc: string;
+    refresh_token_enc: string | null;
+  }>(`SELECT id, platform, platform_account_id, access_token_enc, refresh_token_enc FROM social_accounts`);
+
+  let reencrypted = 0;
+  let failed = 0;
+  for (const row of rows.rows) {
+    const aad = `${row.platform}:${row.platform_account_id}`;
+    try {
+      const accessPlain = decryptToken(row.access_token_enc, config.tokenEncKey, aad);
+      const refreshPlain = row.refresh_token_enc
+        ? decryptToken(row.refresh_token_enc, config.tokenEncKey, aad)
+        : null;
+      const newAccess = encryptToken(accessPlain, config.tokenEncKey, aad);
+      const newRefresh = refreshPlain ? encryptToken(refreshPlain, config.tokenEncKey, aad) : null;
+      await query(
+        `UPDATE social_accounts
+         SET access_token_enc = $2, refresh_token_enc = $3, updated_at = NOW()
+         WHERE id = $1`,
+        [row.id, newAccess, newRefresh]
+      );
+      reencrypted++;
+    } catch (err) {
+      failed++;
+      console.warn(`[settings] Token re-encryption skipped for ${row.id}:`, err instanceof Error ? err.message : err);
+    }
+  }
+  res.json({ ok: true, reencrypted, failed });
 });

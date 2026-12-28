@@ -45,6 +45,7 @@ import {
   YOUTUBE_CATEGORIES,
   youtubeTagsCharCount
 } from "../../shared/validation";
+import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
 import { api, ApiError, computeFileSha256, uploadChunkWithProgress } from "../api";
 import { AiAssistantModal } from "../components/AiAssistantDrawer";
 import { CoverPicker } from "../components/CoverPicker";
@@ -81,6 +82,7 @@ const INITIAL_UPLOAD: UploadState = {
 export function ComposePage({
   accounts,
   configStatus,
+  displayTimezone,
   initialVideoId,
   onClearInitialVideo,
   onPublished,
@@ -88,6 +90,7 @@ export function ComposePage({
 }: {
   accounts: SocialAccountDTO[];
   configStatus: ConfigStatusDTO | null;
+  displayTimezone?: string;
   initialVideoId?: string | null;
   onClearInitialVideo?: () => void;
   onPublished: (videoId: string) => void;
@@ -111,10 +114,10 @@ export function ComposePage({
   const [folderId, setFolderId] = useState<string>("");
   const [keepVideo, setKeepVideo] = useState(false);
 
-  // Unified schedule (local datetime-local converted to UTC ISO before submit!)
+  // Unified schedule (formatted/parsed in configured displayTimezone, stored as UTC ISO)
   const [scheduleMode, setScheduleMode] = useState<"now" | "schedule">("now");
   const [scheduleLocal, setScheduleLocal] = useState("");
-  const localTz = Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
+  const localTz = displayTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
 
   // Cover state
   const [coverTimestampSec, setCoverTimestampSec] = useState(1.0);
@@ -132,6 +135,13 @@ export function ComposePage({
   const [aiAccountOverrides, setAiAccountOverrides] = useState<Record<string, boolean>>({});
   const [paidPromotion, setPaidPromotion] = useState(false);
   const [showAiModal, setShowAiModal] = useState(false);
+  const [tiktokCreatorInfo, setTiktokCreatorInfo] = useState<{
+    privacyLevelOptions: string[];
+    maxVideoPostDurationSec: number;
+    commentDisabled: boolean;
+    duetDisabled: boolean;
+    stitchDisabled: boolean;
+  } | null>(null);
 
   // Tabs & Preview
   const [activeTab, setActiveTab] = useState<TabKey>("common");
@@ -154,11 +164,11 @@ export function ComposePage({
         accounts
           .filter((a) => {
             if (a.status !== "connected") return false;
-            const fbExpired =
-              a.platform === "facebook" &&
+            const metaExpired =
+              (a.platform === "facebook" || a.platform === "instagram") &&
               a.expiresAt !== null &&
               Date.parse(a.expiresAt) <= Date.now();
-            return !fbExpired;
+            return !metaExpired;
           })
           .map((a) => a.id)
       );
@@ -348,15 +358,56 @@ export function ComposePage({
     [ytMeta, igMeta, fbMeta, ttMeta, directPostAllowed]
   );
 
+  const selectedTikTokAccountId = useMemo(
+    () =>
+      accounts.find(
+        (acc) =>
+          acc.platform === "tiktok" &&
+          acc.status === "connected" &&
+          selectedAccountIds.includes(acc.id)
+      )?.id ?? null,
+    [accounts, selectedAccountIds]
+  );
+
+  useEffect(() => {
+    if (!directPostAllowed || !selectedTikTokAccountId) {
+      setTiktokCreatorInfo(null);
+      return;
+    }
+    let active = true;
+    api
+      .getTikTokCreatorInfo(selectedTikTokAccountId)
+      .then((info) => {
+        if (!active) return;
+        setTiktokCreatorInfo(info);
+        setTtOverride((prev) => ({
+          ...prev,
+          privacyLevel:
+            prev.privacyLevel && info.privacyLevelOptions.includes(prev.privacyLevel)
+              ? prev.privacyLevel
+              : ((info.privacyLevelOptions[0] ?? "") as TikTokMetadata["privacyLevel"]),
+          allowComment: info.commentDisabled ? false : prev.allowComment,
+          allowDuet: info.duetDisabled ? false : prev.allowDuet,
+          allowStitch: info.stitchDisabled ? false : prev.allowStitch
+        }));
+      })
+      .catch(() => {
+        if (active) setTiktokCreatorInfo(null);
+      });
+    return () => {
+      active = false;
+    };
+  }, [directPostAllowed, selectedTikTokAccountId]);
+
   const readyAccounts = useMemo(() => {
     return accounts.filter((acc) => {
       if (!selectedAccountIds.includes(acc.id)) return false;
       if (acc.status !== "connected") return false;
-      const fbExpired =
-        acc.platform === "facebook" &&
+      const metaExpired =
+        (acc.platform === "facebook" || acc.platform === "instagram") &&
         acc.expiresAt !== null &&
         Date.parse(acc.expiresAt) <= Date.now();
-      if (fbExpired) return false;
+      if (metaExpired) return false;
       if (validation && !validation[acc.platform].compatible) return false;
       if (!metaChecks[acc.platform].valid) return false;
       return true;
@@ -589,11 +640,9 @@ export function ComposePage({
         notify("No recurring slots configured yet. Add slots on the Calendar page.", "info");
         return;
       }
-      const d = new Date(res.nextSlotUtc);
-      const pad = (n: number) => String(n).padStart(2, "0");
-      setScheduleLocal(`${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`);
+      setScheduleLocal(formatUtcToDatetimeLocalInTz(res.nextSlotUtc, localTz));
       setScheduleMode("schedule");
-      notify(`Picked next open slot: ${d.toLocaleString()}`, "success");
+      notify(`Picked next open slot: ${new Date(res.nextSlotUtc).toLocaleString(undefined, { timeZone: localTz })}`, "success");
     } catch (err) {
       notify(err instanceof Error ? err.message : "Could not find slot.", "error");
     }
@@ -601,19 +650,19 @@ export function ComposePage({
 
   const handleConfirmPublish = async () => {
     if (!upload.videoId) return;
+    let scheduledForUtc: string | null = null;
     if (scheduleMode === "schedule") {
       if (!scheduleLocal) {
         notify("Pick a future date/time or switch back to Publish now.", "error");
         return;
       }
-      const parsedMs = Date.parse(scheduleLocal);
+      const parsedMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
       if (Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000) {
         notify("Scheduled time must be at least 1 minute in the future.", "error");
         return;
       }
+      scheduledForUtc = new Date(parsedMs).toISOString();
     }
-    const scheduledForUtc =
-      scheduleMode === "schedule" && scheduleLocal ? new Date(scheduleLocal).toISOString() : null;
 
     setPublishing(true);
     try {
@@ -1333,6 +1382,12 @@ export function ComposePage({
                       </div>
                       {ttMeta.mode === "direct" && (
                         <div className="space-y-2.5 pt-2 border-t border-border">
+                          {tiktokCreatorInfo && (
+                            <p className="text-[11px] text-ink-muted">
+                              Creator settings loaded · max video duration:{" "}
+                              <span className="font-mono">{tiktokCreatorInfo.maxVideoPostDurationSec}s</span>
+                            </p>
+                          )}
                           <div className="space-y-1">
                             <label htmlFor="tiktok-privacy-select" className="studio-label">Privacy level</label>
                             <select
@@ -1347,34 +1402,64 @@ export function ComposePage({
                               className="studio-input text-xs"
                             >
                               <option value="">Select privacy...</option>
-                              <option value="PUBLIC_TO_EVERYONE">Public to everyone</option>
-                              <option value="MUTUAL_FOLLOW_FRIENDS">Friends (mutual followers)</option>
-                              <option value="FOLLOWER_OF_CREATOR">Followers only</option>
-                              <option value="SELF_ONLY">Only me (private)</option>
+                              {(
+                                [
+                                  ["PUBLIC_TO_EVERYONE", "Public to everyone"],
+                                  ["MUTUAL_FOLLOW_FRIENDS", "Friends (mutual followers)"],
+                                  ["FOLLOWER_OF_CREATOR", "Followers only"],
+                                  ["SELF_ONLY", "Only me (private)"]
+                                ] as const
+                              )
+                                .filter(
+                                  ([val]) =>
+                                    !tiktokCreatorInfo ||
+                                    tiktokCreatorInfo.privacyLevelOptions.length === 0 ||
+                                    tiktokCreatorInfo.privacyLevelOptions.includes(val)
+                                )
+                                .map(([val, label]) => (
+                                  <option key={val} value={val}>
+                                    {label}
+                                  </option>
+                                ))}
                             </select>
                           </div>
                           <div className="flex flex-wrap gap-4">
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                            <label
+                              className={`inline-flex items-center gap-1.5 ${
+                                tiktokCreatorInfo?.commentDisabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+                              }`}
+                            >
                               <input
                                 type="checkbox"
+                                disabled={Boolean(tiktokCreatorInfo?.commentDisabled)}
                                 checked={Boolean(ttMeta.allowComment)}
                                 onChange={(e) => setTtOverride((p) => ({ ...p, allowComment: e.target.checked }))}
                                 className="accent-accent"
                               />
                               <span>Allow comments</span>
                             </label>
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                            <label
+                              className={`inline-flex items-center gap-1.5 ${
+                                tiktokCreatorInfo?.duetDisabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+                              }`}
+                            >
                               <input
                                 type="checkbox"
+                                disabled={Boolean(tiktokCreatorInfo?.duetDisabled)}
                                 checked={Boolean(ttMeta.allowDuet)}
                                 onChange={(e) => setTtOverride((p) => ({ ...p, allowDuet: e.target.checked }))}
                                 className="accent-accent"
                               />
                               <span>Allow duet</span>
                             </label>
-                            <label className="inline-flex items-center gap-1.5 cursor-pointer">
+                            <label
+                              className={`inline-flex items-center gap-1.5 ${
+                                tiktokCreatorInfo?.stitchDisabled ? "opacity-50 cursor-not-allowed" : "cursor-pointer"
+                              }`}
+                            >
                               <input
                                 type="checkbox"
+                                disabled={Boolean(tiktokCreatorInfo?.stitchDisabled)}
                                 checked={Boolean(ttMeta.allowStitch)}
                                 onChange={(e) => setTtOverride((p) => ({ ...p, allowStitch: e.target.checked }))}
                                 className="accent-accent"
@@ -1465,11 +1550,11 @@ export function ComposePage({
               <div className="space-y-1.5 max-h-48 overflow-y-auto pr-0.5">
                 {accounts.map((acc) => {
                   const checked = selectedAccountIds.includes(acc.id);
-                  const fbExpired =
-                    acc.platform === "facebook" &&
+                  const metaExpired =
+                    (acc.platform === "facebook" || acc.platform === "instagram") &&
                     acc.expiresAt !== null &&
                     Date.parse(acc.expiresAt) <= Date.now();
-                  const acctReady = acc.status === "connected" && !fbExpired;
+                  const acctReady = acc.status === "connected" && !metaExpired;
                   const isOk =
                     acctReady &&
                     (!validation || validation[acc.platform].compatible) &&

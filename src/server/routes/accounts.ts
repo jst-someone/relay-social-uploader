@@ -100,9 +100,13 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
   const preCheck = await query<{
     id: string;
     platform: string;
+    platform_account_id: string;
     access_token_enc: string;
     refresh_token_enc: string | null;
-  }>(`SELECT id, platform, access_token_enc, refresh_token_enc FROM social_accounts WHERE id = $1`, [id]);
+  }>(
+    `SELECT id, platform, platform_account_id, access_token_enc, refresh_token_enc FROM social_accounts WHERE id = $1`,
+    [id]
+  );
 
   if (preCheck.rowCount === 0) {
     res.status(404).json({ error: "Account not found." });
@@ -127,12 +131,13 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
 
   // Attempt remote revocation BEFORE deleting local credentials
   const preRow = preCheck.rows[0];
+  const tokenAad = `${preRow.platform}:${preRow.platform_account_id}`;
   let revokeWarning: string | undefined;
   if (preRow.platform === "youtube") {
     try {
       const tokenToRevoke = preRow.refresh_token_enc
-        ? decryptToken(preRow.refresh_token_enc, config.tokenEncKey)
-        : decryptToken(preRow.access_token_enc, config.tokenEncKey);
+        ? decryptToken(preRow.refresh_token_enc, config.tokenEncKey, tokenAad)
+        : decryptToken(preRow.access_token_enc, config.tokenEncKey, tokenAad);
       await revokeGoogleToken(tokenToRevoke);
     } catch (err) {
       revokeWarning = "Google token revocation failed — revoke access manually in your Google Account if needed.";
@@ -141,7 +146,7 @@ accountsRouter.post("/:id/disconnect", async (req, res) => {
   } else if (preRow.platform === "tiktok") {
     try {
       const { fetchTextWithTimeout } = await import("../http.js");
-      const token = decryptToken(preRow.access_token_enc, config.tokenEncKey);
+      const token = decryptToken(preRow.access_token_enc, config.tokenEncKey, tokenAad);
       const { res: revRes, text: revText } = await fetchTextWithTimeout(
         "https://open.tiktokapis.com/v2/oauth/revoke/",
         {

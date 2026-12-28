@@ -97,6 +97,9 @@ function AppShell() {
   const [authChecked, setAuthChecked] = useState(false);
   const [configStatus, setConfigStatus] = useState<ConfigStatusDTO | null>(null);
   const [accounts, setAccounts] = useState<SocialAccountDTO[]>([]);
+  const [displayTimezone, setDisplayTimezone] = useState(
+    () => Intl.DateTimeFormat().resolvedOptions().timeZone || "Asia/Kolkata"
+  );
   const [notifications, setNotifications] = useState<NotificationDTO[]>([]);
   const [unreadCount, setUnreadCount] = useState(0);
   const [notifOpen, setNotifOpen] = useState(false);
@@ -226,6 +229,7 @@ function AppShell() {
         .getSettings()
         .then((r) => {
           browserNotifsEnabledRef.current = Boolean(r.settings.browserNotificationsEnabled);
+          if (r.settings.timezone) setDisplayTimezone(r.settings.timezone);
         })
         .catch(() => undefined);
       await Promise.all([loadAccounts(), loadNotifications(), settingsPromise]);
@@ -368,7 +372,11 @@ function AppShell() {
                 accounts.filter(
                   (a) =>
                     a.status === "connected" &&
-                    !(a.platform === "facebook" && a.expiresAt !== null && Date.parse(a.expiresAt) <= Date.now())
+                    !(
+                      (a.platform === "facebook" || a.platform === "instagram") &&
+                      a.expiresAt !== null &&
+                      Date.parse(a.expiresAt) <= Date.now()
+                    )
                 ).length
               }{" "}
               ready
@@ -377,10 +385,12 @@ function AppShell() {
           <div className="grid grid-cols-4 gap-1.5">
             {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
               const pAccs = accounts.filter((a) => a.platform === p);
-              const isAccExpiredFb = (a: SocialAccountDTO) =>
-                a.platform === "facebook" && a.expiresAt !== null && Date.parse(a.expiresAt) <= Date.now();
-              const anyOk = pAccs.some((a) => a.status === "connected" && !isAccExpiredFb(a));
-              const anyWarn = pAccs.some((a) => a.status === "needs_reconnect" || isAccExpiredFb(a));
+              const isAccExpiredMeta = (a: SocialAccountDTO) =>
+                (a.platform === "facebook" || a.platform === "instagram") &&
+                a.expiresAt !== null &&
+                Date.parse(a.expiresAt) <= Date.now();
+              const anyOk = pAccs.some((a) => a.status === "connected" && !isAccExpiredMeta(a));
+              const anyWarn = pAccs.some((a) => a.status === "needs_reconnect" || isAccExpiredMeta(a));
               return (
                 <button
                   key={p}
@@ -456,12 +466,23 @@ function AppShell() {
 
   return (
     <div className="min-h-screen flex bg-canvas text-ink">
-      <aside className="hidden md:block md:w-[204px] lg:w-[236px] shrink-0 border-r border-border bg-surface sticky top-0 h-screen">
+      {mobileNavOpen && (
+        <div
+          className="fixed inset-0 z-30 bg-black/50 backdrop-blur-[1px] md:hidden"
+          onClick={() => setMobileNavOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+      <aside
+        className={`fixed inset-y-0 left-0 z-40 w-[min(280px,82vw)] shrink-0 border-r border-border bg-surface shadow-soft transition-transform duration-200 safe-pt safe-pb md:sticky md:top-0 md:h-screen md:w-[204px] lg:w-[236px] md:translate-x-0 md:shadow-none md:pt-0 md:pb-0 ${
+          mobileNavOpen ? "translate-x-0" : "-translate-x-full"
+        }`}
+      >
         {sidebarContent}
       </aside>
 
       <div className="flex flex-1 flex-col min-w-0">
-        <header className="flex md:hidden items-center justify-between border-b border-border bg-surface/95 backdrop-blur-md px-4 pb-3 safe-pt sticky top-0 z-30">
+        <header className="flex md:hidden items-center justify-between border-b border-border bg-surface/95 backdrop-blur-md px-4 pb-3 safe-pt sticky top-0 z-20">
           <button
             type="button"
             onClick={() => navigate({ page: "compose" })}
@@ -505,15 +526,6 @@ function AppShell() {
             </button>
           </div>
         </header>
-
-        {mobileNavOpen && (
-          <div className="fixed inset-0 z-40 md:hidden flex">
-            <div className="w-[min(280px,82vw)] bg-surface border-r border-border shadow-soft h-full safe-pt safe-pb">
-              {sidebarContent}
-            </div>
-            <div className="flex-1 bg-black/50 backdrop-blur-[1px]" onClick={() => setMobileNavOpen(false)} />
-          </div>
-        )}
 
         {/* Notifications Slideover */}
         {notifOpen && (
@@ -574,13 +586,19 @@ function AppShell() {
             <ComposePage
               accounts={accounts}
               configStatus={configStatus}
+              displayTimezone={displayTimezone}
               initialVideoId={route.reuseVideoId}
               onClearInitialVideo={() => setRoute({ page: "compose", reuseVideoId: null })}
               onPublished={(videoId) => navigate({ page: "video", videoId })}
               onGoConnections={() => navigate({ page: "connections" })}
             />
           )}
-          {route.page === "calendar" && <CalendarPage onOpenVideo={(videoId) => navigate({ page: "video", videoId })} />}
+          {route.page === "calendar" && (
+            <CalendarPage
+              displayTimezone={displayTimezone}
+              onOpenVideo={(videoId) => navigate({ page: "video", videoId })}
+            />
+          )}
           {route.page === "library" && (
             <LibraryPage
               onOpenVideo={(videoId) => navigate({ page: "video", videoId })}
@@ -599,7 +617,10 @@ function AppShell() {
             <ConnectionsPage accounts={accounts} configStatus={configStatus} onAccountsChanged={() => void loadAccounts()} />
           )}
           {route.page === "settings" && (
-            <SettingsPage onBrowserNotifsChanged={handleBrowserNotifsChanged} />
+            <SettingsPage
+              onBrowserNotifsChanged={handleBrowserNotifsChanged}
+              onTimezoneChanged={setDisplayTimezone}
+            />
           )}
           {route.page === "video" && <VideoStatusPage videoId={route.videoId} onBack={() => navigate({ page: "history" })} />}
           {route.page === "notfound" && (

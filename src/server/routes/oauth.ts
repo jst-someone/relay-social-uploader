@@ -60,9 +60,10 @@ async function upsertAccount(input: {
   refreshExpiresAt: Date | null;
   scopes: string;
 }): Promise<void> {
-  const accessEnc = encryptToken(input.accessToken, config.tokenEncKey);
+  const aad = `${input.platform}:${input.platformAccountId}`;
+  const accessEnc = encryptToken(input.accessToken, config.tokenEncKey, aad);
   const refreshEnc = input.refreshToken
-    ? encryptToken(input.refreshToken, config.tokenEncKey)
+    ? encryptToken(input.refreshToken, config.tokenEncKey, aad)
     : null;
 
   await query(

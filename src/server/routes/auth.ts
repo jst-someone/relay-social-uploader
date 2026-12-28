@@ -9,17 +9,67 @@ import {
   verifyAdminCredentials
 } from "../auth.js";
 import { config, getRedirectUri, isProviderConfigured } from "../config.js";
+import { query } from "../db.js";
 import type { ConfigStatusDTO } from "../../shared/types.js";
 
 export const authRouter = Router();
 
+const LOGIN_WINDOW_MS = 15 * 60 * 1000;
+const LOGIN_MAX_ATTEMPTS = 10;
+
 const loginLimiter = rateLimit({
-  windowMs: 15 * 60 * 1000,
-  max: 10,
+  windowMs: LOGIN_WINDOW_MS,
+  max: LOGIN_MAX_ATTEMPTS,
   standardHeaders: true,
   legacyHeaders: false,
   message: { error: "Too many login attempts. Try again in 15 minutes." }
 });
+
+async function isIpLockedOut(ipKey: string): Promise<boolean> {
+  try {
+    const res = await query<{ locked_until: Date | null }>(
+      `SELECT locked_until FROM login_attempts WHERE ip_key = $1`,
+      [ipKey]
+    );
+    const locked = res.rows[0]?.locked_until;
+    return Boolean(locked && locked.getTime() > Date.now());
+  } catch (err) {
+    console.warn("[auth] DB rate-limit read skipped:", err instanceof Error ? err.message : err);
+    return false;
+  }
+}
+
+async function recordFailedAttempt(ipKey: string): Promise<void> {
+  try {
+    await query(
+      `INSERT INTO login_attempts (ip_key, attempts, window_started_at, locked_until)
+       VALUES ($1, 1, NOW(), NULL)
+       ON CONFLICT (ip_key) DO UPDATE SET
+         attempts = CASE
+           WHEN login_attempts.window_started_at < NOW() - interval '15 minutes' THEN 1
+           ELSE login_attempts.attempts + 1
+         END,
+         window_started_at = CASE
+           WHEN login_attempts.window_started_at < NOW() - interval '15 minutes' THEN NOW()
+           ELSE login_attempts.window_started_at
+         END,
+         locked_until = CASE
+           WHEN (
+             CASE WHEN login_attempts.window_started_at < NOW() - interval '15 minutes' THEN 1
+                  ELSE login_attempts.attempts + 1 END
+           ) >= $2 THEN NOW() + interval '15 minutes'
+           ELSE NULL
+         END`,
+      [ipKey, LOGIN_MAX_ATTEMPTS]
+    );
+  } catch (err) {
+    console.warn("[auth] DB rate-limit write skipped:", err instanceof Error ? err.message : err);
+  }
+}
+
+async function clearLoginAttempts(ipKey: string): Promise<void> {
+  await query(`DELETE FROM login_attempts WHERE ip_key = $1`, [ipKey]).catch(() => undefined);
+}
 
 const loginSchema = z.object({
   email: z.string().email(),
@@ -33,12 +83,20 @@ authRouter.post("/login", loginLimiter, async (req, res) => {
     return;
   }
 
+  const ipKey = (req.ip || req.socket.remoteAddress || "unknown").slice(0, 128);
+  if (await isIpLockedOut(ipKey)) {
+    res.status(429).json({ error: "Too many login attempts. Try again in 15 minutes." });
+    return;
+  }
+
   try {
     const ok = await verifyAdminCredentials(parsed.data.email, parsed.data.password);
     if (!ok) {
+      await recordFailedAttempt(ipKey);
       res.status(401).json({ error: "Invalid email or password." });
       return;
     }
+    await clearLoginAttempts(ipKey);
     const session = await createSession(res, config.adminEmail);
     res.json({ ok: true, email: session.email, expiresAt: session.expiresAt });
   } catch (err) {
