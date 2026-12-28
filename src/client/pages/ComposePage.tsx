@@ -203,6 +203,7 @@ export function ComposePage({
         setFolderId(v.folderId ?? "");
         setKeepVideo(v.keep);
         setAiAccountOverrides({});
+        setPublishResults(null);
         if (v.coverUrl) {
           setCoverPreviewUrl(v.coverUrl);
         } else {
@@ -491,6 +492,7 @@ export function ComposePage({
     pendingCoverRef.current = null;
     setUploadingCover(false);
     setAiAccountOverrides({});
+    setPublishResults(null);
     setCoverPreviewUrl(null);
     setCoverKey(null);
     setProbe(null);
@@ -781,7 +783,7 @@ export function ComposePage({
       });
 
       if (res.warnings && res.warnings.length > 0) {
-        notify(res.warnings[0], "info");
+        notify(res.warnings.slice(0, 3).join(" · "), "info");
       }
 
       const results = res.results ?? [];

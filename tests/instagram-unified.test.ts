@@ -172,10 +172,16 @@ test("publishToInstagram sends all requests to graph.facebook.com (never graph.i
       getCoverBuffer: async () => null,
       fetchFn: async (input, init) => {
         const u = new URL(String(input));
-        if (init?.method === "HEAD" && u.origin === "https://b2.example.com") {
-          return new Response(null, {
-            status: 200,
-            headers: { "content-type": "video/mp4", "content-length": "100" }
+        if (u.origin === "https://b2.example.com") {
+          const headers = new Headers(init?.headers);
+          assert.equal(init?.method ?? "GET", "GET");
+          assert.equal(headers.get("range"), "bytes=0-0");
+          return new Response(new Uint8Array([0]), {
+            status: 206,
+            headers: {
+              "content-type": "video/mp4",
+              "content-range": "bytes 0-0/100"
+            }
           });
         }
         hosts.push(u.origin);

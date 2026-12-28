@@ -113,10 +113,13 @@ test("Instagram 3-step container -> poll FINISHED -> publish with is_ai_generate
     const url = String(input);
     const method = init?.method ?? "GET";
 
-    if (method === "HEAD" && url.startsWith("https://r2.example.com")) {
-      return new Response(null, {
-        status: 200,
-        headers: { "content-type": "video/mp4", "content-length": "1024" }
+    if (url.startsWith("https://r2.example.com")) {
+      return new Response(new Uint8Array([0]), {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": "bytes 0-0/1024"
+        }
       });
     }
     if (method === "POST" && url.endsWith("/acc-123/media")) {
@@ -185,10 +188,13 @@ test("Facebook Page Reels 3-phase upload skips duplicate finish on retry", async
   const calledPhases: string[] = [];
   const mockFetch: typeof fetch = async (input, init) => {
     const url = String(input);
-    if (init?.method === "HEAD" && url.startsWith("https://r2.example.com")) {
-      return new Response(null, {
-        status: 200,
-        headers: { "content-type": "video/mp4", "content-length": "1024" }
+    if (url.startsWith("https://r2.example.com")) {
+      return new Response(new Uint8Array([0]), {
+        status: 206,
+        headers: {
+          "content-type": "video/mp4",
+          "content-range": "bytes 0-0/1024"
+        }
       });
     }
     if (init?.method === "POST" && url.endsWith("/video_reels")) {

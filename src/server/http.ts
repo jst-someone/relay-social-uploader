@@ -196,8 +196,12 @@ export function coverMimeTypeFromKey(key: string | null | undefined): string {
 }
 
 /**
- * Verifies a presigned Backblaze B2 video URL is reachable via HTTP HEAD before
+ * Verifies a presigned Backblaze B2 / S3 GetObject URL is reachable before
  * creating a Meta container or starting rupload.facebook.com ingestion.
+ *
+ * Uses GET with `Range: bytes=0-0` (NOT HEAD) because SigV4 presigned GET URLs
+ * bind the signature to the HTTP GET method — sending HEAD to a presigned GET
+ * URL returns `403 SignatureDoesNotMatch` on Backblaze B2 and AWS S3.
  * Fails fast with a storage-specific non-retryable ProviderError instead of a
  * generic Meta fetch error.
  */
@@ -212,7 +216,11 @@ export async function preflightMediaUrl(
   try {
     res = await fetchWithTimeout(
       url,
-      { method: "HEAD", signal },
+      {
+        method: "GET",
+        headers: { Range: "bytes=0-0" },
+        signal
+      },
       timeoutMs,
       fetchFn
     );
@@ -226,10 +234,13 @@ export async function preflightMediaUrl(
     }
     throw new ProviderError({
       code: "STORAGE_MEDIA_UNREACHABLE",
-      message: `Storage media preflight HEAD check failed: ${err instanceof Error ? err.message : "network error"}. Verify Backblaze B2 is reachable and the object exists.`,
+      message: `Storage media preflight check failed: ${err instanceof Error ? err.message : "network error"}. Verify Backblaze B2 is reachable and the object exists.`,
       retryable: false
     });
   }
+
+  // Cancel body immediately so a server ignoring Range never streams the whole video into memory
+  await res.body?.cancel?.().catch(() => undefined);
 
   if (res.status !== 200 && res.status !== 206) {
     throw new ProviderError({
@@ -253,13 +264,28 @@ export async function preflightMediaUrl(
     }
   }
 
-  const rawLen = res.headers?.get?.("content-length");
-  if (rawLen && expectedSizeBytes > 0) {
-    const actualLen = Number(rawLen);
-    if (Number.isFinite(actualLen) && actualLen > 0 && actualLen !== expectedSizeBytes) {
+  // For 206 Partial Content, total size is in Content-Range ("bytes 0-0/12345").
+  // For 200 OK, total size is in Content-Length.
+  if (expectedSizeBytes > 0) {
+    let actualTotal: number | null = null;
+    if (res.status === 206) {
+      const contentRange = res.headers?.get?.("content-range") ?? "";
+      const match = /\/(\d+)\s*$/.exec(contentRange);
+      if (match) {
+        const parsed = Number(match[1]);
+        if (Number.isFinite(parsed) && parsed > 0) actualTotal = parsed;
+      }
+    } else {
+      const rawLen = res.headers?.get?.("content-length");
+      if (rawLen) {
+        const parsed = Number(rawLen);
+        if (Number.isFinite(parsed) && parsed > 0) actualTotal = parsed;
+      }
+    }
+    if (actualTotal !== null && actualTotal !== expectedSizeBytes) {
       throw new ProviderError({
         code: "STORAGE_MEDIA_UNREACHABLE",
-        message: `Storage media size mismatch: Backblaze B2 reported ${actualLen} bytes, expected ${expectedSizeBytes} bytes.`,
+        message: `Storage media size mismatch: Backblaze B2 reported ${actualTotal} bytes, expected ${expectedSizeBytes} bytes.`,
         retryable: false
       });
     }

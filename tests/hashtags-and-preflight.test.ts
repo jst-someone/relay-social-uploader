@@ -261,17 +261,30 @@ test("checkInstagramPublishingLimit handles available, exhausted, and degraded e
   assert.ok(failRes.warning?.includes("HTTP 403"));
 });
 
-test("preflightMediaUrl passes matching video HEAD and rejects 404, non-video MIME, or size mismatch", async () => {
+test("preflightMediaUrl uses GET Range bytes=0-0 and validates 206 Content-Range, 200 fallback, MIME, and errors", async () => {
   await preflightMediaUrl(
     "https://b2.example/video.mp4",
     1024,
     async (_url, init) => {
-      assert.equal(init?.method, "HEAD");
-      return new Response(null, {
-        status: 200,
-        headers: { "content-type": "video/mp4", "content-length": "1024" }
+      const headers = new Headers(init?.headers);
+      assert.equal(init?.method, "GET");
+      assert.equal(headers.get("range"), "bytes=0-0");
+      return new Response(new Uint8Array([0]), {
+        status: 206,
+        headers: { "content-type": "video/mp4", "content-range": "bytes 0-0/1024" }
       });
     }
+  );
+
+  // Also passes when server ignores Range and returns 200 OK with matching Content-Length
+  await preflightMediaUrl(
+    "https://b2.example/video-200.mp4",
+    1024,
+    async () =>
+      new Response(new Uint8Array([0]), {
+        status: 200,
+        headers: { "content-type": "video/mp4", "content-length": "1024" }
+      })
   );
 
   await assert.rejects(
@@ -285,10 +298,19 @@ test("preflightMediaUrl passes matching video HEAD and rejects 404, non-video MI
 
   await assert.rejects(
     () =>
+      preflightMediaUrl("https://b2.example/forbidden.mp4", 1024, async () => {
+        return new Response(null, { status: 403 });
+      }),
+    (err: { code?: string; httpStatus?: number }) =>
+      err.code === "STORAGE_MEDIA_UNREACHABLE" && err.httpStatus === 403
+  );
+
+  await assert.rejects(
+    () =>
       preflightMediaUrl("https://b2.example/bad.html", 1024, async () => {
         return new Response(null, {
-          status: 200,
-          headers: { "content-type": "text/html", "content-length": "1024" }
+          status: 206,
+          headers: { "content-type": "text/html", "content-range": "bytes 0-0/1024" }
         });
       }),
     (err: { code?: string }) => err.code === "STORAGE_MEDIA_UNREACHABLE"
@@ -297,9 +319,9 @@ test("preflightMediaUrl passes matching video HEAD and rejects 404, non-video MI
   await assert.rejects(
     () =>
       preflightMediaUrl("https://b2.example/wrong-size.mp4", 1024, async () => {
-        return new Response(null, {
-          status: 200,
-          headers: { "content-type": "video/mp4", "content-length": "999" }
+        return new Response(new Uint8Array([0]), {
+          status: 206,
+          headers: { "content-type": "video/mp4", "content-range": "bytes 0-0/999" }
         });
       }),
     (err: { code?: string; message?: string }) =>

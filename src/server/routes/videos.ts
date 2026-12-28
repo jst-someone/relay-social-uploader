@@ -209,7 +209,7 @@ videosRouter.get("/", async (req, res) => {
      FROM platform_posts pp
      LEFT JOIN social_accounts sa ON sa.id = pp.social_account_id
      WHERE pp.video_id = ANY($1::uuid[])
-     ORDER BY pp.platform ASC`,
+     ORDER BY pp.platform ASC, pp.created_at DESC`,
     [ids]
   );
 
@@ -241,7 +241,7 @@ videosRouter.get("/:id", async (req, res) => {
      FROM platform_posts pp
      LEFT JOIN social_accounts sa ON sa.id = pp.social_account_id
      WHERE pp.video_id = $1
-     ORDER BY pp.platform ASC`,
+     ORDER BY pp.platform ASC, pp.created_at DESC`,
     [id]
   );
   const video = await hydrateVideo(videoRes.rows[0], postsRes.rows, cleanupCfg, true);
