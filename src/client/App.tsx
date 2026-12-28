@@ -474,8 +474,8 @@ function AppShell() {
         />
       )}
       <aside
-        className={`fixed inset-y-0 left-0 z-40 w-[min(280px,82vw)] shrink-0 border-r border-border bg-surface shadow-soft transition-transform duration-200 safe-pt safe-pb md:sticky md:top-0 md:h-screen md:w-[204px] lg:w-[236px] md:translate-x-0 md:shadow-none md:pt-0 md:pb-0 ${
-          mobileNavOpen ? "translate-x-0" : "-translate-x-full"
+        className={`fixed inset-y-0 left-0 z-40 w-[min(280px,82vw)] shrink-0 border-r border-border bg-surface shadow-soft transition-transform duration-200 safe-pt safe-pb md:sticky md:top-0 md:h-screen md:w-[204px] lg:w-[236px] md:translate-x-0 md:visible md:shadow-none md:pt-0 md:pb-0 ${
+          mobileNavOpen ? "translate-x-0 visible" : "-translate-x-full invisible"
         }`}
       >
         {sidebarContent}

@@ -134,7 +134,8 @@ export async function getValidToken(
 
   if (!shouldRefresh) {
     try {
-      const currentAccess = decryptToken(initialAccount.access_token_enc, config.tokenEncKey);
+      const initialAad = `${initialAccount.platform}:${initialAccount.platform_account_id}`;
+      const currentAccess = decryptToken(initialAccount.access_token_enc, config.tokenEncKey, initialAad);
       return { account: initialAccount, accessToken: currentAccess };
     } catch (err) {
       const msg = err instanceof Error ? err.message : "Stored token could not be decrypted.";

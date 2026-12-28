@@ -385,7 +385,7 @@ export function ComposePage({
           privacyLevel:
             prev.privacyLevel && info.privacyLevelOptions.includes(prev.privacyLevel)
               ? prev.privacyLevel
-              : ((info.privacyLevelOptions[0] ?? "") as TikTokMetadata["privacyLevel"]),
+              : "",
           allowComment: info.commentDisabled ? false : prev.allowComment,
           allowDuet: info.duetDisabled ? false : prev.allowDuet,
           allowStitch: info.stitchDisabled ? false : prev.allowStitch

@@ -145,7 +145,13 @@ export async function runAutomationTick(): Promise<number> {
           default_ai_generated: boolean;
         }>(
           `SELECT id, platform, default_ai_generated FROM social_accounts
-           WHERE id = ANY($1::uuid[]) AND status = 'connected'`,
+           WHERE id = ANY($1::uuid[])
+             AND status = 'connected'
+             AND NOT (
+               platform IN ('facebook', 'instagram')
+               AND expires_at IS NOT NULL
+               AND expires_at <= NOW()
+             )`,
           [rule.account_ids]
         );
         if (accRes.rows.length === 0) {

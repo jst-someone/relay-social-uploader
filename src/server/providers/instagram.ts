@@ -278,12 +278,20 @@ export async function fetchInstagramAccounts(
     });
   }
 
-  if (accountsById.size > 0 && sawGrantedScopes && !publishScopeVerified) {
-    throw new ProviderError({
-      code: "IG_MISSING_PUBLISH_SCOPE",
-      message:
-        "Your Unified Login configuration did not grant the instagram_content_publish permission. Enable it in Meta App Dashboard → Unified Login configuration and reconnect."
-    });
+  if (accountsById.size > 0 && config.facebook.appId && config.facebook.appSecret) {
+    if (debugError || !sawGrantedScopes) {
+      throw new ProviderError({
+        code: "IG_SCOPE_VERIFY_FAILED",
+        message: `Could not verify instagram_content_publish permission (${debugError || "Meta debug_token returned no granted scopes"}). Check Meta app configuration and reconnect.`
+      });
+    }
+    if (!publishScopeVerified) {
+      throw new ProviderError({
+        code: "IG_MISSING_PUBLISH_SCOPE",
+        message:
+          "Your Unified Login configuration did not grant the instagram_content_publish permission. Enable it in Meta App Dashboard → Unified Login configuration and reconnect."
+      });
+    }
   }
 
   return Array.from(accountsById.values());

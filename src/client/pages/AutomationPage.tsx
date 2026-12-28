@@ -258,11 +258,11 @@ export function AutomationPage({ accounts }: { accounts: SocialAccountDTO[] }) {
             <div className="flex flex-wrap gap-2">
               {accounts.map((acc) => {
                 const active = accountIds.includes(acc.id);
-                const fbExpired =
-                  acc.platform === "facebook" &&
+                const metaExpired =
+                  (acc.platform === "facebook" || acc.platform === "instagram") &&
                   acc.expiresAt !== null &&
                   Date.parse(acc.expiresAt) <= Date.now();
-                const unavailable = acc.status !== "connected" || fbExpired;
+                const unavailable = acc.status !== "connected" || metaExpired;
                 return (
                   <button
                     key={acc.id}

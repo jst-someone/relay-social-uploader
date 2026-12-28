@@ -1,7 +1,8 @@
 import { config } from "../config.js";
 import { query } from "../db.js";
 import { recordLog } from "../logger.js";
-import { deleteObject, isR2Configured, listObjectsByPrefix } from "../storage.js";
+import { deleteObject, isR2Configured, listObjectsPageByPrefix } from "../storage.js";
+import { withUploadVideoLock } from "../routes/uploads.js";
 
 /**
  * Checks whether an S3/B2 error means the object is already gone (idempotent delete).
@@ -69,50 +70,56 @@ export async function recoverStrandedDeletingVideos(): Promise<void> {
  * clears cover_key strictly (logging failures), and guards the final 'deleted' UPDATE.
  */
 export async function runR2Cleanup(): Promise<number> {
-  // Always purge expired temporary OAuth/FB selection records regardless of B2 auto-cleanup setting
+  // Always purge expired temporary OAuth/FB selection records & stale login lockouts
   await query(`DELETE FROM pending_fb_selections WHERE expires_at < NOW()`).catch(() => undefined);
   await query(`DELETE FROM oauth_states WHERE expires_at < NOW()`).catch(() => undefined);
+  await query(
+    `DELETE FROM login_attempts WHERE window_started_at < NOW() - interval '1 day' AND (locked_until IS NULL OR locked_until < NOW())`
+  ).catch(() => undefined);
 
   await recoverStrandedDeletingVideos();
 
   if (!isR2Configured()) return 0;
 
-  // Always reap abandoned multipart uploads inactive for >24 hours (without holding DB lock during B2 HTTP)
+  // Always reap abandoned multipart uploads inactive for >24 hours,
+  // taking the same 64-bit upload lock so a live >24h completion is never aborted mid-flight.
   const abandoned = await query<{ id: string; storage_key: string; multipart_upload_id: string }>(
     `SELECT id, storage_key, multipart_upload_id
      FROM videos
      WHERE upload_status = 'uploading'
        AND multipart_upload_id IS NOT NULL
        AND updated_at < NOW() - interval '24 hours'
-     LIMIT 20`
+     LIMIT 50`
   ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string; multipart_upload_id: string }> }));
 
   for (const row of abandoned.rows) {
     try {
-      const { abortMultipartUpload } = await import("../storage.js");
-      try {
-        await withB2Abortable(
-          (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id, signal),
-          `abortMultipartUpload(${row.id})`
-        );
-      } catch (err) {
-        const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
-        const alreadyGone =
-          e?.name === "NoSuchUpload" ||
-          e?.Code === "NoSuchUpload" ||
-          e?.$metadata?.httpStatusCode === 404;
-        if (!alreadyGone) throw err;
-      }
+      await withUploadVideoLock(row.id, async () => {
+        const { abortMultipartUpload } = await import("../storage.js");
+        try {
+          await withB2Abortable(
+            (signal) => abortMultipartUpload(row.storage_key, row.multipart_upload_id, signal),
+            `abortMultipartUpload(${row.id})`
+          );
+        } catch (err) {
+          const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+          const alreadyGone =
+            e?.name === "NoSuchUpload" ||
+            e?.Code === "NoSuchUpload" ||
+            e?.$metadata?.httpStatusCode === 404;
+          if (!alreadyGone) throw err;
+        }
 
-      const upd = await query(
-        `UPDATE videos
-         SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
-         WHERE id = $1 AND upload_status = 'uploading' AND multipart_upload_id = $2`,
-        [row.id, row.multipart_upload_id]
-      );
-      if (upd.rowCount) {
-        await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
-      }
+        const upd = await query(
+          `UPDATE videos
+           SET upload_status = 'failed', multipart_upload_id = NULL, probe_error = 'Upload expired after 24 hours of inactivity.', updated_at = NOW()
+           WHERE id = $1 AND upload_status = 'uploading' AND multipart_upload_id = $2`,
+          [row.id, row.multipart_upload_id]
+        );
+        if (upd.rowCount) {
+          await recordLog("info", "cleanup", `Reaped abandoned multipart upload for video ${row.id}.`).catch(() => undefined);
+        }
+      });
     } catch (err) {
       await recordLog(
         "warn",
@@ -124,39 +131,45 @@ export async function runR2Cleanup(): Promise<number> {
     }
   }
 
-  // Always reap orphaned cover images (>24h old and not referenced by any video.cover_key)
+  // Always reap orphaned cover images (>24h old and not referenced by any video.cover_key), paginating across all pages
   try {
-    const listedCovers = await withB2Abortable(
-      (signal) => listObjectsByPrefix("covers/", 200, signal),
-      "listObjectsByPrefix(covers/)"
-    );
     const cutoffMs = Date.now() - 24 * 60 * 60 * 1000;
-    const staleKeys = listedCovers
-      .filter((o) => o.lastModified && o.lastModified.getTime() < cutoffMs)
-      .map((o) => o.key);
-    if (staleKeys.length > 0) {
-      const refRes = await query<{ cover_key: string }>(
-        `SELECT cover_key FROM videos WHERE cover_key = ANY($1::text[])`,
-        [staleKeys]
+    let continuationToken: string | undefined;
+    let pageCount = 0;
+    do {
+      pageCount++;
+      const page = await withB2Abortable(
+        (signal) => listObjectsPageByPrefix("covers/", 200, continuationToken, signal),
+        `listObjectsPageByPrefix(covers/ p${pageCount})`
       );
-      const referenced = new Set(refRes.rows.map((r) => r.cover_key));
-      for (const orphanKey of staleKeys) {
-        if (referenced.has(orphanKey)) continue;
-        try {
-          await withB2Abortable(
-            (signal) => deleteObject(orphanKey, signal),
-            `deleteObject(orphanCover)`
-          );
-        } catch (err) {
-          if (!isNotFoundError(err)) {
-            console.warn(
-              `[cleanup] Failed to reap orphan cover ${orphanKey}:`,
-              err instanceof Error ? err.message : err
+      const staleKeys = page.items
+        .filter((o) => o.lastModified && o.lastModified.getTime() < cutoffMs)
+        .map((o) => o.key);
+      if (staleKeys.length > 0) {
+        const refRes = await query<{ cover_key: string }>(
+          `SELECT cover_key FROM videos WHERE cover_key = ANY($1::text[])`,
+          [staleKeys]
+        );
+        const referenced = new Set(refRes.rows.map((r) => r.cover_key));
+        for (const orphanKey of staleKeys) {
+          if (referenced.has(orphanKey)) continue;
+          try {
+            await withB2Abortable(
+              (signal) => deleteObject(orphanKey, signal),
+              `deleteObject(orphanCover)`
             );
+          } catch (err) {
+            if (!isNotFoundError(err)) {
+              console.warn(
+                `[cleanup] Failed to reap orphan cover ${orphanKey}:`,
+                err instanceof Error ? err.message : err
+              );
+            }
           }
         }
       }
-    }
+      continuationToken = page.nextContinuationToken;
+    } while (continuationToken && pageCount < 25);
   } catch (err) {
     console.warn("[cleanup] Orphan cover sweep skipped:", err instanceof Error ? err.message : err);
   }
@@ -255,7 +268,7 @@ export async function runR2Cleanup(): Promise<number> {
             (signal) => deleteObject(row.cover_key!, signal),
             `deleteObject(cover ${row.id})`
           );
-          await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [row.id]).catch(
+          await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1 AND cover_key = $2`, [row.id, row.cover_key]).catch(
             (clearErr) => {
               console.warn(`[cleanup] Failed to clear cover_key for ${row.id}:`, clearErr instanceof Error ? clearErr.message : clearErr);
             }
@@ -271,7 +284,7 @@ export async function runR2Cleanup(): Promise<number> {
               }`
             ).catch(() => undefined);
           } else {
-            await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [row.id]).catch(
+            await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1 AND cover_key = $2`, [row.id, row.cover_key]).catch(
               (clearErr) => {
                 console.warn(`[cleanup] Failed to clear missing cover_key for ${row.id}:`, clearErr instanceof Error ? clearErr.message : clearErr);
               }

@@ -258,12 +258,21 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       values: [job.id, lockToken],
       query_timeout: 15_000
     } as unknown as string);
-    // Ensure a late rejection on the underlying query never triggers unhandledRejection
-    void hbQuery
-      .finally(() => {
-        heartbeatInFlight = false;
-      })
-      .catch(() => undefined);
+  // Also handle late heartbeat settlement after Promise.race timeout (no spurious abort or missed lock-lost)
+  void hbQuery
+    .then((res) => {
+      if (lockLost) return;
+      consecutiveHeartbeatFailures = 0;
+      lastHeartbeatOkMs = Date.now();
+      if (res.rowCount === 0) {
+        lockLost = true;
+        lockAbort.abort(new Error("Job lock was lost to another worker."));
+      }
+    })
+    .finally(() => {
+      heartbeatInFlight = false;
+    })
+    .catch(() => undefined);
 
     let hbTimer: NodeJS.Timeout | undefined;
     void Promise.race([

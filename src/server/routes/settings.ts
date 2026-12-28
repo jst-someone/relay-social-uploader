@@ -188,18 +188,24 @@ settingsRouter.post("/restore", async (req, res) => {
   await withTransaction(async (client) => {
     if (payload.settings && typeof payload.settings === "object" && !Array.isArray(payload.settings)) {
       const parsedSettings = patchSchema.safeParse(payload.settings);
-      const safeSettings = parsedSettings.success ? parsedSettings.data : {};
-      const merged = { ...DEFAULT_SETTINGS, ...safeSettings };
-      if (!isValidTimeZone(merged.timezone)) {
-        merged.timezone = DEFAULT_SETTINGS.timezone;
+      if (parsedSettings.success) {
+        const curRes = await client.query<{ value_json: Partial<AppSettingsDTO> }>(
+          `SELECT value_json FROM app_settings WHERE key = 'general' FOR UPDATE`
+        );
+        const merged = { ...DEFAULT_SETTINGS, ...(curRes.rows[0]?.value_json ?? {}), ...parsedSettings.data };
+        if (!isValidTimeZone(merged.timezone)) {
+          merged.timezone = curRes.rows[0]?.value_json?.timezone || DEFAULT_SETTINGS.timezone;
+        }
+        await client.query(
+          `INSERT INTO app_settings (key, value_json, updated_at)
+           VALUES ('general', $1::jsonb, NOW())
+           ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+          [JSON.stringify(merged)]
+        );
+        restored.settings = true;
+      } else {
+        restored.settings = false;
       }
-      await client.query(
-        `INSERT INTO app_settings (key, value_json, updated_at)
-         VALUES ('general', $1::jsonb, NOW())
-         ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
-        [JSON.stringify(merged)]
-      );
-      restored.settings = parsedSettings.success;
     }
     for (const f of payload.folders ?? []) {
       if (!f || typeof f.name !== "string" || !f.name.trim()) continue;
@@ -300,6 +306,9 @@ settingsRouter.post("/restore", async (req, res) => {
   });
 
   const noteParts: string[] = [];
+  if (payload.settings && typeof payload.settings === "object" && !Array.isArray(payload.settings) && !restored.settings) {
+    noteParts.push("Backup settings failed validation and were ignored (your current settings were preserved).");
+  }
   if (restored.automationRules > 0) {
     noteParts.push(`${restored.automationRules} automation rule(s) restored paused — attach connected accounts in Automation to enable them.`);
   }
@@ -333,13 +342,15 @@ settingsRouter.post("/reencrypt-tokens", async (_req, res) => {
         : null;
       const newAccess = encryptToken(accessPlain, config.tokenEncKey, aad);
       const newRefresh = refreshPlain ? encryptToken(refreshPlain, config.tokenEncKey, aad) : null;
-      await query(
+      const upd = await query(
         `UPDATE social_accounts
          SET access_token_enc = $2, refresh_token_enc = $3, updated_at = NOW()
-         WHERE id = $1`,
-        [row.id, newAccess, newRefresh]
+         WHERE id = $1
+           AND access_token_enc = $4
+           AND refresh_token_enc IS NOT DISTINCT FROM $5`,
+        [row.id, newAccess, newRefresh, row.access_token_enc, row.refresh_token_enc]
       );
-      reencrypted++;
+      if (upd.rowCount && upd.rowCount > 0) reencrypted++;
     } catch (err) {
       failed++;
       console.warn(`[settings] Token re-encryption skipped for ${row.id}:`, err instanceof Error ? err.message : err);

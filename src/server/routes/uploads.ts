@@ -105,7 +105,7 @@ uploadsRouter.post("/", async (req, res) => {
   const initialPartCount = Math.min(partCount, 50); // Batch sign first 50 parts (500 MB)
 
   const uploadId = await withRouteB2Timeout(
-    () => createMultipartUpload(storageKey, normalizedMime),
+    (signal) => createMultipartUpload(storageKey, normalizedMime, signal),
     "createMultipartUpload"
   );
   try {
@@ -212,13 +212,13 @@ const completeSchema = z.object({
     .min(1)
 });
 
-async function withUploadVideoLock(videoId: string, fn: () => Promise<void>): Promise<boolean> {
+export async function withUploadVideoLock(videoId: string, fn: () => Promise<void>): Promise<boolean> {
   const client = await getPool().connect();
   let acquired = false;
   let destroyClient = false;
   try {
     const lockRes = await client.query<{ ok: boolean }>(
-      `SELECT pg_try_advisory_lock(hashtext('upload:' || $1)) AS ok`,
+      `SELECT pg_try_advisory_lock(hashtextextended('upload:' || $1, 0)) AS ok`,
       [videoId]
     );
     acquired = Boolean(lockRes.rows[0]?.ok);
@@ -228,7 +228,7 @@ async function withUploadVideoLock(videoId: string, fn: () => Promise<void>): Pr
   } finally {
     if (acquired) {
       try {
-        await client.query(`SELECT pg_advisory_unlock(hashtext('upload:' || $1))`, [videoId]);
+        await client.query(`SELECT pg_advisory_unlock(hashtextextended('upload:' || $1, 0))`, [videoId]);
       } catch {
         destroyClient = true;
       }
@@ -650,12 +650,16 @@ uploadsRouter.post("/:id/cover", async (req, res) => {
     return;
   }
 
-  const rowRes = await query<{ id: string }>(
-    `SELECT id FROM videos WHERE id = $1`,
+  const rowRes = await query<{ id: string; upload_status: string }>(
+    `SELECT id, upload_status FROM videos WHERE id = $1`,
     [id]
   );
   if (rowRes.rowCount === 0) {
     res.status(404).json({ error: "Video not found." });
+    return;
+  }
+  if (["deleting", "deleted", "failed"].includes(rowRes.rows[0].upload_status)) {
+    res.status(409).json({ error: "Cannot attach a cover to a video that is deleting, deleted, or failed." });
     return;
   }
 
@@ -691,12 +695,16 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
     return;
   }
 
-  const rowRes = await query<{ cover_key: string | null }>(
-    `SELECT cover_key FROM videos WHERE id = $1`,
+  const rowRes = await query<{ cover_key: string | null; upload_status: string }>(
+    `SELECT cover_key, upload_status FROM videos WHERE id = $1`,
     [id]
   );
   if (rowRes.rowCount === 0) {
     res.status(404).json({ error: "Video not found." });
+    return;
+  }
+  if (["deleting", "deleted", "failed"].includes(rowRes.rows[0].upload_status)) {
+    res.status(409).json({ error: "Cannot confirm a cover on a video that is deleting, deleted, or failed." });
     return;
   }
   const currentKey = rowRes.rows[0].cover_key;
@@ -715,7 +723,7 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
 
   if (meta.sizeBytes <= 0 || meta.sizeBytes > MAX_COVER_BYTES) {
     if (meta.sizeBytes > MAX_COVER_BYTES && newKey !== currentKey) {
-      await deleteObject(newKey).catch(() => undefined);
+      await withRouteB2Timeout((signal) => deleteObject(newKey, signal), "deleteObject(oversizedCover)").catch(() => undefined);
     }
     res.status(400).json({ error: "Uploaded cover image is empty or exceeds 10 MB." });
     return;
@@ -725,7 +733,9 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
   const keyExt = newKey.split(".").pop()?.toLowerCase() ?? "";
   const expectedMimeForExt = EXT_TO_MIME[keyExt];
   if (!ct || !ALLOWED_COVER_TYPES.has(ct) || ct !== tokCheck.contentType || ct !== expectedMimeForExt) {
-    if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
+    if (newKey !== currentKey) {
+      await withRouteB2Timeout((signal) => deleteObject(newKey, signal), "deleteObject(badCoverType)").catch(() => undefined);
+    }
     res.status(400).json({
       error: `Cover Content-Type "${ct || "empty"}" does not match issued key extension (.${keyExt}).`
     });
@@ -751,7 +761,9 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
     }, "cover magic-byte read");
     const detected = detectImageMimeFromMagic(header);
     if (!detected || detected !== ct) {
-      if (newKey !== currentKey) await deleteObject(newKey).catch(() => undefined);
+      if (newKey !== currentKey) {
+        await withRouteB2Timeout((signal) => deleteObject(newKey, signal), "deleteObject(badCoverMagic)").catch(() => undefined);
+      }
       res.status(400).json({
         error: detected
           ? `Cover image bytes (${detected}) do not match Content-Type (${ct}).`
@@ -768,38 +780,56 @@ uploadsRouter.post("/:id/cover/confirm", async (req, res) => {
     return;
   }
 
-  // Serialize concurrent cover confirms so the loser is always cleaned up instead of orphaned
+  // Serialize concurrent cover confirms & reject status transitions inside FOR UPDATE transaction
   const { withTransaction } = await import("../db.js");
   const prevKey = await withTransaction(async (client) => {
-    const locked = await client.query<{ cover_key: string | null }>(
-      `SELECT cover_key FROM videos WHERE id = $1 FOR UPDATE`,
+    const locked = await client.query<{ cover_key: string | null; upload_status: string }>(
+      `SELECT cover_key, upload_status FROM videos WHERE id = $1 FOR UPDATE`,
       [id]
     );
-    const old = locked.rows[0]?.cover_key ?? null;
+    if (locked.rowCount === 0) {
+      throw Object.assign(new Error("Video not found."), { httpStatus: 404 });
+    }
+    if (["deleting", "deleted", "failed"].includes(locked.rows[0].upload_status)) {
+      throw Object.assign(new Error("Video changed state while confirming cover."), { httpStatus: 409 });
+    }
+    const old = locked.rows[0].cover_key ?? null;
     await client.query(`UPDATE videos SET cover_key = $2, updated_at = NOW() WHERE id = $1`, [id, newKey]);
     return old;
+  }).catch((err: { httpStatus?: number; message?: string }) => {
+    if (err?.httpStatus) {
+      res.status(err.httpStatus).json({ error: err.message || "Conflict." });
+      return Symbol("handled");
+    }
+    throw err;
   });
+  if (typeof prevKey === "symbol") return;
 
   if (prevKey && prevKey !== newKey && isR2Configured()) {
-    await deleteObject(prevKey).catch(() => undefined);
+    await withRouteB2Timeout((signal) => deleteObject(prevKey, signal), "deleteObject(prevCover)").catch(() => undefined);
   }
   res.json({ ok: true, coverKey: newKey, sizeBytes: meta.sizeBytes });
 });
 
 uploadsRouter.delete("/:id/cover", async (req, res) => {
   const id = String(req.params.id);
-  const rowRes = await query<{ cover_key: string | null }>(
-    `SELECT cover_key FROM videos WHERE id = $1`,
-    [id]
-  );
-  if (rowRes.rowCount === 0) {
+  const { withTransaction } = await import("../db.js");
+  const cleared = await withTransaction(async (client) => {
+    const locked = await client.query<{ cover_key: string | null }>(
+      `SELECT cover_key FROM videos WHERE id = $1 FOR UPDATE`,
+      [id]
+    );
+    if (locked.rowCount === 0) return { found: false as const, coverKey: null };
+    const key = locked.rows[0].cover_key;
+    await client.query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [id]);
+    return { found: true as const, coverKey: key };
+  });
+  if (!cleared.found) {
     res.status(404).json({ error: "Video not found." });
     return;
   }
-  const coverKey = rowRes.rows[0].cover_key;
-  if (coverKey && isR2Configured()) {
-    await deleteObject(coverKey).catch(() => undefined);
+  if (cleared.coverKey && isR2Configured()) {
+    await withRouteB2Timeout((signal) => deleteObject(cleared.coverKey!, signal), "deleteObject(clearCover)").catch(() => undefined);
   }
-  await query(`UPDATE videos SET cover_key = NULL, updated_at = NOW() WHERE id = $1`, [id]);
   res.json({ ok: true });
 });

@@ -40,9 +40,15 @@ async function checkDbHealthy(): Promise<boolean> {
     }
   })();
 
-  // Keep inFlightCheck active until the underlying query actually settles (prevents pool pile-up on hung DB)
+  // Keep inFlightCheck active until the underlying query settles (or 3x timeout safety reset
+  // so a permanently stalled pool wait cannot freeze /healthz as false forever).
+  const safetyTimer = setTimeout(() => {
+    inFlightCheck = null;
+  }, HEALTH_QUERY_TIMEOUT_MS * 3);
+  safetyTimer.unref?.();
   void dbPromise
     .finally(() => {
+      clearTimeout(safetyTimer);
       inFlightCheck = null;
     })
     .catch(() => undefined);

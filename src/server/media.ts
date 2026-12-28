@@ -132,6 +132,14 @@ export async function probeVideoUrl(
     [width, height] = [height, width];
   }
 
+  const formatName = (parsed.format?.format_name ?? "").toLowerCase();
+  const isKnownVideoContainer =
+    !formatName ||
+    /(mov|mp4|m4a|3gp|3g2|mj2|matroska|webm|mpeg|avi|flv|asf|ogg)/.test(formatName);
+  if (!isKnownVideoContainer) {
+    throw new Error(`Unsupported or non-video container format "${formatName}".`);
+  }
+
   return {
     durationSec: durationSec && Number.isFinite(durationSec) ? durationSec : null,
     width,

@@ -59,14 +59,16 @@ export const getR2Client = getB2Client;
 
 export async function createMultipartUpload(
   key: string,
-  contentType: string
+  contentType: string,
+  abortSignal?: AbortSignal
 ): Promise<string> {
   const res = await getB2Client().send(
     new CreateMultipartUploadCommand({
       Bucket: config.b2.bucket,
       Key: key,
       ContentType: contentType
-    })
+    }),
+    abortSignal ? { abortSignal } : undefined
   );
   if (!res.UploadId) {
     throw new Error("Backblaze B2 did not return an UploadId.");
@@ -255,19 +257,36 @@ export async function listObjectsByPrefix(
   maxKeys = 200,
   abortSignal?: AbortSignal
 ): Promise<Array<{ key: string; lastModified: Date | null }>> {
+  const page = await listObjectsPageByPrefix(prefix, maxKeys, undefined, abortSignal);
+  return page.items;
+}
+
+export async function listObjectsPageByPrefix(
+  prefix: string,
+  maxKeys = 200,
+  continuationToken?: string,
+  abortSignal?: AbortSignal
+): Promise<{
+  items: Array<{ key: string; lastModified: Date | null }>;
+  nextContinuationToken: string | undefined;
+}> {
   const res = await getB2Client().send(
     new ListObjectsV2Command({
       Bucket: config.b2.bucket,
       Prefix: prefix,
-      MaxKeys: maxKeys
+      MaxKeys: maxKeys,
+      ...(continuationToken ? { ContinuationToken: continuationToken } : {})
     }),
     abortSignal ? { abortSignal } : undefined
   );
-  const out: Array<{ key: string; lastModified: Date | null }> = [];
+  const items: Array<{ key: string; lastModified: Date | null }> = [];
   for (const obj of res.Contents ?? []) {
     if (obj.Key) {
-      out.push({ key: obj.Key, lastModified: obj.LastModified ?? null });
+      items.push({ key: obj.Key, lastModified: obj.LastModified ?? null });
     }
   }
-  return out;
+  return {
+    items,
+    nextContinuationToken: res.IsTruncated ? res.NextContinuationToken : undefined
+  };
 }

@@ -508,7 +508,7 @@ export function CalendarPage({
                 </div>
                 <h3 className="mt-1 text-base font-semibold text-ink break-words">{selected.videoTitle}</h3>
               </div>
-              <button type="button" onClick={() => setSelected(null)} className="studio-btn-ghost p-2 shrink-0" aria-label="Close">
+              <button type="button" disabled={actionBusy} onClick={() => setSelected(null)} className="studio-btn-ghost p-2 shrink-0" aria-label="Close">
                 <X className="h-4 w-4" />
               </button>
             </div>
@@ -518,11 +518,12 @@ export function CalendarPage({
                 <label className="studio-label">Reschedule ({localTz})</label>
                 <input
                   type="datetime-local"
+                  disabled={actionBusy}
                   value={rescheduleVal}
                   onChange={(e) => setRescheduleVal(e.target.value)}
                   className="studio-input font-mono text-xs"
                 />
-                <button type="button" onClick={handleReschedule} className="studio-btn-secondary w-full text-xs">
+                <button type="button" disabled={actionBusy} onClick={handleReschedule} className="studio-btn-secondary w-full text-xs">
                   Save new time
                 </button>
               </div>
@@ -532,6 +533,7 @@ export function CalendarPage({
               {(selected.status === "scheduled" || selected.status === "paused") && (
                 <button
                   type="button"
+                  disabled={actionBusy}
                   onClick={() => handleAction(() => api.publishNow(selected.id), "Moved to immediate publish queue.")}
                   className="studio-btn-primary text-xs flex-1 sm:flex-initial"
                 >
@@ -542,6 +544,7 @@ export function CalendarPage({
               {(selected.status === "scheduled" || selected.status === "queued") && (
                 <button
                   type="button"
+                  disabled={actionBusy}
                   onClick={() => handleAction(() => api.pausePost(selected.id), "Post paused.")}
                   className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
                 >
@@ -552,6 +555,7 @@ export function CalendarPage({
               {selected.status === "paused" && (
                 <button
                   type="button"
+                  disabled={actionBusy}
                   onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
                   className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
                 >
