@@ -54,6 +54,7 @@ import {
 } from "../../shared/validation";
 import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
 import { api, ApiError, computeFileSha256, uploadChunkWithProgress } from "../api";
+import { RollingSpeedTracker, uploadPartsInParallel } from "../uploadPool";
 import { AiAssistantModal } from "../components/AiAssistantDrawer";
 import { CoverPicker } from "../components/CoverPicker";
 import { PlatformIcon } from "../components/Icons";
@@ -722,7 +723,6 @@ export function ComposePage({
       });
       initializedVideoId = init.videoId;
       const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
-      const completedParts: Array<{ partNumber: number; etag: string }> = [];
 
       setUpload((prev) => ({
         ...prev,
@@ -730,58 +730,94 @@ export function ComposePage({
         partTotal: init.partCount
       }));
 
-      const startedAt = Date.now();
-      let committedBytes = 0;
-
-      for (let partNumber = 1; partNumber <= init.partCount; partNumber++) {
-        if (controller.signal.aborted) throw new DOMException("Aborted", "AbortError");
-        if (!urlMap.has(partNumber)) {
+      const speedTracker = new RollingSpeedTracker(3_000);
+      let signingChain: Promise<void> = Promise.resolve();
+      const ensurePartUrl = async (partNumber: number): Promise<string> => {
+        const existing = urlMap.get(partNumber);
+        if (existing) return existing;
+        let resolvedUrl = "";
+        const next = signingChain.then(async () => {
+          const cached = urlMap.get(partNumber);
+          if (cached) {
+            resolvedUrl = cached;
+            return;
+          }
           const nextNums = Array.from(
             { length: Math.min(50, init.partCount - partNumber + 1) },
             (_, idx) => partNumber + idx
-          );
+          ).filter((n) => !urlMap.has(n));
           const more = await api.signMoreParts(init.videoId, nextNums);
           for (const p of more.parts) urlMap.set(p.partNumber, p.url);
-        }
+          resolvedUrl = urlMap.get(partNumber) ?? "";
+        });
+        signingChain = next.catch(() => {});
+        await next;
+        if (!resolvedUrl) throw new Error(`Could not sign upload URL for part ${partNumber}.`);
+        return resolvedUrl;
+      };
 
-        const start = (partNumber - 1) * init.partSize;
-        const end = Math.min(start + init.partSize, file.size);
-        const chunk = file.slice(start, end);
-        const etag = await uploadChunkWithProgress(
-          urlMap.get(partNumber)!,
-          chunk,
-          (loaded) => {
-            const totalLoaded = committedBytes + loaded;
-            const elapsedSec = Math.max(0.2, (Date.now() - startedAt) / 1000);
+      const stallTimer = window.setInterval(() => {
+        if (controller.signal.aborted || probeGenRef.current !== activeGen) return;
+        const currentSpeed = speedTracker.getSpeedBps(Date.now());
+        setUpload((prev) =>
+          prev.phase === "uploading" && prev.speedBps !== currentSpeed
+            ? { ...prev, speedBps: currentSpeed }
+            : prev
+        );
+      }, 1000);
+
+      let completedParts: Array<{ partNumber: number; etag: string }>;
+      try {
+        completedParts = await uploadPartsInParallel({
+          partCount: init.partCount,
+          concurrency: 3,
+          signal: controller.signal,
+          speedTracker,
+          getPartByteLength: (partNumber) => {
+            const start = (partNumber - 1) * init.partSize;
+            const end = Math.min(start + init.partSize, file.size);
+            return Math.max(0, end - start);
+          },
+          uploadPart: async (partNumber, partSignal, onPartProgress) => {
+            const partUrl = await ensurePartUrl(partNumber);
+            const start = (partNumber - 1) * init.partSize;
+            const end = Math.min(start + init.partSize, file.size);
+            const chunk = file.slice(start, end);
+            return uploadChunkWithProgress(
+              partUrl,
+              chunk,
+              onPartProgress,
+              partSignal,
+              {
+                refreshUrl: async () => {
+                  const refreshed = await api.signMoreParts(init.videoId, [partNumber]);
+                  const nextUrl = refreshed.parts[0]?.url;
+                  if (!nextUrl) throw new Error("Could not refresh upload URL.");
+                  urlMap.set(partNumber, nextUrl);
+                  return nextUrl;
+                },
+                onRetry: (attempt, maxAttempts, reason) => {
+                  notify(`Part ${partNumber}: ${reason} Retrying (${attempt}/${maxAttempts})...`, "info");
+                }
+              }
+            );
+          },
+          onProgress: ({ loadedBytes, completedCount, partCount, speedBps }) => {
+            if (controller.signal.aborted || probeGenRef.current !== activeGen) return;
             setUpload((prev) => ({
               ...prev,
-              uploadedBytes: totalLoaded,
-              partCurrent: partNumber,
-              speedBps: totalLoaded / elapsedSec
+              uploadedBytes: loadedBytes,
+              partCurrent: Math.min(partCount, completedCount + 1),
+              speedBps
             }));
-          },
-          controller.signal,
-          {
-            refreshUrl: async () => {
-              const refreshed = await api.signMoreParts(init.videoId, [partNumber]);
-              const nextUrl = refreshed.parts[0]?.url;
-              if (!nextUrl) throw new Error("Could not refresh upload URL.");
-              urlMap.set(partNumber, nextUrl);
-              return nextUrl;
-            },
-            onRetry: (attempt, maxAttempts, reason) => {
-              notify(`Part ${partNumber}: ${reason} Retrying (${attempt}/${maxAttempts})...`, "info");
-            }
           }
-        );
+        });
+      } finally {
+        window.clearInterval(stallTimer);
+      }
 
-        committedBytes += end - start;
-        completedParts.push({ partNumber, etag });
-        setUpload((prev) => ({
-          ...prev,
-          uploadedBytes: committedBytes,
-          partCurrent: partNumber
-        }));
+      if (controller.signal.aborted || probeGenRef.current !== activeGen) {
+        throw new DOMException("Aborted", "AbortError");
       }
 
       setUpload((prev) => ({ ...prev, phase: "probing" }));
@@ -1421,7 +1457,7 @@ export function ComposePage({
                       <p className="font-mono text-[11px] text-ink-muted">
                         {formatBytes(upload.sizeBytes)}
                         {upload.phase === "uploading" && ` · Part ${upload.partCurrent}/${upload.partTotal}`}
-                        {upload.phase === "uploading" && upload.speedBps > 0 && ` · ${formatBytes(upload.speedBps)}/s`}
+                        {upload.phase === "uploading" && ` · ${upload.speedBps > 0 ? `${formatBytes(upload.speedBps)}/s` : "—"}`}
                         {upload.phase === "uploading" && etaSec !== null && ` · ETA ${etaSec}s`}
                         {upload.phase === "probing" && " · Inspecting video metadata..."}
                         {upload.phase === "ready" && " · Stored privately in B2"}

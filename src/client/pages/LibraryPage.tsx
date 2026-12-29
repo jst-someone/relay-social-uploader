@@ -10,7 +10,11 @@ import {
   HardDrive,
   Film,
   ArrowUpRight,
-  CopyCheck
+  CopyCheck,
+  Download,
+  Pencil,
+  Check,
+  X
 } from "lucide-react";
 import type { FolderDTO, Platform, PlatformPostDTO, VideoDTO } from "../../shared/types";
 import {
@@ -20,6 +24,7 @@ import {
   formatDuration
 } from "../../shared/validation";
 import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
+import { RollingSpeedTracker, uploadPartsInParallel } from "../uploadPool";
 import { PlatformIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
@@ -91,8 +96,12 @@ export function LibraryPage({
   const [statusFilter, setStatusFilter] = useState<"all" | "unpublished" | "published">("all");
   const [search, setSearch] = useState("");
   const [newFolderName, setNewFolderName] = useState("");
-  const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string }>>([]);
+  const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string; speedBps?: number }>>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
+  const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [editingVideoId, setEditingVideoId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
+  const [savingTitleId, setSavingTitleId] = useState<string | null>(null);
   const [loading, setLoading] = useState(true);
 
   const loadSeqRef = useRef(0);
@@ -141,6 +150,45 @@ export function LibraryPage({
       await load();
     } finally {
       setDeletingId(null);
+    }
+  };
+
+  const handleDownloadVideo = async (video: VideoDTO) => {
+    setDownloadingId(video.id);
+    try {
+      const res = await api.getVideoDownloadUrl(video.id);
+      const a = document.createElement("a");
+      a.href = res.url;
+      a.download = res.filename;
+      a.rel = "noopener noreferrer";
+      document.body.appendChild(a);
+      a.click();
+      document.body.removeChild(a);
+      notify(`Starting download for "${res.filename}".`, "info");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to start download.", "error");
+    } finally {
+      setDownloadingId(null);
+    }
+  };
+
+  const handleSaveRename = async (video: VideoDTO) => {
+    const nextTitle = editingTitle.trim();
+    if (!nextTitle) {
+      notify("Video name cannot be empty.", "error");
+      return;
+    }
+    setSavingTitleId(video.id);
+    try {
+      await api.updateLibraryVideo(video.id, { title: nextTitle });
+      setVideos((prev) => prev.map((item) => (item.id === video.id ? { ...item, title: nextTitle } : item)));
+      setEditingVideoId(null);
+      setEditingTitle("");
+      notify("Video renamed.", "success");
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to rename video.", "error");
+    } finally {
+      setSavingTitleId(null);
     }
   };
 
@@ -215,46 +263,90 @@ export function LibraryPage({
         });
         initializedVideoId = init.videoId;
         const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
-        const parts: Array<{ partNumber: number; etag: string }> = [];
-        let committed = 0;
-
-        for (let pNum = 1; pNum <= init.partCount; pNum++) {
-          if (!urlMap.has(pNum)) {
-            const batch = Array.from({ length: Math.min(50, init.partCount - pNum + 1) }, (_, k) => pNum + k);
+        const speedTracker = new RollingSpeedTracker(3_000);
+        let signingChain: Promise<void> = Promise.resolve();
+        const ensurePartUrl = async (pNum: number): Promise<string> => {
+          const existing = urlMap.get(pNum);
+          if (existing) return existing;
+          let resolvedUrl = "";
+          const next = signingChain.then(async () => {
+            const cached = urlMap.get(pNum);
+            if (cached) {
+              resolvedUrl = cached;
+              return;
+            }
+            const batch = Array.from(
+              { length: Math.min(50, init.partCount - pNum + 1) },
+              (_, k) => pNum + k
+            ).filter((n) => !urlMap.has(n));
             const more = await api.signMoreParts(init.videoId, batch);
             for (const item of more.parts) urlMap.set(item.partNumber, item.url);
-          }
-          const start = (pNum - 1) * init.partSize;
-          const end = Math.min(start + init.partSize, file.size);
-          const etag = await uploadChunkWithProgress(
-            urlMap.get(pNum)!,
-            file.slice(start, end),
-            (loaded) => {
-              const pct = Math.min(100, Math.round(((committed + loaded) / file.size) * 100));
-              setBulkQueue((prev) =>
-                prev.map((it, idx) => (idx === i ? { ...it, pct, status: "Uploading" } : it))
+            resolvedUrl = urlMap.get(pNum) ?? "";
+          });
+          signingChain = next.catch(() => {});
+          await next;
+          if (!resolvedUrl) throw new Error(`Could not sign upload URL for part ${pNum}.`);
+          return resolvedUrl;
+        };
+
+        const stallTimer = window.setInterval(() => {
+          const currentSpeed = speedTracker.getSpeedBps(Date.now());
+          setBulkQueue((prev) =>
+            prev.map((it, idx) =>
+              idx === i && it.status.startsWith("Uploading") && it.speedBps !== currentSpeed
+                ? { ...it, speedBps: currentSpeed }
+                : it
+            )
+          );
+        }, 1000);
+
+        let parts: Array<{ partNumber: number; etag: string }>;
+        try {
+          parts = await uploadPartsInParallel({
+            partCount: init.partCount,
+            concurrency: 3,
+            speedTracker,
+            getPartByteLength: (pNum) => {
+              const start = (pNum - 1) * init.partSize;
+              const end = Math.min(start + init.partSize, file.size);
+              return Math.max(0, end - start);
+            },
+            uploadPart: async (pNum, partSignal, onPartProgress) => {
+              const partUrl = await ensurePartUrl(pNum);
+              const start = (pNum - 1) * init.partSize;
+              const end = Math.min(start + init.partSize, file.size);
+              return uploadChunkWithProgress(
+                partUrl,
+                file.slice(start, end),
+                onPartProgress,
+                partSignal,
+                {
+                  refreshUrl: async () => {
+                    const refreshed = await api.signMoreParts(init.videoId, [pNum]);
+                    const nextUrl = refreshed.parts[0]?.url;
+                    if (!nextUrl) throw new Error("Could not refresh upload URL.");
+                    urlMap.set(pNum, nextUrl);
+                    return nextUrl;
+                  },
+                  onRetry: (attempt, maxAttempts) => {
+                    setBulkQueue((prev) =>
+                      prev.map((it, idx) =>
+                        idx === i ? { ...it, status: `Retrying ${attempt}/${maxAttempts}` } : it
+                      )
+                    );
+                  }
+                }
               );
             },
-            undefined,
-            {
-              refreshUrl: async () => {
-                const refreshed = await api.signMoreParts(init.videoId, [pNum]);
-                const nextUrl = refreshed.parts[0]?.url;
-                if (!nextUrl) throw new Error("Could not refresh upload URL.");
-                urlMap.set(pNum, nextUrl);
-                return nextUrl;
-              },
-              onRetry: (attempt, maxAttempts) => {
-                setBulkQueue((prev) =>
-                  prev.map((it, idx) =>
-                    idx === i ? { ...it, status: `Retrying ${attempt}/${maxAttempts}` } : it
-                  )
-                );
-              }
+            onProgress: ({ loadedBytes, speedBps }) => {
+              const pct = Math.min(100, Math.round((loadedBytes / file.size) * 100));
+              setBulkQueue((prev) =>
+                prev.map((it, idx) => (idx === i ? { ...it, pct, status: "Uploading", speedBps } : it))
+              );
             }
-          );
-          committed += end - start;
-          parts.push({ partNumber: pNum, etag });
+          });
+        } finally {
+          window.clearInterval(stallTimer);
         }
 
         // Never auto-abort after completeUpload has been sent; retry idempotently & poll (#7)
@@ -424,10 +516,14 @@ export function LibraryPage({
           {bulkQueue.map((item, idx) => (
             <div key={idx} className="flex items-center gap-3 text-xs">
               <span className="truncate flex-1 text-ink">{item.name}</span>
-              <div className="w-32 h-1.5 rounded-full bg-surface-muted overflow-hidden">
+              <div className="w-28 h-1.5 rounded-full bg-surface-muted overflow-hidden">
                 <div className="h-full bg-accent" style={{ width: `${item.pct}%` }} />
               </div>
-              <span className="font-mono text-[11px] text-ink-muted w-20 text-right">{item.status}</span>
+              <span className="font-mono text-[11px] text-ink-muted shrink-0">
+                {item.status === "Uploading"
+                  ? `${item.pct}% · ${item.speedBps && item.speedBps > 0 ? `${formatBytes(item.speedBps)}/s` : "—"}`
+                  : item.status}
+              </span>
             </div>
           ))}
         </div>
@@ -568,9 +664,71 @@ export function LibraryPage({
                         </span>
                       </div>
                       <div className="min-w-0 flex-1 space-y-1">
-                        <p className="truncate text-xs font-semibold text-ink">
-                          {v.title || v.originalFilename}
-                        </p>
+                        {editingVideoId === v.id ? (
+                          <div className="flex items-center gap-1 min-w-0">
+                            <input
+                              type="text"
+                              value={editingTitle}
+                              autoFocus
+                              maxLength={255}
+                              disabled={savingTitleId === v.id}
+                              onChange={(e) => setEditingTitle(e.target.value)}
+                              onKeyDown={(e) => {
+                                if (e.key === "Enter") {
+                                  e.preventDefault();
+                                  void handleSaveRename(v);
+                                } else if (e.key === "Escape") {
+                                  e.preventDefault();
+                                  setEditingVideoId(null);
+                                  setEditingTitle("");
+                                }
+                              }}
+                              aria-label="New video name"
+                              className="studio-input py-0.5 px-1.5 text-xs flex-1 min-w-0"
+                            />
+                            <button
+                              type="button"
+                              disabled={savingTitleId === v.id}
+                              onClick={() => void handleSaveRename(v)}
+                              className="studio-btn-ghost p-1 text-emerald-500 hover:bg-emerald-500/10 shrink-0 disabled:opacity-50"
+                              aria-label="Save video name"
+                              title="Save name"
+                            >
+                              <Check className="h-3.5 w-3.5" />
+                            </button>
+                            <button
+                              type="button"
+                              disabled={savingTitleId === v.id}
+                              onClick={() => {
+                                setEditingVideoId(null);
+                                setEditingTitle("");
+                              }}
+                              className="studio-btn-ghost p-1 shrink-0 disabled:opacity-50"
+                              aria-label="Cancel rename"
+                              title="Cancel"
+                            >
+                              <X className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        ) : (
+                          <div className="flex items-center gap-1 min-w-0">
+                            <p className="truncate text-xs font-semibold text-ink flex-1 min-w-0">
+                              {v.title || v.originalFilename}
+                            </p>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setEditingVideoId(v.id);
+                                setEditingTitle(v.title || v.originalFilename);
+                              }}
+                              className="studio-btn-ghost p-1 shrink-0 text-ink-muted hover:text-ink"
+                              aria-label={`Rename ${v.title || v.originalFilename}`}
+                              title="Rename video"
+                            >
+                              <Pencil className="h-3 w-3" />
+                            </button>
+                          </div>
+                        )}
                         <p className="font-mono text-[10px] text-ink-muted truncate">
                           {formatBytes(v.sizeBytes)}
                           {v.width && v.height ? ` · ${v.width}×${v.height}` : ""}
@@ -741,6 +899,20 @@ export function LibraryPage({
                           Restore
                         </button>
                       )}
+                      <button
+                        type="button"
+                        disabled={
+                          downloadingId === v.id ||
+                          v.uploadStatus === "uploading" ||
+                          v.uploadStatus === "deleted"
+                        }
+                        onClick={() => void handleDownloadVideo(v)}
+                        className="studio-btn-ghost p-1.5 text-ink-secondary hover:text-ink disabled:opacity-50"
+                        aria-label={`Download ${v.title || v.originalFilename}`}
+                        title="Download video"
+                      >
+                        <Download className="h-3.5 w-3.5" />
+                      </button>
                       <button
                         type="button"
                         disabled={deletingId === v.id}

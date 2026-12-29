@@ -189,6 +189,8 @@ export const api = {
     request<{ ok: boolean; b2Deleted?: boolean }>(`/api/videos/${videoId}`, { method: "DELETE" }),
   restoreVideo: (videoId: string) =>
     request<{ ok: boolean; uploadStatus: string }>(`/api/videos/${videoId}/restore`, { method: "POST" }),
+  getVideoDownloadUrl: (videoId: string) =>
+    request<{ url: string; filename: string }>(`/api/library/videos/${videoId}/download`),
 
   retryPost: (postId: string, fresh = false) =>
     request<{ ok: boolean }>(`/api/posts/${postId}/retry`, {

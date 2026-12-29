@@ -200,3 +200,46 @@ libraryRouter.patch("/videos/:id", async (req, res) => {
   }
   res.json({ ok: true });
 });
+
+// Presigned download URL for any non-deleted video in Library (uses renamed title + original extension)
+libraryRouter.get("/videos/:id/download", async (req, res) => {
+  const id = String(req.params.id);
+  const { getPresignedGetUrl, isR2Configured } = await import("../storage.js");
+  if (!isR2Configured()) {
+    res.status(503).json({ error: "Backblaze B2 is not configured." });
+    return;
+  }
+  const rowRes = await query<{
+    storage_key: string;
+    title: string | null;
+    original_filename: string;
+    r2_deleted_at: Date | null;
+    upload_status: string;
+  }>(
+    `SELECT storage_key, title, original_filename, r2_deleted_at, upload_status
+     FROM videos WHERE id = $1`,
+    [id]
+  );
+  if (rowRes.rowCount === 0) {
+    res.status(404).json({ error: "Video not found." });
+    return;
+  }
+  const row = rowRes.rows[0];
+  if (row.r2_deleted_at || row.upload_status === "deleted") {
+    res.status(410).json({ error: "Video file has already been deleted from Backblaze B2." });
+    return;
+  }
+  if (row.upload_status === "uploading") {
+    res.status(409).json({ error: "Video upload is still in progress." });
+    return;
+  }
+  const extMatch = row.original_filename.match(/(\.[a-zA-Z0-9]{1,8})$/);
+  const ext = extMatch ? extMatch[1] : ".mp4";
+  const baseName = (row.title || row.original_filename.replace(/\.[^.]+$/, "") || "video")
+    .replace(/[\\/:*?"<>|\r\n]+/g, "_")
+    .trim()
+    .slice(0, 120);
+  const filename = baseName.toLowerCase().endsWith(ext.toLowerCase()) ? baseName : `${baseName}${ext}`;
+  const url = await getPresignedGetUrl(row.storage_key, 3600, filename);
+  res.json({ url, filename });
+});
