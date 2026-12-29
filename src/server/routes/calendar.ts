@@ -99,6 +99,94 @@ calendarRouter.get("/", async (req, res) => {
   res.json({ posts, hasMore });
 });
 
+// GET /api/calendar/drafts  (all saved/paused drafts regardless of date window)
+calendarRouter.get("/drafts", async (_req, res) => {
+  const result = await query<{
+    id: string;
+    video_id: string;
+    social_account_id: string;
+    account_name: string;
+    account_username: string | null;
+    platform: Platform;
+    metadata_json: Record<string, unknown>;
+    status: CalendarPostDTO["status"];
+    upload_session_url: string | null;
+    upload_offset: string | number;
+    container_id: string | null;
+    remote_id: string | null;
+    published_url: string | null;
+    actual_privacy: string | null;
+    actual_processing_status: string | null;
+    ai_label_verified: boolean | null;
+    error_code: string | null;
+    error_message: string | null;
+    attempts: number;
+    next_attempt_at: Date | null;
+    scheduled_for: Date | null;
+    published_at: Date | null;
+    created_at: Date;
+    updated_at: Date;
+    video_title: string;
+  }>(
+    `SELECT pp.*, sa.name AS account_name, sa.username AS account_username, COALESCE(v.title, v.original_filename) AS video_title
+     FROM platform_posts pp
+     JOIN videos v ON v.id = pp.video_id
+     JOIN social_accounts sa ON sa.id = pp.social_account_id
+     WHERE pp.status = 'paused'
+     ORDER BY pp.updated_at DESC
+     LIMIT 200`
+  );
+
+  const drafts: CalendarPostDTO[] = result.rows.map((r) => ({
+    id: r.id,
+    videoId: r.video_id,
+    socialAccountId: r.social_account_id,
+    accountName: r.account_name,
+    accountUsername: r.account_username ?? null,
+    platform: r.platform,
+    metadata: r.metadata_json,
+    status: r.status,
+    uploadOffset: Number(r.upload_offset ?? 0),
+    hasUploadSession: Boolean(r.upload_session_url),
+    containerId: r.container_id,
+    remoteId: r.remote_id,
+    publishedUrl: r.published_url,
+    actualPrivacy: r.actual_privacy,
+    actualProcessingStatus: r.actual_processing_status,
+    aiLabelVerified: r.ai_label_verified,
+    errorCode: r.error_code,
+    errorMessage: r.error_message,
+    attempts: r.attempts,
+    nextAttemptAt: r.next_attempt_at ? r.next_attempt_at.toISOString() : null,
+    scheduledFor: r.scheduled_for ? r.scheduled_for.toISOString() : null,
+    publishedAt: r.published_at ? r.published_at.toISOString() : null,
+    createdAt: r.created_at.toISOString(),
+    updatedAt: r.updated_at.toISOString(),
+    videoTitle: r.video_title,
+    coverUrl: null
+  }));
+
+  res.json({ drafts });
+});
+
+// DELETE /api/calendar/posts/:id  (delete a saved/paused draft safely)
+calendarRouter.delete("/posts/:id", async (req, res) => {
+  const id = String(req.params.id);
+  const del = await query(
+    `DELETE FROM platform_posts
+     WHERE id = $1
+       AND status = 'paused'
+       AND (locked_at IS NULL OR locked_at < NOW() - ($2::text || ' minutes')::interval)
+     RETURNING id`,
+    [id, String(STALE_LOCK_MINUTES)]
+  );
+  if (del.rowCount === 0) {
+    res.status(409).json({ error: "Only paused/draft posts that are not uploading can be deleted here." });
+    return;
+  }
+  res.json({ ok: true });
+});
+
 // PATCH /api/calendar/posts/:id  (reschedule, edit metadata)
 const patchPostSchema = z.object({
   scheduledFor: z.string().datetime().nullable().optional(),

@@ -3,6 +3,7 @@ import {
   ChevronLeft,
   ChevronRight,
   Clock,
+  FileEdit,
   Pause,
   Play,
   Plus,
@@ -73,13 +74,17 @@ export function CalendarPage({
   const [view, setView] = useState<ViewMode>("week");
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()));
   const [posts, setPosts] = useState<CalendarPostDTO[]>([]);
+  const [drafts, setDrafts] = useState<CalendarPostDTO[]>([]);
   const [slots, setSlots] = useState<ScheduleSlotDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [showSlots, setShowSlots] = useState(false);
+  const [showDrafts, setShowDrafts] = useState(false);
 
   // Selected post drawer for edit/reschedule
   const [selected, setSelected] = useState<CalendarPostDTO | null>(null);
   const [rescheduleVal, setRescheduleVal] = useState("");
+  const [editTitle, setEditTitle] = useState("");
+  const [editCaption, setEditCaption] = useState("");
 
   // New slot form
   const [slotLabel, setSlotLabel] = useState("");
@@ -100,13 +105,15 @@ export function CalendarPage({
       const to = new Date(anchor.getFullYear(), anchor.getMonth() + 1, 0);
       to.setDate(to.getDate() + 8);
       const windowKey = `${from.toISOString().slice(0, 10)}_${to.toISOString().slice(0, 10)}`;
-      const [calRes, slotRes] = await Promise.all([
+      const [calRes, slotRes, draftRes] = await Promise.all([
         api.listCalendarPosts(from.toISOString(), to.toISOString()),
-        api.listSlots()
+        api.listSlots(),
+        api.listDrafts().catch(() => ({ drafts: [] as CalendarPostDTO[] }))
       ]);
       if (loadSeqRef.current !== seq) return;
       setPosts(calRes.posts);
       setSlots(slotRes.slots);
+      setDrafts(draftRes.drafts);
       if (calRes.hasMore) {
         if (warnedWindowRef.current !== windowKey) {
           warnedWindowRef.current = windowKey;
@@ -174,6 +181,46 @@ export function CalendarPage({
     setRescheduleVal(
       formatUtcToDatetimeLocalInTz(p.scheduledFor || new Date(Date.now() + 3600_000).toISOString(), localTz)
     );
+    const meta = p.metadata ?? {};
+    setEditTitle(typeof meta.title === "string" ? meta.title : "");
+    setEditCaption(
+      p.platform === "youtube" || p.platform === "facebook"
+        ? typeof meta.description === "string"
+          ? meta.description
+          : ""
+        : typeof meta.caption === "string"
+        ? meta.caption
+        : ""
+    );
+  };
+
+  const buildEditedMetadata = (p: CalendarPostDTO): Record<string, unknown> => {
+    const base = { ...(p.metadata ?? {}) };
+    if (p.platform === "youtube") {
+      base.title = editTitle.trim();
+      base.description = editCaption;
+    } else if (p.platform === "facebook") {
+      base.title = editTitle.trim();
+      base.description = editCaption;
+    } else {
+      base.caption = editCaption;
+    }
+    return base;
+  };
+
+  const handleSaveMetadata = async () => {
+    if (!selected) return;
+    setActionBusy(true);
+    try {
+      await api.updateCalendarPost(selected.id, { metadata: buildEditedMetadata(selected) });
+      notify("Post changes saved.", "success");
+      setSelected(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to save changes.", "error");
+    } finally {
+      setActionBusy(false);
+    }
   };
 
   const handleReschedule = async () => {
@@ -186,12 +233,48 @@ export function CalendarPage({
     const utcIso = new Date(targetMs).toISOString();
     setActionBusy(true);
     try {
-      await api.reschedulePost(selected.id, utcIso);
-      notify("Post rescheduled.", "success");
+      await api.updateCalendarPost(selected.id, {
+        scheduledFor: utcIso,
+        metadata: buildEditedMetadata(selected)
+      });
+      notify(selected.status === "paused" ? "Draft scheduled!" : "Post rescheduled.", "success");
       setSelected(null);
       await load();
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to reschedule.", "error");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handlePublishDraftNow = async () => {
+    if (!selected) return;
+    setActionBusy(true);
+    try {
+      await api.updateCalendarPost(selected.id, { metadata: buildEditedMetadata(selected) });
+      await api.publishNow(selected.id);
+      notify("Moved to immediate publish queue.", "success");
+      setSelected(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to publish now.", "error");
+    } finally {
+      setActionBusy(false);
+    }
+  };
+
+  const handleDeleteDraft = async (post: CalendarPostDTO) => {
+    if (!confirm(`Delete draft "${post.videoTitle}" for ${PLATFORM_LABELS[post.platform]}? The video stays in your Library.`)) {
+      return;
+    }
+    setActionBusy(true);
+    try {
+      await api.deleteDraft(post.id);
+      notify("Draft deleted.", "success");
+      if (selected?.id === post.id) setSelected(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to delete draft.", "error");
     } finally {
       setActionBusy(false);
     }
@@ -247,15 +330,117 @@ export function CalendarPage({
             <SchedulerStatusNote lastCronTickAt={lastCronTickAt} />
           </div>
         </div>
-        <button
-          type="button"
-          onClick={() => setShowSlots((s) => !s)}
-          className="studio-btn-secondary text-xs"
-        >
-          <Clock className="h-3.5 w-3.5" />
-          Recurring slots ({slots.length})
-        </button>
+        <div className="flex flex-wrap gap-2">
+          <button
+            type="button"
+            onClick={() => setShowDrafts((d) => !d)}
+            className={`${showDrafts ? "studio-btn-primary" : "studio-btn-secondary"} text-xs`}
+          >
+            <FileEdit className="h-3.5 w-3.5" />
+            Drafts ({drafts.length})
+          </button>
+          <button
+            type="button"
+            onClick={() => setShowSlots((s) => !s)}
+            className="studio-btn-secondary text-xs"
+          >
+            <Clock className="h-3.5 w-3.5" />
+            Recurring slots ({slots.length})
+          </button>
+        </div>
       </div>
+
+      {/* Saved Drafts Panel */}
+      {showDrafts && (
+        <div className="studio-card p-5 space-y-3">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div>
+              <h2 className="text-sm font-semibold text-ink">Saved drafts</h2>
+              <p className="text-xs text-ink-muted">
+                Edit caption/title, post immediately, schedule for later, or delete drafts saved from Compose or paused posts.
+              </p>
+            </div>
+          </div>
+          {drafts.length === 0 ? (
+            <p className="text-xs text-ink-muted">
+              No saved drafts yet. In New upload, click &quot;Save as draft&quot; to prepare posts here before publishing.
+            </p>
+          ) : (
+            <div className="grid gap-3 sm:grid-cols-2">
+              {drafts.map((d) => {
+                const accountLabel = formatAccountCompactLabel({
+                  platform: d.platform,
+                  name: d.accountName,
+                  username: d.accountUsername
+                });
+                const previewText =
+                  d.platform === "youtube" || d.platform === "facebook"
+                    ? typeof d.metadata?.description === "string"
+                      ? d.metadata.description
+                      : ""
+                    : typeof d.metadata?.caption === "string"
+                    ? d.metadata.caption
+                    : "";
+                return (
+                  <div
+                    key={d.id}
+                    className="rounded-xl border border-border bg-surface-elevated p-3.5 space-y-2.5 flex flex-col justify-between"
+                  >
+                    <div className="space-y-1.5 min-w-0">
+                      <div className="flex items-center gap-2 flex-wrap">
+                        <PlatformIcon platform={d.platform} className="h-3.5 w-3.5 shrink-0" />
+                        <span className="text-xs font-semibold text-ink truncate">{accountLabel}</span>
+                        <StatusBadge status={d.status} compact />
+                      </div>
+                      <p className="text-sm font-medium text-ink truncate">{d.videoTitle}</p>
+                      {previewText && (
+                        <p className="text-xs text-ink-muted line-clamp-2">{previewText}</p>
+                      )}
+                      {d.scheduledFor && (
+                        <p className="font-mono text-[10px] text-ink-muted">
+                          Tentative time: {new Date(d.scheduledFor).toLocaleString(undefined, { timeZone: localTz })}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex flex-wrap gap-1.5 pt-1 border-t border-border">
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => openPost(d)}
+                        className="studio-btn-secondary py-1 px-2.5 text-[11px]"
+                      >
+                        <FileEdit className="h-3 w-3" />
+                        Edit / Schedule
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() =>
+                          handleAction(() => api.publishNow(d.id), "Moved draft to immediate publish queue.")
+                        }
+                        className="studio-btn-primary py-1 px-2.5 text-[11px]"
+                      >
+                        <Send className="h-3 w-3" />
+                        Post now
+                      </button>
+                      <button
+                        type="button"
+                        disabled={actionBusy}
+                        onClick={() => void handleDeleteDraft(d)}
+                        className="studio-btn-ghost p-1 text-rose-500 hover:bg-rose-500/10 ml-auto"
+                        aria-label={`Delete draft ${d.videoTitle}`}
+                        title="Delete draft"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          )}
+        </div>
+      )}
 
       {/* Recurring Time Slots Drawer */}
       {showSlots && (
@@ -562,7 +747,7 @@ export function CalendarPage({
           aria-modal="true"
           aria-label={`Post details: ${selected.videoTitle}`}
         >
-          <div className="studio-card w-full max-w-md p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
+          <div className="studio-card w-full max-w-md max-h-[90dvh] overflow-y-auto p-5 space-y-4 rounded-t-2xl rounded-b-none sm:rounded-xl safe-pb">
             <div className="flex items-start justify-between gap-3">
               <div className="min-w-0">
                 <div className="flex items-center gap-2 flex-wrap">
@@ -585,19 +770,69 @@ export function CalendarPage({
             </div>
 
             {(selected.status === "scheduled" || selected.status === "paused" || selected.status === "queued") && (
-              <div className="space-y-2 rounded-lg border border-border bg-surface-elevated p-3">
-                <label className="studio-label">Reschedule ({localTz})</label>
-                <input
-                  type="datetime-local"
-                  disabled={actionBusy}
-                  value={rescheduleVal}
-                  onChange={(e) => setRescheduleVal(e.target.value)}
-                  className="studio-input font-mono text-xs"
-                />
-                <button type="button" disabled={actionBusy} onClick={handleReschedule} className="studio-btn-secondary w-full text-xs">
-                  Save new time
-                </button>
-              </div>
+              <>
+                <div className="space-y-2.5 rounded-lg border border-border bg-surface-elevated p-3">
+                  <p className="studio-label">Edit post details</p>
+                  {(selected.platform === "youtube" || selected.platform === "facebook") && (
+                    <input
+                      type="text"
+                      disabled={actionBusy}
+                      value={editTitle}
+                      maxLength={selected.platform === "youtube" ? 100 : 120}
+                      onChange={(e) => setEditTitle(e.target.value)}
+                      placeholder="Title"
+                      aria-label="Post title"
+                      className="studio-input text-xs"
+                    />
+                  )}
+                  <textarea
+                    rows={3}
+                    disabled={actionBusy}
+                    value={editCaption}
+                    onChange={(e) => setEditCaption(e.target.value)}
+                    placeholder={
+                      selected.platform === "youtube" || selected.platform === "facebook"
+                        ? "Description"
+                        : "Caption"
+                    }
+                    aria-label={
+                      selected.platform === "youtube" || selected.platform === "facebook"
+                        ? "Post description"
+                        : "Post caption"
+                    }
+                    className="studio-input text-xs resize-y"
+                  />
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => void handleSaveMetadata()}
+                    className="studio-btn-secondary w-full text-xs"
+                  >
+                    Save changes
+                  </button>
+                </div>
+
+                <div className="space-y-2 rounded-lg border border-border bg-surface-elevated p-3">
+                  <label className="studio-label">
+                    {selected.status === "paused" ? "Schedule now" : "Reschedule"} ({localTz})
+                  </label>
+                  <input
+                    type="datetime-local"
+                    disabled={actionBusy}
+                    value={rescheduleVal}
+                    onChange={(e) => setRescheduleVal(e.target.value)}
+                    className="studio-input font-mono text-xs"
+                  />
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => void handleReschedule()}
+                    className="studio-btn-secondary w-full text-xs"
+                  >
+                    {selected.status === "paused" ? "Schedule now" : "Save new time"}
+                  </button>
+                </div>
+              </>
             )}
 
             <div className="flex flex-wrap gap-2">
@@ -605,11 +840,11 @@ export function CalendarPage({
                 <button
                   type="button"
                   disabled={actionBusy}
-                  onClick={() => handleAction(() => api.publishNow(selected.id), "Moved to immediate publish queue.")}
+                  onClick={() => void handlePublishDraftNow()}
                   className="studio-btn-primary text-xs flex-1 sm:flex-initial"
                 >
                   <Send className="h-3.5 w-3.5" />
-                  Publish now
+                  Post now
                 </button>
               )}
               {(selected.status === "scheduled" || selected.status === "queued") && (
@@ -624,15 +859,26 @@ export function CalendarPage({
                 </button>
               )}
               {selected.status === "paused" && (
-                <button
-                  type="button"
-                  disabled={actionBusy}
-                  onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
-                  className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
-                >
-                  <Play className="h-3.5 w-3.5" />
-                  Resume
-                </button>
+                <>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
+                    className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
+                  >
+                    <Play className="h-3.5 w-3.5" />
+                    Resume
+                  </button>
+                  <button
+                    type="button"
+                    disabled={actionBusy}
+                    onClick={() => void handleDeleteDraft(selected)}
+                    className="studio-btn-ghost text-xs text-rose-500 hover:bg-rose-500/10"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                    Delete draft
+                  </button>
+                </>
               )}
               <button
                 type="button"

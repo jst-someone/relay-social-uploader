@@ -174,6 +174,7 @@ export const api = {
       folderId?: string | null;
       tags?: string[];
       keep?: boolean;
+      saveAsDraft?: boolean;
     }
   ) =>
     request<{
@@ -210,11 +211,22 @@ export const api = {
     if (to) qs.set("to", to);
     return request<{ posts: CalendarPostDTO[]; hasMore?: boolean }>(`/api/calendar?${qs.toString()}`);
   },
+  listDrafts: () => request<{ drafts: CalendarPostDTO[] }>("/api/calendar/drafts"),
   reschedulePost: (postId: string, scheduledFor: string | null) =>
     request<{ ok: boolean }>(`/api/calendar/posts/${postId}`, {
       method: "PATCH",
       body: JSON.stringify({ scheduledFor })
     }),
+  updateCalendarPost: (
+    postId: string,
+    body: { scheduledFor?: string | null; metadata?: Record<string, unknown> }
+  ) =>
+    request<{ ok: boolean }>(`/api/calendar/posts/${postId}`, {
+      method: "PATCH",
+      body: JSON.stringify(body)
+    }),
+  deleteDraft: (postId: string) =>
+    request<{ ok: boolean }>(`/api/calendar/posts/${postId}`, { method: "DELETE" }),
   publishNow: (postId: string) =>
     request<{ ok: boolean }>(`/api/calendar/posts/${postId}/publish-now`, { method: "POST" }),
   pausePost: (postId: string) =>

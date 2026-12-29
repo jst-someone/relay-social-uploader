@@ -14,7 +14,8 @@ import {
   Inbox,
   CalendarClock,
   Pin,
-  CopyCheck
+  CopyCheck,
+  Save
 } from "lucide-react";
 import type {
   ConfigStatusDTO,
@@ -1055,6 +1056,90 @@ export function ComposePage({
     return Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000;
   }, [scheduleMode, scheduleLocal, localTz]);
 
+  const buildPublishTargets = (
+    activeTargets: SocialAccountDTO[],
+    scheduledForUtc: string | null
+  ): PublishTargetItem[] =>
+    activeTargets.map((acc) => {
+      const effectiveAi = Object.prototype.hasOwnProperty.call(aiAccountOverrides, acc.id)
+        ? aiAccountOverrides[acc.id]
+        : acc.defaultAiGenerated || aiGenerated;
+      if (acc.platform === "youtube") {
+        return {
+          platform: "youtube",
+          accountId: acc.id,
+          scheduledFor: scheduledForUtc,
+          isCaptionOverride: ytDescCustomized,
+          metadata: { ...ytMeta, containsSyntheticMedia: effectiveAi }
+        };
+      }
+      if (acc.platform === "instagram") {
+        return {
+          platform: "instagram",
+          accountId: acc.id,
+          scheduledFor: scheduledForUtc,
+          isCaptionOverride: igCaptionCustomized,
+          metadata: { ...igMeta, isAiGenerated: effectiveAi }
+        };
+      }
+      if (acc.platform === "facebook") {
+        return {
+          platform: "facebook",
+          accountId: acc.id,
+          scheduledFor: scheduledForUtc,
+          isCaptionOverride: fbOverride.description !== undefined,
+          metadata: { ...fbMeta, isAiGenerated: effectiveAi }
+        };
+      }
+      return {
+        platform: "tiktok",
+        accountId: acc.id,
+        scheduledFor: scheduledForUtc,
+        isCaptionOverride: ttOverride.caption !== undefined,
+        metadata: { ...ttMeta, isAigc: effectiveAi }
+      };
+    });
+
+  const handleSaveDraft = async () => {
+    if (!upload.videoId || readyAccounts.length === 0) return;
+    let scheduledForUtc: string | null = null;
+    if (scheduleMode === "schedule" && scheduleLocal && !scheduleTooSoon) {
+      const parsedMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
+      if (!Number.isNaN(parsedMs) && parsedMs > Date.now() + 60_000) {
+        scheduledForUtc = new Date(parsedMs).toISOString();
+      }
+    }
+    setPublishing(true);
+    try {
+      const res = await api.publishVideo(upload.videoId, {
+        title: commonTitle || upload.filename,
+        defaultCaption: composedCommonCaption,
+        folderId: folderId || null,
+        keep: keepVideo,
+        scheduledFor: scheduledForUtc,
+        saveAsDraft: true,
+        targets: buildPublishTargets(readyAccounts, scheduledForUtc)
+      });
+      if (res.warnings && res.warnings.length > 0) {
+        setPublishWarnings(res.warnings);
+      } else {
+        setPublishWarnings([]);
+      }
+      if (res.createdCount > 0) {
+        notify(
+          `Saved ${res.createdCount} draft${res.createdCount === 1 ? "" : "s"}. Edit, post now, or schedule from Calendar → Drafts.`,
+          "success"
+        );
+      } else {
+        notify("A draft or active post already exists for the selected account(s).", "info");
+      }
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to save draft.", "error");
+    } finally {
+      setPublishing(false);
+    }
+  };
+
   const handleConfirmPublish = async (
     allowRepublish = false,
     onlyAccountIds?: string[],
@@ -1086,45 +1171,7 @@ export function ComposePage({
 
     setPublishing(true);
     try {
-      const targets: PublishTargetItem[] = activeTargets.map((acc) => {
-        const effectiveAi = Object.prototype.hasOwnProperty.call(aiAccountOverrides, acc.id)
-          ? aiAccountOverrides[acc.id]
-          : acc.defaultAiGenerated || aiGenerated;
-        if (acc.platform === "youtube") {
-          return {
-            platform: "youtube",
-            accountId: acc.id,
-            scheduledFor: scheduledForUtc,
-            isCaptionOverride: ytDescCustomized,
-            metadata: { ...ytMeta, containsSyntheticMedia: effectiveAi }
-          };
-        }
-        if (acc.platform === "instagram") {
-          return {
-            platform: "instagram",
-            accountId: acc.id,
-            scheduledFor: scheduledForUtc,
-            isCaptionOverride: igCaptionCustomized,
-            metadata: { ...igMeta, isAiGenerated: effectiveAi }
-          };
-        }
-        if (acc.platform === "facebook") {
-          return {
-            platform: "facebook",
-            accountId: acc.id,
-            scheduledFor: scheduledForUtc,
-            isCaptionOverride: fbOverride.description !== undefined,
-            metadata: { ...fbMeta, isAiGenerated: effectiveAi }
-          };
-        }
-        return {
-          platform: "tiktok",
-          accountId: acc.id,
-          scheduledFor: scheduledForUtc,
-          isCaptionOverride: ttOverride.caption !== undefined,
-          metadata: { ...ttMeta, isAigc: effectiveAi }
-        };
-      });
+      const targets = buildPublishTargets(activeTargets, scheduledForUtc);
 
       const res = await api.publishVideo(upload.videoId, {
         title: commonTitle || upload.filename,
@@ -2424,6 +2471,16 @@ export function ComposePage({
             >
               {scheduleMode === "schedule" ? <CalendarClock className="h-4 w-4" /> : <Send className="h-4 w-4" />}
               Review & {scheduleMode === "schedule" ? "schedule" : "publish"} ({readyAccounts.length})
+            </button>
+
+            <button
+              type="button"
+              disabled={publishing || upload.phase !== "ready" || readyAccounts.length === 0}
+              onClick={() => void handleSaveDraft()}
+              className="studio-btn-secondary w-full py-2 text-xs"
+            >
+              {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
+              Save as draft ({readyAccounts.length})
             </button>
           </div>
         </div>

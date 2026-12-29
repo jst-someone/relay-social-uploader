@@ -326,6 +326,7 @@ const publishSchema = z.object({
   tags: z.array(z.string()).optional(),
   keep: z.boolean().optional(),
   scheduledFor: z.string().datetime().nullable().optional(),
+  saveAsDraft: z.boolean().optional(),
   allowRepublish: z.boolean().optional(),
   confirmNeedsCheckRepublish: z.boolean().optional(),
   targets: z
@@ -629,6 +630,7 @@ videosRouter.post("/:id/publish", async (req, res) => {
   const blockedErrors: string[] = [];
   const blockedResults: PublishTargetResult[] = [];
   for (const e of dedupedTargets) {
+    if (parsed.data.saveAsDraft) break;
     if (e.platform !== "instagram") continue;
     const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
     if (isFutureScheduled) continue;
@@ -703,7 +705,11 @@ videosRouter.post("/:id/publish", async (req, res) => {
     for (const e of eligibleTargets) {
       const acc = accMap.get(e.accountId)!;
       const isFutureScheduled = e.scheduledFor != null && Date.parse(e.scheduledFor) > Date.now();
-      const initialStatus = isFutureScheduled ? "scheduled" : "queued";
+      const initialStatus = parsed.data.saveAsDraft
+        ? "paused"
+        : isFutureScheduled
+        ? "scheduled"
+        : "queued";
 
       // Lock latest existing row for this (video, account) inside transaction
       const priorRes = await client.query<PostDbRow>(
