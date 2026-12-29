@@ -1,6 +1,7 @@
 import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
+import { config } from "../config.js";
 import { query } from "../db.js";
 import { runJobTick, STALE_LOCK_MINUTES } from "../jobs/runner.js";
 import { findNextFreeSlotUtc, type SlotDefinition } from "../scheduler.js";
@@ -134,10 +135,13 @@ calendarRouter.get("/drafts", async (_req, res) => {
      JOIN social_accounts sa ON sa.id = pp.social_account_id
      WHERE pp.status = 'paused'
      ORDER BY pp.updated_at DESC
-     LIMIT 200`
+     LIMIT 201`
   );
 
-  const drafts: CalendarPostDTO[] = result.rows.map((r) => ({
+  const hasMore = result.rows.length > 200;
+  const pageRows = hasMore ? result.rows.slice(0, 200) : result.rows;
+
+  const drafts: CalendarPostDTO[] = pageRows.map((r) => ({
     id: r.id,
     videoId: r.video_id,
     socialAccountId: r.social_account_id,
@@ -166,7 +170,7 @@ calendarRouter.get("/drafts", async (_req, res) => {
     coverUrl: null
   }));
 
-  res.json({ drafts });
+  res.json({ drafts, hasMore });
 });
 
 // DELETE /api/calendar/posts/:id  (delete a saved/paused draft safely; never orphan remote/native-scheduled posts)
@@ -357,6 +361,24 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
     }
   }
   if (nextMeta !== null) {
+    const {
+      validateYouTubeMetadata,
+      validateInstagramMetadata,
+      validateFacebookMetadata,
+      validateTikTokMetadata
+    } = await import("../../shared/validation.js");
+    const validation =
+      existing.platform === "youtube"
+        ? validateYouTubeMetadata(nextMeta as never)
+        : existing.platform === "instagram"
+          ? validateInstagramMetadata(nextMeta as never)
+          : existing.platform === "facebook"
+            ? validateFacebookMetadata(nextMeta as never)
+            : validateTikTokMetadata(nextMeta as never, config.tiktok.directPostEnabled);
+    if (validation.errors.length > 0) {
+      res.status(400).json({ error: validation.errors[0] });
+      return;
+    }
     params.push(JSON.stringify(nextMeta));
     sets.push(`metadata_json = $${params.length}::jsonb`);
   }

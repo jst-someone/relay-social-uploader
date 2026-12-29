@@ -873,6 +873,7 @@ export function ComposePage({
       if (!complete) {
         // Check whether the server already finalized it before reporting an error
         const check = await api.getVideo(init.videoId).catch(() => null);
+        if (controller.signal.aborted || probeGenRef.current !== activeGen) return;
         if (check?.video.uploadStatus === "uploaded") {
           setProbe({
             durationSec: check.video.durationSec,
@@ -895,6 +896,7 @@ export function ComposePage({
         throw lastCompleteErr instanceof Error ? lastCompleteErr : new Error("Upload completion failed.");
       }
 
+      if (controller.signal.aborted || probeGenRef.current !== activeGen) return;
       setProbe(complete.probe);
       setProbeError(complete.probeError);
       setValidation(complete.validation);

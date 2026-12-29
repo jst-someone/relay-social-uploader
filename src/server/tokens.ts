@@ -228,11 +228,12 @@ export async function getValidToken(
         : plan.account.refresh_token_enc;
       const newExpiresAt = new Date(Date.now() + safeExpiresInMs(refreshed.expiresIn, 3600));
 
-      // Phase 3: short atomic write transaction
+      // Phase 3: short atomic write transaction; only write if refresh_token_enc hasn't changed
+      // (so a slow refresh never overwrites a newer manual reconnect).
       const updated = await withTransaction(async (client) => {
         await client.query(`SET LOCAL lock_timeout = '15000ms'`);
         await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
-        return client.query<SocialAccountRow>(
+        const upd = await client.query<SocialAccountRow>(
           `UPDATE social_accounts
            SET access_token_enc = $2,
                refresh_token_enc = $3,
@@ -241,15 +242,28 @@ export async function getValidToken(
                last_error = NULL,
                updated_at = NOW()
            WHERE id = $1
+             AND refresh_token_enc IS NOT DISTINCT FROM $5
            RETURNING *`,
-          [plan.account.id, newAccessEnc, newRefreshEnc, newExpiresAt.toISOString()]
+          [plan.account.id, newAccessEnc, newRefreshEnc, newExpiresAt.toISOString(), plan.account.refresh_token_enc]
         );
+        if (upd.rows[0]) return { row: upd.rows[0], keptNewer: false as const };
+        const cur = await client.query<SocialAccountRow>(`SELECT * FROM social_accounts WHERE id = $1`, [
+          plan.account.id
+        ]);
+        return { row: cur.rows[0] ?? null, keptNewer: true as const };
       });
-      if (!updated.rows[0]) {
+      if (!updated.row) {
         accountDeleted = true;
         throw new Error(`Connected account ${plan.account.id} was disconnected during token update.`);
       }
-      return { account: updated.rows[0], accessToken: refreshed.accessToken };
+      if (updated.keptNewer) {
+        const freshAad = `${updated.row.platform}:${updated.row.platform_account_id}`;
+        return {
+          account: updated.row,
+          accessToken: decryptToken(updated.row.access_token_enc, config.tokenEncKey, freshAad)
+        };
+      }
+      return { account: updated.row, accessToken: refreshed.accessToken };
     }
 
     if (plan.account.platform === "tiktok") {
@@ -261,11 +275,11 @@ export async function getValidToken(
         Date.now() + safeExpiresInMs(refreshed.refreshExpiresIn, 365 * 86_400)
       );
 
-      // Phase 3: ALWAYS persist rotated TikTok refresh token atomically even if caller aborted
+      // Phase 3: ALWAYS persist rotated TikTok refresh token atomically unless a newer reconnect replaced it
       const updated = await withTransaction(async (client) => {
         await client.query(`SET LOCAL lock_timeout = '15000ms'`);
         await client.query(`SELECT pg_advisory_xact_lock($1, $2)`, [lockA, lockB]);
-        return client.query<SocialAccountRow>(
+        const upd = await client.query<SocialAccountRow>(
           `UPDATE social_accounts
            SET access_token_enc = $2,
                refresh_token_enc = $3,
@@ -275,21 +289,35 @@ export async function getValidToken(
                last_error = NULL,
                updated_at = NOW()
            WHERE id = $1
+             AND refresh_token_enc IS NOT DISTINCT FROM $6
            RETURNING *`,
           [
             plan.account.id,
             newAccessEnc,
             newRefreshEnc,
             newExpiresAt.toISOString(),
-            newRefreshExpiresAt.toISOString()
+            newRefreshExpiresAt.toISOString(),
+            plan.account.refresh_token_enc
           ]
         );
+        if (upd.rows[0]) return { row: upd.rows[0], keptNewer: false as const };
+        const cur = await client.query<SocialAccountRow>(`SELECT * FROM social_accounts WHERE id = $1`, [
+          plan.account.id
+        ]);
+        return { row: cur.rows[0] ?? null, keptNewer: true as const };
       });
-      if (!updated.rows[0]) {
+      if (!updated.row) {
         accountDeleted = true;
         throw new Error(`Connected account ${plan.account.id} was disconnected during token update.`);
       }
-      return { account: updated.rows[0], accessToken: refreshed.accessToken };
+      if (updated.keptNewer) {
+        const freshAad = `${updated.row.platform}:${updated.row.platform_account_id}`;
+        return {
+          account: updated.row,
+          accessToken: decryptToken(updated.row.access_token_enc, config.tokenEncKey, freshAad)
+        };
+      }
+      return { account: updated.row, accessToken: refreshed.accessToken };
     }
 
     throw new Error(`Unsupported refresh platform: ${plan.account.platform}`);

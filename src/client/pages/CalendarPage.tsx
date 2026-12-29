@@ -81,6 +81,8 @@ export function CalendarPage({
   const [anchor, setAnchor] = useState<Date>(() => startOfDay(new Date()));
   const [posts, setPosts] = useState<CalendarPostDTO[]>([]);
   const [drafts, setDrafts] = useState<CalendarPostDTO[]>([]);
+  const [draftsHasMore, setDraftsHasMore] = useState(false);
+  const [draftsLoadError, setDraftsLoadError] = useState<string | null>(null);
   const [slots, setSlots] = useState<ScheduleSlotDTO[]>([]);
   const [loading, setLoading] = useState(true);
   const [showSlots, setShowSlots] = useState(false);
@@ -114,12 +116,24 @@ export function CalendarPage({
       const [calRes, slotRes, draftRes] = await Promise.all([
         api.listCalendarPosts(from.toISOString(), to.toISOString()),
         api.listSlots(),
-        api.listDrafts().catch(() => ({ drafts: [] as CalendarPostDTO[] }))
+        api.listDrafts().then(
+          (r) => ({ ok: true as const, drafts: r.drafts, hasMore: Boolean(r.hasMore) }),
+          (err) => ({
+            ok: false as const,
+            error: err instanceof Error ? err.message : "Failed to load drafts."
+          })
+        )
       ]);
       if (loadSeqRef.current !== seq) return;
       setPosts(calRes.posts);
       setSlots(slotRes.slots);
-      setDrafts(draftRes.drafts);
+      if (draftRes.ok) {
+        setDrafts(draftRes.drafts);
+        setDraftsHasMore(draftRes.hasMore);
+        setDraftsLoadError(null);
+      } else {
+        setDraftsLoadError(draftRes.error);
+      }
       if (calRes.hasMore) {
         if (warnedWindowRef.current !== windowKey) {
           warnedWindowRef.current = windowKey;
@@ -372,12 +386,22 @@ export function CalendarPage({
               </p>
             </div>
           </div>
-          {drafts.length === 0 ? (
+          {draftsLoadError ? (
+            <p className="text-xs text-rose-400">
+              Could not load drafts: {draftsLoadError}
+            </p>
+          ) : drafts.length === 0 ? (
             <p className="text-xs text-ink-muted">
               No saved drafts yet. In New upload, click &quot;Save as draft&quot; to prepare posts here before publishing.
             </p>
           ) : (
-            <div className="grid gap-3 sm:grid-cols-2">
+            <div className="space-y-2.5">
+              {draftsHasMore && (
+                <p className="text-[11px] text-amber-400">
+                  Showing the 200 most recently updated drafts. Publish or delete older drafts to see more.
+                </p>
+              )}
+              <div className="grid gap-3 sm:grid-cols-2">
               {drafts.map((d) => {
                 const accountLabel = formatAccountCompactLabel({
                   platform: d.platform,
@@ -448,6 +472,7 @@ export function CalendarPage({
                   </div>
                 );
               })}
+              </div>
             </div>
           )}
         </div>

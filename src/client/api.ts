@@ -243,7 +243,7 @@ export const api = {
     if (to) qs.set("to", to);
     return request<{ posts: CalendarPostDTO[]; hasMore?: boolean }>(`/api/calendar?${qs.toString()}`);
   },
-  listDrafts: () => request<{ drafts: CalendarPostDTO[] }>("/api/calendar/drafts"),
+  listDrafts: () => request<{ drafts: CalendarPostDTO[]; hasMore?: boolean }>("/api/calendar/drafts"),
   reschedulePost: (postId: string, scheduledFor: string | null) =>
     request<{ ok: boolean }>(`/api/calendar/posts/${postId}`, {
       method: "PATCH",

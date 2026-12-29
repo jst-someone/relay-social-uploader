@@ -55,8 +55,10 @@ async function recordCronTickTimestamp(): Promise<string> {
   return nowIso;
 }
 
+const CRON_STALE_TICK_MS = 5 * 60_000;
 let inProcessTimerCount = 0;
 let tickInFlight = false;
+let tickStartedAtMs = 0;
 
 export function setInProcessTimerCount(count: number): void {
   inProcessTimerCount = count;
@@ -74,18 +76,24 @@ internalRouter.post("/tick", async (req, res) => {
   await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
 
   if (tickInFlight) {
-    res.json({
-      ok: true,
-      inProgress: true,
-      skippedOverlap: true,
-      lastAttemptAt: attemptIso,
-      lastCronTickAt: priorStatus.lastCronTickAt ?? null,
-      inProcessTimerCount
-    });
-    return;
+    const runningForMs = tickStartedAtMs > 0 ? Date.now() - tickStartedAtMs : 0;
+    if (runningForMs < CRON_STALE_TICK_MS) {
+      res.json({
+        ok: true,
+        inProgress: true,
+        skippedOverlap: true,
+        runningForMs,
+        lastAttemptAt: attemptIso,
+        lastCronTickAt: priorStatus.lastCronTickAt ?? null,
+        inProcessTimerCount
+      });
+      return;
+    }
+    console.warn(`[internal] Previous cron tick appeared hung (${Math.round(runningForMs / 1000)}s); allowing recovery tick.`);
   }
 
   tickInFlight = true;
+  tickStartedAtMs = Date.now();
   const forceCleanup = req.query.cleanup === "1";
   const collectAnalytics = req.query.analytics === "1";
 
