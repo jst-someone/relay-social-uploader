@@ -55,6 +55,12 @@ import {
 import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
 import { api, ApiError, computeFileSha256, uploadChunkWithProgress } from "../api";
 import { RollingSpeedTracker, uploadPartsInParallel } from "../uploadPool";
+import {
+  deriveCleanVideoTitle,
+  isNumericOnlyFilename,
+  readLocalVideoMetadataAndThumb,
+  uploadVideoThumbnailBlob
+} from "../videoThumb";
 import { AiAssistantModal } from "../components/AiAssistantDrawer";
 import { CoverPicker } from "../components/CoverPicker";
 import { PlatformIcon } from "../components/Icons";
@@ -656,6 +662,14 @@ export function ComposePage({
       return;
     }
 
+    if (upload.phase === "uploading") {
+      const ok = confirm(
+        "An upload is currently in progress. Cancel it and upload the new file instead? (Tip: use Media Library → Bulk upload to queue multiple videos at once.)"
+      );
+      if (!ok) return;
+      abortRef.current?.abort();
+    }
+
     if (localVideoUrl?.startsWith("blob:")) URL.revokeObjectURL(localVideoUrl);
     const objectUrl = URL.createObjectURL(file);
     setLocalVideoUrl(objectUrl);
@@ -671,8 +685,14 @@ export function ComposePage({
     setProbeError(null);
     setValidation(null);
     setDuplicateMatches([]);
-    const inferredTitle = file.name.replace(/\.[^.]+$/, "").replace(/[_-]+/g, " ").slice(0, 95);
+    const inferredTitle = deriveCleanVideoTitle(file.name) || file.name.slice(0, 95);
     if (!commonTitle) setCommonTitle(inferredTitle);
+    if (isNumericOnlyFilename(file.name)) {
+      notify(
+        "Tip: your phone sent a numeric file ID. Edit the video title before publishing (or pick from Files on Android).",
+        "info"
+      );
+    }
     inspectLocalVideo(file, objectUrl, resolvedMime);
 
     const controller = new AbortController();
@@ -691,10 +711,18 @@ export function ComposePage({
     });
 
     let initializedVideoId: string | null = null;
+    const activeGen = probeGenRef.current;
     try {
-      const activeGen = probeGenRef.current;
-      // Compute SHA-256 fingerprint for duplicate detection
+      // Compute SHA-256 fingerprint (for duplicate warning before upload)
       const hash = await computeFileSha256(file);
+      if (probeGenRef.current !== activeGen) return;
+      // Capture a Library thumbnail frame best-effort
+      const localMedia = await readLocalVideoMetadataAndThumb(file, {
+        captureThumb: true,
+        maxWidth: 720,
+        timeoutMs: 6000
+      });
+      const autoThumbBlob = localMedia.thumbBlob;
       if (probeGenRef.current !== activeGen) return;
       setFileHash(hash);
       if (hash) {
@@ -888,6 +916,16 @@ export function ComposePage({
       if (pending) {
         pendingCoverRef.current = null;
         void uploadCoverBlobForVideo(init.videoId, pending.blob, pending.previewUrl, pending.contentType);
+      } else if (autoThumbBlob) {
+        const expectedCoverGen = coverGenRef.current;
+        void uploadVideoThumbnailBlob(init.videoId, autoThumbBlob, {
+          requestCoverUpload: api.requestCoverUpload,
+          confirmCoverUpload: api.confirmCoverUpload
+        }).then((savedKey) => {
+          if (!savedKey) return;
+          if (probeGenRef.current !== activeGen || coverGenRef.current !== expectedCoverGen) return;
+          setCoverKey((cur) => cur ?? savedKey);
+        });
       }
       if (complete.probeError) {
         notify(`Upload complete with probe note: ${complete.probeError}`, "info");
@@ -898,6 +936,8 @@ export function ComposePage({
       if (initializedVideoId) {
         await api.abortUpload(initializedVideoId).catch(() => undefined);
       }
+      // Do not overwrite UI state if the user already started uploading a newer file
+      if (probeGenRef.current !== activeGen) return;
       if (err instanceof DOMException && err.name === "AbortError") {
         setUpload(INITIAL_UPLOAD);
         notify("Upload canceled.", "info");

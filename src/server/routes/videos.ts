@@ -149,7 +149,7 @@ async function hydrateVideo(
   const coverUrl =
     canSign && row.cover_key ? await getPresignedGetUrl(row.cover_key, 3600).catch(() => null) : null;
   const downloadUrl =
-    canSign && includeDownloadUrl
+    canSign && (includeDownloadUrl || !row.cover_key)
       ? await getPresignedGetUrl(row.storage_key, 3600, row.original_filename).catch(() => null)
       : null;
 
