@@ -259,12 +259,31 @@ function AppShell() {
     void checkSession();
   }, [checkSession]);
 
-  // Light periodic refresh for notifications while app is open
+  // Light periodic refresh for notifications and scheduler status while app is open
+  const isAuthenticated = Boolean(configStatus);
   useEffect(() => {
-    if (!configStatus) return;
-    const t = setInterval(() => void loadNotifications(), 30_000);
-    return () => clearInterval(t);
-  }, [configStatus, loadNotifications]);
+    if (!isAuthenticated) return;
+    const refreshConfig = () => {
+      void api
+        .getConfig()
+        .then((next) => setConfigStatus(next))
+        .catch(() => undefined);
+    };
+    const notifTimer = setInterval(() => void loadNotifications(), 30_000);
+    const configTimer = setInterval(refreshConfig, 60_000);
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") {
+        refreshConfig();
+        void loadNotifications();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    return () => {
+      clearInterval(notifTimer);
+      clearInterval(configTimer);
+      document.removeEventListener("visibilitychange", onVisibility);
+    };
+  }, [isAuthenticated, loadNotifications]);
 
   const handleLogout = async () => {
     await api.logout().catch(() => undefined);
@@ -613,6 +632,9 @@ function AppShell() {
             <CalendarPage
               displayTimezone={displayTimezone}
               lastCronTickAt={configStatus.lastCronTickAt}
+              lastCronAttemptAt={configStatus.lastCronAttemptAt}
+              lastCronTickOk={configStatus.lastCronTickOk}
+              lastCronErrors={configStatus.lastCronErrors}
               onOpenVideo={(videoId) => navigate({ page: "video", videoId })}
             />
           )}
@@ -636,6 +658,9 @@ function AppShell() {
           {route.page === "settings" && (
             <SettingsPage
               lastCronTickAt={configStatus.lastCronTickAt}
+              lastCronAttemptAt={configStatus.lastCronAttemptAt}
+              lastCronTickOk={configStatus.lastCronTickOk}
+              lastCronErrors={configStatus.lastCronErrors}
               onBrowserNotifsChanged={handleBrowserNotifsChanged}
               onTimezoneChanged={setDisplayTimezone}
             />

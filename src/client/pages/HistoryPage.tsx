@@ -102,8 +102,14 @@ export function HistoryPage({
     if (v.cleanupEligibleAt) {
       return `Auto-cleans ${new Date(v.cleanupEligibleAt).toLocaleDateString()}`;
     }
-    const hasRisk = v.posts.some((p) => p.status === "failed" || p.status === "needs_check" || p.status === "scheduled");
-    if (hasRisk) return "Kept in B2 (pending/failed)";
+    const hasRisk = v.posts.some(
+      (p) =>
+        p.status === "failed" ||
+        p.status === "needs_check" ||
+        p.status === "scheduled" ||
+        p.status === "paused"
+    );
+    if (hasRisk) return "Kept in B2 (pending/draft/failed)";
     return "Stored in B2";
   };
 

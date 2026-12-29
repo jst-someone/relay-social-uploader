@@ -64,10 +64,16 @@ function localDayKey(d: Date): string {
 export function CalendarPage({
   displayTimezone,
   lastCronTickAt,
+  lastCronAttemptAt,
+  lastCronTickOk,
+  lastCronErrors,
   onOpenVideo
 }: {
   displayTimezone?: string;
   lastCronTickAt?: string | null;
+  lastCronAttemptAt?: string | null;
+  lastCronTickOk?: boolean | null;
+  lastCronErrors?: string[];
   onOpenVideo: (videoId: string) => void;
 }) {
   const { notify } = useToast();
@@ -327,7 +333,12 @@ export function CalendarPage({
             Unified UTC scheduler shown in your timezone (<span className="font-mono">{localTz}</span>).
           </p>
           <div className="mt-1">
-            <SchedulerStatusNote lastCronTickAt={lastCronTickAt} />
+            <SchedulerStatusNote
+              lastCronTickAt={lastCronTickAt}
+              lastAttemptAt={lastCronAttemptAt}
+              lastTickOk={lastCronTickOk}
+              lastErrors={lastCronErrors}
+            />
           </div>
         </div>
         <div className="flex flex-wrap gap-2">

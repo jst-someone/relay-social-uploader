@@ -2446,7 +2446,13 @@ export function ComposePage({
                       Pick a time at least 1 minute in the future ({localTz}).
                     </p>
                   )}
-                  <SchedulerStatusNote lastCronTickAt={configStatus?.lastCronTickAt} compact />
+                  <SchedulerStatusNote
+                    lastCronTickAt={configStatus?.lastCronTickAt}
+                    lastAttemptAt={configStatus?.lastCronAttemptAt}
+                    lastTickOk={configStatus?.lastCronTickOk}
+                    lastErrors={configStatus?.lastCronErrors}
+                    compact
+                  />
                   {scheduleExpiryBlockers.map((msg, i) => (
                     <p key={i} className="rounded-md border border-rose-500/25 bg-rose-500/10 px-2 py-1.5 text-[10px] text-rose-400">
                       {msg}

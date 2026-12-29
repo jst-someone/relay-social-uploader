@@ -815,8 +815,11 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
         console.warn(`[facebook] Thumbnail upload failed for ${videoId}:`, err instanceof Error ? err.message : err);
         return null;
       });
-      if (thumbRes && !thumbRes.ok) {
-        console.warn(`[facebook] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
+      if (thumbRes) {
+        await thumbRes.body?.cancel?.().catch(() => undefined);
+        if (!thumbRes.ok) {
+          console.warn(`[facebook] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
+        }
       }
     }
   }

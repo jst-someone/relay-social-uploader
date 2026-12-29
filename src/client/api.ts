@@ -56,6 +56,7 @@ async function request<T>(url: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   getSession: () => request<{ authenticated: true } & ConfigStatusDTO>("/api/auth/me"),
+  getConfig: () => request<ConfigStatusDTO>("/api/auth/config"),
   login: (email: string, password: string) =>
     request<{ ok: boolean; email: string; expiresAt: string }>("/api/auth/login", {
       method: "POST",

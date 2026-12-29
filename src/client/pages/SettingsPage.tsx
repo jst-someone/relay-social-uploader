@@ -15,10 +15,16 @@ import { useToast } from "../components/Toast";
 
 export function SettingsPage({
   lastCronTickAt,
+  lastCronAttemptAt,
+  lastCronTickOk,
+  lastCronErrors,
   onBrowserNotifsChanged,
   onTimezoneChanged
 }: {
   lastCronTickAt?: string | null;
+  lastCronAttemptAt?: string | null;
+  lastCronTickOk?: boolean | null;
+  lastCronErrors?: string[];
   onBrowserNotifsChanged?: (enabled: boolean) => void;
   onTimezoneChanged?: (tz: string) => void;
 }) {
@@ -149,7 +155,12 @@ export function SettingsPage({
           Timezone, Backblaze B2 storage cleanup policy, browser alerts, token-free backups, and sanitized logs.
         </p>
         <div className="mt-2">
-          <SchedulerStatusNote lastCronTickAt={lastCronTickAt} />
+          <SchedulerStatusNote
+            lastCronTickAt={lastCronTickAt}
+            lastAttemptAt={lastCronAttemptAt}
+            lastTickOk={lastCronTickOk}
+            lastErrors={lastCronErrors}
+          />
         </div>
       </div>
 

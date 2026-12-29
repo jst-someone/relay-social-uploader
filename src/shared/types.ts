@@ -359,6 +359,9 @@ export interface ConfigStatusDTO {
   redirectUris: Record<OAuthProvider, string>;
   r2CleanupDays: number;
   lastCronTickAt?: string | null;
+  lastCronAttemptAt?: string | null;
+  lastCronTickOk?: boolean | null;
+  lastCronErrors?: string[];
 }
 
 export interface PendingFacebookPage {

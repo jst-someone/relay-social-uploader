@@ -1017,7 +1017,7 @@ videosRouter.post("/:id/restore", async (req, res) => {
   }
   const { headObject } = await import("../storage.js");
   try {
-    await headObject(row.storage_key);
+    await headObject(row.storage_key, AbortSignal.timeout(15_000));
   } catch (err) {
     if (isB2NotFoundError(err)) {
       res.status(409).json({ error: "Video object no longer exists in Backblaze B2 and cannot be restored." });

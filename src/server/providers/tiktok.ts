@@ -337,6 +337,17 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
   const { chunkSize, totalChunkCount } = computeTikTokChunks(ctx.sizeBytes);
 
   // Step 1: Init upload (Inbox Draft by default, or Direct Post when feature flag is enabled)
+  const wrapStepError = (step: string, err: unknown): never => {
+    if (err instanceof ProviderError) throw err;
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const wrapped = new Error(`TikTok ${step}: ${baseMsg}`);
+    (wrapped as { cause?: unknown }).cause =
+      err instanceof Error && (err as { cause?: unknown }).cause
+        ? (err as { cause?: unknown }).cause
+        : err;
+    throw wrapped;
+  };
+
   if (!publishId) {
     const endpoint = useDirect
       ? "https://open.tiktokapis.com/v2/post/publish/video/init/"
@@ -380,7 +391,7 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
       },
       undefined,
       fetchFn
-    );
+    ).catch((err) => wrapStepError("init", err));
     if (!initRes.ok) throw classifyHttpError(initRes.status, initText, "TIKTOK_INIT_FAILED");
 
     const initData = safeJsonParse<{
@@ -421,8 +432,12 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
       const endInclusive = isLast ? ctx.sizeBytes - 1 : Math.min(offset + chunkSize, ctx.sizeBytes) - 1;
       const chunkLen = endInclusive - offset + 1;
 
-      const stream = await ctx.getRangeStream(offset, endInclusive);
-      const buffer = await readStreamToBuffer(stream);
+      const stream = await ctx
+        .getRangeStream(offset, endInclusive)
+        .catch((err) => wrapStepError(`B2 range open (${offset}-${endInclusive})`, err));
+      const buffer = await readStreamToBuffer(stream).catch((err) =>
+        wrapStepError(`B2 range read (${offset}-${endInclusive})`, err)
+      );
 
       const { res: putRes, text: putText } = await fetchTextWithTimeout(
         uploadUrl,
@@ -438,7 +453,7 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
         },
         UPLOAD_FETCH_TIMEOUT_MS,
         fetchFn
-      );
+      ).catch((err) => wrapStepError(`chunk PUT (${offset}-${endInclusive}/${ctx.sizeBytes})`, err));
 
       if (putRes.status !== 200 && putRes.status !== 201 && putRes.status !== 206) {
         throw classifyHttpError(putRes.status, putText, "TIKTOK_CHUNK_FAILED");
@@ -465,7 +480,7 @@ export async function publishToTikTok(ctx: PostJobContext): Promise<PublishOutco
     },
     undefined,
     fetchFn
-  );
+  ).catch((err) => wrapStepError(`status fetch (${publishId})`, err));
   if (!statusRes.ok) throw classifyHttpError(statusRes.status, statusText, "TIKTOK_STATUS_FAILED");
 
   const statusData = safeJsonParse<{

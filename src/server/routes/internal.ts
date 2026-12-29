@@ -70,16 +70,16 @@ internalRouter.post("/tick", async (req, res) => {
   }
 
   const attemptIso = new Date().toISOString();
+  const priorStatus = await readSchedulerStatus();
   await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
 
   if (tickInFlight) {
-    const status = await readSchedulerStatus();
     res.json({
       ok: true,
       inProgress: true,
       skippedOverlap: true,
       lastAttemptAt: attemptIso,
-      lastCronTickAt: status.lastCronTickAt ?? attemptIso,
+      lastCronTickAt: priorStatus.lastCronTickAt ?? attemptIso,
       inProcessTimerCount
     });
     return;
@@ -148,16 +148,25 @@ internalRouter.post("/tick", async (req, res) => {
     const hadError = errors.length > 0;
     const completedAt = !hadError ? new Date().toISOString() : null;
     if (completedAt) {
-      await patchSchedulerStatus({ lastCronTickAt: completedAt, lastTickOk: true, inProcessTimerCount });
+      await patchSchedulerStatus({
+        lastCronTickAt: completedAt,
+        lastTickOk: true,
+        lastTickErrors: [],
+        inProcessTimerCount
+      });
     } else {
-      await patchSchedulerStatus({ lastTickOk: false, inProcessTimerCount });
+      await patchSchedulerStatus({
+        lastTickOk: false,
+        lastTickErrors: errors.slice(0, 5),
+        inProcessTimerCount
+      });
     }
 
     return {
       ok: !hadError,
       ...(hadError ? { errors } : {}),
       lastAttemptAt: attemptIso,
-      lastCronTickAt: completedAt ?? status.lastCronTickAt ?? attemptIso,
+      lastCronTickAt: completedAt ?? status.lastCronTickAt ?? priorStatus.lastCronTickAt ?? null,
       inProcessTimerCount,
       tokensRefreshed,
       automated,
@@ -178,9 +187,15 @@ internalRouter.post("/tick", async (req, res) => {
   let timeoutHandle: NodeJS.Timeout | undefined;
   const raceResult = await Promise.race([
     runPromise,
-    new Promise<{ ok: true; inProgress: true; lastAttemptAt: string; lastCronTickAt: string }>((resolve) => {
+    new Promise<{ ok: true; inProgress: true; lastAttemptAt: string; lastCronTickAt: string | null }>((resolve) => {
       timeoutHandle = setTimeout(
-        () => resolve({ ok: true, inProgress: true, lastAttemptAt: attemptIso, lastCronTickAt: attemptIso }),
+        () =>
+          resolve({
+            ok: true,
+            inProgress: true,
+            lastAttemptAt: attemptIso,
+            lastCronTickAt: priorStatus.lastCronTickAt ?? null
+          }),
         CRON_RESPONSE_WAIT_MS
       );
       timeoutHandle.unref?.();
