@@ -56,6 +56,7 @@ async function recordCronTickTimestamp(): Promise<string> {
 }
 
 let inProcessTimerCount = 0;
+let tickInFlight = false;
 
 export function setInProcessTimerCount(count: number): void {
   inProcessTimerCount = count;
@@ -70,19 +71,37 @@ internalRouter.post("/tick", async (req, res) => {
 
   const attemptIso = new Date().toISOString();
   await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
+
+  if (tickInFlight) {
+    const status = await readSchedulerStatus();
+    res.json({
+      ok: true,
+      inProgress: true,
+      skippedOverlap: true,
+      lastAttemptAt: attemptIso,
+      lastCronTickAt: status.lastCronTickAt ?? attemptIso,
+      inProcessTimerCount
+    });
+    return;
+  }
+
+  tickInFlight = true;
   const forceCleanup = req.query.cleanup === "1";
   const collectAnalytics = req.query.analytics === "1";
 
   const runPromise = (async () => {
     const tickStartMs = Date.now();
-    let hadError = false;
-    const tokensRefreshed = await refreshExpiringInstagramTokens().catch(() => {
-      hadError = true;
+    const errors: string[] = [];
+    const tokensRefreshed = await refreshExpiringInstagramTokens().catch((err) => {
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`token_refresh: ${msg}`);
+      console.warn("[internal] Token refresh error:", msg);
       return 0;
     });
     const automated = await runAutomationTick().catch((err) => {
-      hadError = true;
-      console.warn("[internal] Automation tick error:", err instanceof Error ? err.message : err);
+      const msg = err instanceof Error ? err.message : String(err);
+      errors.push(`automation: ${msg}`);
+      console.warn("[internal] Automation tick error:", msg);
       return 0;
     });
 
@@ -91,8 +110,9 @@ internalRouter.post("/tick", async (req, res) => {
     let processed = 0;
     while (processed < CRON_MAX_JOBS_PER_TICK && Date.now() - tickStartMs < CRON_DRAIN_TIME_BUDGET_MS) {
       const didWork = await runJobTick().catch((err) => {
-        hadError = true;
-        console.warn("[internal] Job tick error:", err instanceof Error ? err.message : err);
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`runner: ${msg}`);
+        console.warn("[internal] Job tick error:", msg);
         return false;
       });
       if (!didWork) break;
@@ -105,22 +125,27 @@ internalRouter.post("/tick", async (req, res) => {
     const cleanupDue =
       forceCleanup || !Number.isFinite(lastCleanupMs) || Date.now() - lastCleanupMs >= CRON_CLEANUP_INTERVAL_MS;
     if (cleanupDue) {
-      await patchSchedulerStatus({ lastCleanupAt: new Date().toISOString() });
-      cleaned = await runR2Cleanup().catch((err) => {
-        hadError = true;
-        console.warn("[internal] Cleanup error:", err instanceof Error ? err.message : err);
-        return 0;
-      });
+      try {
+        cleaned = await runR2Cleanup();
+        // Stamp lastCleanupAt ONLY after cleanup succeeds so transient failures retry on next tick
+        await patchSchedulerStatus({ lastCleanupAt: new Date().toISOString() });
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        errors.push(`cleanup: ${msg}`);
+        console.warn("[internal] Cleanup error:", msg);
+      }
     }
 
     const analyticsSaved = collectAnalytics
       ? await collectDailyAnalytics().catch((err) => {
-          hadError = true;
-          console.warn("[internal] Analytics error:", err instanceof Error ? err.message : err);
+          const msg = err instanceof Error ? err.message : String(err);
+          errors.push(`analytics: ${msg}`);
+          console.warn("[internal] Analytics error:", msg);
           return 0;
         })
       : 0;
 
+    const hadError = errors.length > 0;
     const completedAt = !hadError ? new Date().toISOString() : null;
     if (completedAt) {
       await patchSchedulerStatus({ lastCronTickAt: completedAt, lastTickOk: true, inProcessTimerCount });
@@ -130,8 +155,9 @@ internalRouter.post("/tick", async (req, res) => {
 
     return {
       ok: !hadError,
+      ...(hadError ? { errors } : {}),
       lastAttemptAt: attemptIso,
-      lastCronTickAt: completedAt ?? attemptIso,
+      lastCronTickAt: completedAt ?? status.lastCronTickAt ?? attemptIso,
       inProcessTimerCount,
       tokensRefreshed,
       automated,
@@ -144,6 +170,7 @@ internalRouter.post("/tick", async (req, res) => {
 
   activeInternalTicks.add(runPromise);
   void runPromise.finally(() => {
+    tickInFlight = false;
     activeInternalTicks.delete(runPromise);
   });
 

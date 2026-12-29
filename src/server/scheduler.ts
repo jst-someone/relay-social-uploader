@@ -7,16 +7,6 @@ export interface SlotDefinition {
   enabled: boolean;
 }
 
-const WEEKDAY_MAP: Record<string, number> = {
-  Sun: 0,
-  Mon: 1,
-  Tue: 2,
-  Wed: 3,
-  Thu: 4,
-  Fri: 5,
-  Sat: 6
-};
-
 function getOffsetMsAt(utcMs: number, fmt: Intl.DateTimeFormat): number {
   const parts = Object.fromEntries(
     fmt.formatToParts(new Date(utcMs)).map((p) => [p.type, p.value])
@@ -118,16 +108,24 @@ export function findNextFreeSlotUtc(
       weekday: "short"
     });
 
+    const startParts = Object.fromEntries(dayFmt.formatToParts(now).map((p) => [p.type, p.value]));
+    const startYear = Number(startParts.year);
+    const startMonth = Number(startParts.month);
+    const startDay = Number(startParts.day);
+
     for (let offsetDays = 0; offsetDays < 35; offsetDays++) {
-      const refDate = new Date(now.getTime() + offsetDays * 86_400_000);
-      const parts = Object.fromEntries(dayFmt.formatToParts(refDate).map((p) => [p.type, p.value]));
-      const dow = WEEKDAY_MAP[parts.weekday] ?? 0;
+      // Pure calendar-day arithmetic avoids skipping or repeating a day across 23h/25h DST transitions
+      const cal = new Date(Date.UTC(startYear, startMonth - 1, startDay + offsetDays));
+      const calYear = cal.getUTCFullYear();
+      const calMonth = cal.getUTCMonth() + 1;
+      const calDay = cal.getUTCDate();
+      const dow = cal.getUTCDay();
       if (slot.dayOfWeek !== null && slot.dayOfWeek !== dow) continue;
 
       const candidate = zonedDateTimeToUtc(
-        Number(parts.year),
-        Number(parts.month),
-        Number(parts.day),
+        calYear,
+        calMonth,
+        calDay,
         hh,
         mm,
         tz

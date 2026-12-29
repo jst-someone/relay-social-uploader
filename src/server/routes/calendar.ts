@@ -2,7 +2,7 @@ import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
 import { query } from "../db.js";
-import { runJobTick } from "../jobs/runner.js";
+import { runJobTick, STALE_LOCK_MINUTES } from "../jobs/runner.js";
 import { findNextFreeSlotUtc, type SlotDefinition } from "../scheduler.js";
 import type { CalendarPostDTO, Platform, ScheduleSlotDTO } from "../../shared/types.js";
 
@@ -139,7 +139,7 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
   const existing = existingRes.rows[0];
   if (
     existing.locked_at &&
-    existing.locked_at.getTime() >= Date.now() - 5 * 60_000
+    existing.locked_at.getTime() >= Date.now() - STALE_LOCK_MINUTES * 60_000
   ) {
     res.status(409).json({ error: "Post is currently uploading. Wait for it to finish before rescheduling." });
     return;
@@ -153,6 +153,23 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
 
   if (parsed.data.scheduledFor !== undefined) {
     if (parsed.data.scheduledFor !== null) {
+      const isNativeScheduledRemote =
+        Boolean(existing.remote_id) &&
+        ((existing.platform === "youtube" &&
+          typeof existing.metadata_json.publishAt === "string" &&
+          existing.metadata_json.publishAt.length > 0) ||
+          (existing.platform === "facebook" &&
+            existing.metadata_json.videoState === "SCHEDULED" &&
+            typeof existing.metadata_json.scheduledPublishTime === "string" &&
+            existing.metadata_json.scheduledPublishTime.length > 0));
+      if (isNativeScheduledRemote) {
+        const studio = existing.platform === "youtube" ? "YouTube Studio" : "Meta Business Suite";
+        res.status(409).json({
+          error: `This post is already uploaded and natively scheduled on ${existing.platform}. Change the time in ${studio}, or use Publish now.`
+        });
+        return;
+      }
+
       const targetMs = Date.parse(parsed.data.scheduledFor);
       if (Number.isNaN(targetMs) || targetMs <= Date.now() + 60_000) {
         res.status(400).json({ error: "Scheduled time must be at least 1 minute in the future." });
@@ -209,9 +226,9 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
     `UPDATE platform_posts
      SET ${sets.join(", ")}
      WHERE id = $1
-       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
+       AND (locked_at IS NULL OR locked_at < NOW() - ($${params.length + 1}::text || ' minutes')::interval)
      RETURNING id, status, scheduled_for`,
-    params
+    [...params, String(STALE_LOCK_MINUTES)]
   );
   if (updated.rowCount === 0) {
     res.status(409).json({ error: "Post is currently uploading or changed state. Refresh and try again." });
@@ -251,9 +268,9 @@ calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
          updated_at = NOW()
      WHERE id = $1
        AND status IN ('scheduled', 'paused', 'queued')
-       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
+       AND (locked_at IS NULL OR locked_at < NOW() - ($2::text || ' minutes')::interval)
      RETURNING id`,
-    [id]
+    [id, String(STALE_LOCK_MINUTES)]
   );
   if (updated.rowCount === 0) {
     res.status(409).json({ error: "Post is currently uploading or cannot be published from its current state." });
@@ -273,9 +290,9 @@ calendarRouter.post("/posts/:id/pause", async (req, res) => {
      SET status = 'paused', locked_at = NULL, lock_token = NULL, updated_at = NOW()
      WHERE id = $1
        AND status IN ('scheduled', 'queued')
-       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
+       AND (locked_at IS NULL OR locked_at < NOW() - ($2::text || ' minutes')::interval)
      RETURNING id`,
-    [id]
+    [id, String(STALE_LOCK_MINUTES)]
   );
   if (updated.rowCount === 0) {
     res.status(409).json({ error: "Post is currently uploading or not in a pausable state." });
@@ -294,9 +311,9 @@ calendarRouter.post("/posts/:id/resume", async (req, res) => {
          updated_at = NOW()
      WHERE id = $1
        AND status = 'paused'
-       AND (locked_at IS NULL OR locked_at < NOW() - interval '5 minutes')
+       AND (locked_at IS NULL OR locked_at < NOW() - ($2::text || ' minutes')::interval)
      RETURNING id, status`,
-    [id]
+    [id, String(STALE_LOCK_MINUTES)]
   );
   if (updated.rowCount === 0) {
     res.status(409).json({ error: "Post is currently uploading or not paused." });
