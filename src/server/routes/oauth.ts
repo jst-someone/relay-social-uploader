@@ -82,9 +82,17 @@ async function upsertAccount(
        username = EXCLUDED.username,
        avatar_url = EXCLUDED.avatar_url,
        access_token_enc = EXCLUDED.access_token_enc,
-       refresh_token_enc = COALESCE(EXCLUDED.refresh_token_enc, social_accounts.refresh_token_enc),
+       refresh_token_enc = CASE
+         WHEN EXCLUDED.refresh_token_enc IS NOT NULL THEN EXCLUDED.refresh_token_enc
+         WHEN EXCLUDED.platform IN ('facebook', 'instagram') THEN NULL
+         ELSE social_accounts.refresh_token_enc
+       END,
        expires_at = EXCLUDED.expires_at,
-       refresh_expires_at = COALESCE(EXCLUDED.refresh_expires_at, social_accounts.refresh_expires_at),
+       refresh_expires_at = CASE
+         WHEN EXCLUDED.refresh_expires_at IS NOT NULL THEN EXCLUDED.refresh_expires_at
+         WHEN EXCLUDED.platform IN ('facebook', 'instagram') THEN NULL
+         ELSE social_accounts.refresh_expires_at
+       END,
        scopes = EXCLUDED.scopes,
        status = 'connected',
        last_error = NULL,

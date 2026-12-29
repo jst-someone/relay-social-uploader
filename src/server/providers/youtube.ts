@@ -378,6 +378,13 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       const chunkBuffer = await readStreamToBuffer(stream).catch((err) =>
         wrapStepError(`B2 range read (${offset}-${endInclusive})`, err)
       );
+      if (chunkBuffer.byteLength !== chunkLen) {
+        throw new ProviderError({
+          code: "YOUTUBE_CHUNK_LENGTH_MISMATCH",
+          message: `Read ${chunkBuffer.byteLength} bytes from B2 for chunk ${offset}-${endInclusive}, expected ${chunkLen} bytes. Retrying chunk.`,
+          retryable: true
+        });
+      }
 
       const { res: putRes, text: putText } = await fetchTextWithTimeout(
         sessionUrl,

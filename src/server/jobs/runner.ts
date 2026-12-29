@@ -1069,11 +1069,51 @@ let runningTick = false;
 let activeTickPromise: Promise<boolean> | null = null;
 let timerHandle: NodeJS.Timeout | null = null;
 
+async function failIneligibleQueuedPosts(): Promise<void> {
+  // Surface posts that were queued/scheduled before an account disconnected or video became unready/deleted,
+  // instead of silently skipping them in claimNextJob() forever.
+  await query(
+    `UPDATE platform_posts pp
+     SET status = 'failed',
+         error_code = CASE
+           WHEN v.r2_deleted_at IS NOT NULL THEN 'VIDEO_DELETED'
+           WHEN v.upload_status <> 'uploaded' THEN 'VIDEO_NOT_READY'
+           ELSE 'ACCOUNT_NEEDS_RECONNECT'
+         END,
+         error_message = CASE
+           WHEN v.r2_deleted_at IS NOT NULL THEN 'Video file was deleted from storage before publishing.'
+           WHEN v.upload_status <> 'uploaded' THEN 'Video is not ready for publishing (status: ' || v.upload_status || ').'
+           ELSE 'Account is disconnected or needs reconnect (' || sa.status || '). Reconnect it in Connections and retry.'
+         END,
+         next_attempt_at = NULL,
+         updated_at = NOW()
+     FROM social_accounts sa, videos v
+     WHERE sa.id = pp.social_account_id
+       AND v.id = pp.video_id
+       AND pp.remote_id IS NULL
+       AND pp.container_id IS NULL
+       AND (pp.locked_at IS NULL OR pp.locked_at < NOW() - ($1::text || ' minutes')::interval)
+       AND (
+         pp.status = 'queued'
+         OR (pp.status = 'scheduled' AND pp.scheduled_for IS NOT NULL AND pp.scheduled_for <= NOW())
+       )
+       AND (
+         sa.status <> 'connected'
+         OR v.r2_deleted_at IS NOT NULL
+         OR v.upload_status <> 'uploaded'
+       )`,
+    [String(STALE_LOCK_MINUTES)]
+  ).catch((err) => {
+    console.warn("[runner] failIneligibleQueuedPosts error:", err instanceof Error ? err.message : err);
+  });
+}
+
 export async function runJobTick(): Promise<boolean> {
   if (runningTick) return false;
   runningTick = true;
   const work = (async () => {
     try {
+      await failIneligibleQueuedPosts();
       const job = await claimNextJob();
       if (!job) return false;
       await processSingleClaimedJob(job);

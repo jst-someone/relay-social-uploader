@@ -59,6 +59,33 @@ const CRON_STALE_TICK_MS = 5 * 60_000;
 let inProcessTimerCount = 0;
 let tickInFlight = false;
 let tickStartedAtMs = 0;
+let activeTickRunId = 0;
+let nextTickRunId = 1;
+
+export function tryAcquireCronTick(nowMs = Date.now()): { acquired: boolean; runId?: number; recoveredStale?: boolean; runningForMs?: number } {
+  if (tickInFlight) {
+    const runningForMs = tickStartedAtMs > 0 ? Math.max(0, nowMs - tickStartedAtMs) : 0;
+    if (runningForMs < CRON_STALE_TICK_MS) {
+      return { acquired: false, runningForMs };
+    }
+    const runId = nextTickRunId++;
+    activeTickRunId = runId;
+    tickStartedAtMs = nowMs;
+    return { acquired: true, runId, recoveredStale: true, runningForMs };
+  }
+  const runId = nextTickRunId++;
+  tickInFlight = true;
+  activeTickRunId = runId;
+  tickStartedAtMs = nowMs;
+  return { acquired: true, runId };
+}
+
+export function releaseCronTick(runId: number): boolean {
+  if (activeTickRunId !== runId) return false;
+  tickInFlight = false;
+  tickStartedAtMs = 0;
+  return true;
+}
 
 export function setInProcessTimerCount(count: number): void {
   inProcessTimerCount = count;
@@ -71,29 +98,30 @@ internalRouter.post("/tick", async (req, res) => {
     return;
   }
 
+  // Acquire synchronously BEFORE any await so concurrent ticks cannot race admission.
+  const admission = tryAcquireCronTick();
   const attemptIso = new Date().toISOString();
-  const priorStatus = await readSchedulerStatus();
-  await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
-
-  if (tickInFlight) {
-    const runningForMs = tickStartedAtMs > 0 ? Date.now() - tickStartedAtMs : 0;
-    if (runningForMs < CRON_STALE_TICK_MS) {
-      res.json({
-        ok: true,
-        inProgress: true,
-        skippedOverlap: true,
-        runningForMs,
-        lastAttemptAt: attemptIso,
-        lastCronTickAt: priorStatus.lastCronTickAt ?? null,
-        inProcessTimerCount
-      });
-      return;
-    }
-    console.warn(`[internal] Previous cron tick appeared hung (${Math.round(runningForMs / 1000)}s); allowing recovery tick.`);
+  if (!admission.acquired) {
+    const priorStatus = await readSchedulerStatus();
+    await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
+    res.json({
+      ok: true,
+      inProgress: true,
+      skippedOverlap: true,
+      runningForMs: admission.runningForMs ?? 0,
+      lastAttemptAt: attemptIso,
+      lastCronTickAt: priorStatus.lastCronTickAt ?? null,
+      inProcessTimerCount
+    });
+    return;
+  }
+  const runId = admission.runId!;
+  if (admission.recoveredStale) {
+    console.warn(`[internal] Previous cron tick appeared hung (${Math.round((admission.runningForMs ?? 0) / 1000)}s); allowing recovery tick.`);
   }
 
-  tickInFlight = true;
-  tickStartedAtMs = Date.now();
+  const priorStatus = await readSchedulerStatus();
+  await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
   const forceCleanup = req.query.cleanup === "1";
   const collectAnalytics = req.query.analytics === "1";
 
@@ -187,7 +215,7 @@ internalRouter.post("/tick", async (req, res) => {
 
   activeInternalTicks.add(runPromise);
   void runPromise.finally(() => {
-    tickInFlight = false;
+    releaseCronTick(runId);
     activeInternalTicks.delete(runPromise);
   });
 

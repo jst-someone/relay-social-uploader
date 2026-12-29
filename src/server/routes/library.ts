@@ -169,7 +169,7 @@ libraryRouter.post("/incomplete-uploads/cleanup", async (_req, res) => {
   for (const row of rowsRes.rows) {
     try {
       const acquired = await withUploadVideoLock(row.id, async () => {
-        // Re-check row status under lock so we never race complete/abort
+        // Re-check row status AND staleness under lock so we never race active slow uploads
         const freshRes = await query<{
           storage_key: string;
           cover_key: string | null;
@@ -178,9 +178,11 @@ libraryRouter.post("/incomplete-uploads/cleanup", async (_req, res) => {
           size_bytes: string | number;
           r2_deleted_at: Date | null;
           has_posts: boolean;
+          is_stale: boolean;
         }>(
           `SELECT v.storage_key, v.cover_key, v.multipart_upload_id, v.upload_status, v.size_bytes, v.r2_deleted_at,
-                  EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = v.id) AS has_posts
+                  EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = v.id) AS has_posts,
+                  (v.upload_status = 'failed' OR v.updated_at < NOW() - interval '30 minutes') AS is_stale
            FROM videos v
            WHERE v.id = $1`,
           [row.id]
@@ -190,6 +192,7 @@ libraryRouter.post("/incomplete-uploads/cleanup", async (_req, res) => {
           !fresh ||
           fresh.r2_deleted_at ||
           fresh.has_posts ||
+          !fresh.is_stale ||
           !["uploading", "failed"].includes(fresh.upload_status)
         ) {
           skipped += 1;

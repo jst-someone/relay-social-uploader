@@ -23,9 +23,9 @@ test("Remaining P2/P3 audit invariants are wired correctly", () => {
   const beforeSetProbe = compose.slice(setProbeCompleteIdx - 120, setProbeCompleteIdx);
   assert.match(beforeSetProbe, /if \(controller\.signal\.aborted \|\| probeGenRef\.current !== activeGen\) return;/);
 
-  // #12: Token refresh Phase 3 checks refresh_token_enc IS NOT DISTINCT FROM so slow refresh cannot overwrite reconnect
+  // #12: Token refresh Phase 3 and markAccountNeedsReconnect check refresh_token_enc IS NOT DISTINCT FROM
   const matches = tokens.match(/refresh_token_enc IS NOT DISTINCT FROM/g) ?? [];
-  assert.equal(matches.length, 2, "Expected IS NOT DISTINCT FROM guard for both YouTube and TikTok Phase 3 writes");
+  assert.ok(matches.length >= 2, `Expected >=2 IS NOT DISTINCT FROM guards, got ${matches.length}`);
   assert.match(tokens, /keptNewer/);
 
   // #13: Disconnect route checks active/busy and history confirm BEFORE remote revocation

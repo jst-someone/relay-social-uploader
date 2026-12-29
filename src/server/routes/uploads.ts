@@ -204,6 +204,10 @@ uploadsRouter.post("/:id/parts", async (req, res) => {
     parsed.data.partNumbers,
     3600
   );
+  await query(
+    `UPDATE videos SET updated_at = NOW() WHERE id = $1 AND upload_status = 'uploading'`,
+    [String(req.params.id)]
+  ).catch(() => undefined);
   res.json({ parts });
 });
 

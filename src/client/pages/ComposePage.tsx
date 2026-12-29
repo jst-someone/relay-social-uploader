@@ -1105,10 +1105,16 @@ export function ComposePage({
   const handleSaveDraft = async () => {
     if (!upload.videoId || readyAccounts.length === 0) return;
     let scheduledForUtc: string | null = null;
-    if (scheduleMode === "schedule" && scheduleLocal && !scheduleTooSoon) {
-      const parsedMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
-      if (!Number.isNaN(parsedMs) && parsedMs > Date.now() + 60_000) {
-        scheduledForUtc = new Date(parsedMs).toISOString();
+    if (scheduleMode === "schedule" && scheduleLocal) {
+      if (scheduleTooSoon) {
+        notify("Selected schedule time is too soon — saving draft without a schedule time.", "info");
+      } else {
+        const parsedMs = parseDatetimeLocalInTzToUtcMs(scheduleLocal, localTz);
+        if (!Number.isNaN(parsedMs) && parsedMs > Date.now() + 60_000) {
+          scheduledForUtc = new Date(parsedMs).toISOString();
+        } else {
+          notify("Selected schedule time is invalid or in the past — saving draft without a schedule time.", "info");
+        }
       }
     }
     setPublishing(true);
@@ -1244,11 +1250,13 @@ export function ComposePage({
       if (res.createdCount === 0) {
         if (activeExists.length > 0) {
           notify(
-            `Already queued or scheduled for ${activeExists.map(formatResultLabel).join(", ")}.`,
+            `Already saved/queued for ${activeExists.map(formatResultLabel).join(", ")}. Your edits were kept on screen — edit or publish the existing draft from Calendar.`,
             "info"
           );
+          return;
         } else {
           notify("These accounts already have a post queued or published for this video.", "info");
+          return;
         }
       } else if (res.createdCount < activeTargets.length) {
         const skipped = activeTargets.length - res.createdCount;

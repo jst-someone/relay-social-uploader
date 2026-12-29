@@ -878,8 +878,19 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
       : `https://www.facebook.com${pollData.permalink_url}`
     : `https://www.facebook.com/reel/${videoId}`;
 
-  // Provider-confirmed transition: for SCHEDULED Reels, require publishing_phase === 'complete'
-  // before marking published; never flip solely on local clock.
+  // Provider-confirmed transition:
+  // - DRAFT stays draft_sent.
+  // - SCHEDULED requires publishing_phase === 'complete' before marking published.
+  // - PUBLISHED (especially after post-now on a previously finished remote DRAFT/SCHEDULED Reel)
+  //   must NEVER falsely report "published" when Meta explicitly reports a non-complete publishing_phase.
+  if (meta.videoState !== "DRAFT" && meta.videoState !== "SCHEDULED" && alreadyFinished && pubPhase && pubPhase !== "complete") {
+    throw new ProviderError({
+      code: "FB_REMOTE_NOT_PUBLISHED",
+      message: `Facebook reports publishing_phase="${pubPhase}" (not complete). If this Reel was originally uploaded as a draft or scheduled post, publish it from Meta Business Suite.`,
+      needsCheck: true
+    });
+  }
+
   const finalStatus =
     meta.videoState === "DRAFT"
       ? "draft_sent"

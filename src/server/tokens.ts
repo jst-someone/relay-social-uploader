@@ -335,7 +335,12 @@ export async function getValidToken(
       });
     }
     if (accountForError) {
-      await markAccountNeedsReconnect(accountForError.id, message).catch(() => undefined);
+      await markAccountNeedsReconnect(
+        accountForError.id,
+        message,
+        accountForError.refresh_token_enc,
+        accountForError.access_token_enc
+      ).catch(() => undefined);
     }
     throw new NeedsReconnectError(targetPlatform, message);
   }
@@ -361,13 +366,40 @@ export async function getValidToken(
   return result;
 }
 
-export async function markAccountNeedsReconnect(accountId: string, reason: string): Promise<void> {
-  await query(
+export async function markAccountNeedsReconnect(
+  accountId: string,
+  reason: string,
+  expectedRefreshTokenEnc?: string | null,
+  expectedAccessTokenEnc?: string | null
+): Promise<boolean> {
+  if (expectedRefreshTokenEnc !== undefined && expectedAccessTokenEnc !== undefined) {
+    const res = await query(
+      `UPDATE social_accounts
+       SET status = 'needs_reconnect', last_error = $2, updated_at = NOW()
+       WHERE id = $1
+         AND refresh_token_enc IS NOT DISTINCT FROM $3
+         AND access_token_enc IS NOT DISTINCT FROM $4`,
+      [accountId, reason, expectedRefreshTokenEnc, expectedAccessTokenEnc]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+  if (expectedRefreshTokenEnc !== undefined) {
+    const res = await query(
+      `UPDATE social_accounts
+       SET status = 'needs_reconnect', last_error = $2, updated_at = NOW()
+       WHERE id = $1
+         AND refresh_token_enc IS NOT DISTINCT FROM $3`,
+      [accountId, reason, expectedRefreshTokenEnc]
+    );
+    return (res.rowCount ?? 0) > 0;
+  }
+  const res = await query(
     `UPDATE social_accounts
      SET status = 'needs_reconnect', last_error = $2, updated_at = NOW()
      WHERE id = $1`,
     [accountId, reason]
   );
+  return (res.rowCount ?? 0) > 0;
 }
 
 /**

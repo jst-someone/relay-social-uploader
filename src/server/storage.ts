@@ -295,15 +295,23 @@ export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): P
       return { stream: res.Body as Readable, contentLength: Number(res.ContentLength ?? 0) };
     }
   );
+  return readPausedStreamToBuffer(stream, DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS, abortSignal);
+}
+
+export function readPausedStreamToBuffer(
+  stream: Readable,
+  idleTimeoutMs = DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS,
+  abortSignal?: AbortSignal
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   let idleTimer: NodeJS.Timeout | undefined;
   const resetIdle = (rejectFn: (e: Error) => void) => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
-      const err = new Error(`Backblaze B2 buffer read idle for ${DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS}ms.`);
+      const err = new Error(`Backblaze B2 buffer read idle for ${idleTimeoutMs}ms.`);
       stream.destroy(err);
       rejectFn(err);
-    }, DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS);
+    }, idleTimeoutMs);
     idleTimer.unref?.();
   };
   return new Promise<Buffer>((resolve, reject) => {
@@ -312,6 +320,7 @@ export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): P
       if (settled) return;
       settled = true;
       if (idleTimer) clearTimeout(idleTimer);
+      abortSignal?.removeEventListener("abort", onAbort);
       reject(err);
     };
     const onAbort = () => {
@@ -336,9 +345,11 @@ export async function getObjectBuffer(key: string, abortSignal?: AbortSignal): P
       resolve(Buffer.concat(chunks));
     });
     stream.once("error", (err) => {
-      abortSignal?.removeEventListener("abort", onAbort);
       fail(err);
     });
+    // getObjectStream() pauses the stream after attaching its idle listener to prevent data loss;
+    // resume explicitly now that our data/end/error handlers are attached.
+    stream.resume();
   });
 }
 
