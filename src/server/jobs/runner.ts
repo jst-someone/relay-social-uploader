@@ -82,20 +82,63 @@ export function computeBackoffMs(attempts: number): number {
   return capped + jitter;
 }
 
+export function formatErrorWithCause(err: unknown): string {
+  const parts: string[] = [];
+  let cur: unknown = err;
+  for (let depth = 0; depth < 3 && cur; depth++) {
+    if (cur instanceof Error) {
+      const code = (cur as { code?: unknown }).code;
+      const piece =
+        typeof code === "string" && code && !cur.message.includes(code)
+          ? `${code}: ${cur.message}`
+          : cur.message || cur.name;
+      if (piece && !parts.includes(piece)) parts.push(piece);
+      cur = (cur as { cause?: unknown }).cause;
+    } else if (typeof cur === "object" && cur !== null) {
+      const obj = cur as { code?: unknown; message?: unknown };
+      const piece = [obj.code, obj.message].filter((v) => typeof v === "string" && v).join(": ");
+      if (piece && !parts.includes(piece)) parts.push(piece);
+      break;
+    } else {
+      const s = String(cur);
+      if (s && !parts.includes(s)) parts.push(s);
+      break;
+    }
+  }
+  return parts.length > 1 ? `${parts[0]} (cause: ${parts.slice(1).join(" -> ")})` : parts[0] || String(err);
+}
+
 export function isTransientNetworkError(err: unknown): boolean {
-  if (!(err instanceof Error)) return false;
-  const msg = `${err.name} ${err.message}`.toLowerCase();
-  return (
-    msg.includes("econnreset") ||
-    msg.includes("etimedout") ||
-    msg.includes("enotfound") ||
-    msg.includes("eai_again") ||
-    msg.includes("fetch failed") ||
-    msg.includes("socket hang up") ||
-    msg.includes("networkerror") ||
-    msg.includes("timed out") ||
-    msg.includes("aborterror")
-  );
+  let cur: unknown = err;
+  for (let depth = 0; depth < 4 && cur; depth++) {
+    if (typeof cur !== "object" || cur === null) break;
+    const e = cur as { name?: unknown; message?: unknown; code?: unknown; cause?: unknown };
+    const msg = `${typeof e.name === "string" ? e.name : ""} ${typeof e.code === "string" ? e.code : ""} ${typeof e.message === "string" ? e.message : ""}`.toLowerCase();
+    if (
+      msg.includes("econnreset") ||
+      msg.includes("econnrefused") ||
+      msg.includes("epipe") ||
+      msg.includes("etimedout") ||
+      msg.includes("enotfound") ||
+      msg.includes("eai_again") ||
+      msg.includes("fetch failed") ||
+      msg.includes("socket hang up") ||
+      msg.includes("networkerror") ||
+      msg.includes("timed out") ||
+      msg.includes("aborterror") ||
+      msg.includes("terminated") ||
+      msg.includes("other side closed") ||
+      msg.includes("premature close") ||
+      msg.includes("und_err_socket") ||
+      msg.includes("und_err_body_timeout") ||
+      msg.includes("und_err_headers_timeout") ||
+      msg.includes("und_err_connect_timeout")
+    ) {
+      return true;
+    }
+    cur = e.cause;
+  }
+  return false;
 }
 
 interface ClaimedJobRow {
@@ -904,7 +947,7 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
             })
           : new ProviderError({
               code: isTransientNetworkError(err) ? "NETWORK_ERROR" : "UNEXPECTED_ERROR",
-              message: err instanceof Error ? err.message : String(err),
+              message: formatErrorWithCause(err),
               retryable: isTransientNetworkError(err)
             });
 

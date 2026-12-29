@@ -47,6 +47,12 @@ export class BodySizeExceededError extends Error {
  * oversized upstream payloads cannot exhaust server memory.
  */
 async function readResponseTextCapped(res: Response, maxBytes: number): Promise<string> {
+  // Bodyless statuses (notably YouTube's 308 Resume Incomplete) only carry headers;
+  // avoid reading streams that upstream may abruptly close with undici "terminated".
+  if (res.status === 204 || res.status === 304 || res.status === 308) {
+    await res.body?.cancel?.().catch(() => undefined);
+    return "";
+  }
   const contentLen = Number(res.headers?.get?.("content-length") ?? "0");
   if (Number.isFinite(contentLen) && contentLen > maxBytes) {
     await res.body?.cancel?.().catch(() => undefined);

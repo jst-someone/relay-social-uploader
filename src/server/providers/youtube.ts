@@ -243,6 +243,16 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
   let offset = ctx.uploadOffset;
   let videoId = ctx.remoteId;
 
+  const wrapStepError = (step: string, err: unknown): never => {
+    if (err instanceof ProviderError) throw err;
+    const baseMsg = err instanceof Error ? err.message : String(err);
+    const wrapped = new Error(`YouTube ${step}: ${baseMsg}`);
+    (wrapped as { cause?: unknown }).cause = err instanceof Error && (err as { cause?: unknown }).cause
+      ? (err as { cause?: unknown }).cause
+      : err;
+    throw wrapped;
+  };
+
   if (!videoId) {
     if (!sessionUrl) {
       const initUrl = new URL("https://www.googleapis.com/upload/youtube/v3/videos");
@@ -286,7 +296,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         },
         undefined,
         fetchFn
-      );
+      ).catch((err) => wrapStepError("init", err));
 
       if (!initRes.ok) {
         throw classifyHttpError(initRes.status, initText, "YOUTUBE_INIT_FAILED");
@@ -321,7 +331,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         },
         undefined,
         fetchFn
-      );
+      ).catch((err) => wrapStepError(`probe (${offset}/${ctx.sizeBytes})`, err));
 
       if (probeRes.status === 200 || probeRes.status === 201) {
         const doneData = safeJsonParse<{ id?: string }>(probeText, {
@@ -362,8 +372,12 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     while (!videoId && offset < ctx.sizeBytes) {
       const endInclusive = Math.min(offset + YOUTUBE_CHUNK_BYTES, ctx.sizeBytes) - 1;
       const chunkLen = endInclusive - offset + 1;
-      const stream = await ctx.getRangeStream(offset, endInclusive);
-      const chunkBuffer = await readStreamToBuffer(stream);
+      const stream = await ctx
+        .getRangeStream(offset, endInclusive)
+        .catch((err) => wrapStepError(`B2 range open (${offset}-${endInclusive})`, err));
+      const chunkBuffer = await readStreamToBuffer(stream).catch((err) =>
+        wrapStepError(`B2 range read (${offset}-${endInclusive})`, err)
+      );
 
       const { res: putRes, text: putText } = await fetchTextWithTimeout(
         sessionUrl,
@@ -380,7 +394,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
         },
         UPLOAD_FETCH_TIMEOUT_MS,
         fetchFn
-      );
+      ).catch((err) => wrapStepError(`chunk PUT (${offset}-${endInclusive}/${ctx.sizeBytes})`, err));
 
       if (putRes.status === 308) {
         const confirmed = parseRangeHeaderEnd(putRes.headers.get("range"));
@@ -427,27 +441,36 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
     });
   }
 
-  // Step 3: Optional custom thumbnail upload (only once right after upload — never repeat on scheduled checks)
+  // Step 3: Optional custom thumbnail upload (only once right after upload — never fail the video on thumbnail errors)
   if (ctx.coverKey && !wasAlreadyUploaded) {
-    const coverBuf = await ctx.getCoverBuffer();
-    if (coverBuf) {
-      const thumbRes = await fetchWithTimeout(
-        `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}`,
-        {
-          method: "POST",
-          headers: {
-            Authorization: `Bearer ${ctx.accessToken}`,
-            "Content-Type": coverMimeTypeFromKey(ctx.coverKey)
+    try {
+      const coverBuf = await ctx.getCoverBuffer();
+      if (coverBuf) {
+        const thumbRes = await fetchWithTimeout(
+          `https://www.googleapis.com/upload/youtube/v3/thumbnails/set?videoId=${encodeURIComponent(videoId)}`,
+          {
+            method: "POST",
+            headers: {
+              Authorization: `Bearer ${ctx.accessToken}`,
+              "Content-Type": coverMimeTypeFromKey(ctx.coverKey)
+            },
+            body: coverBuf,
+            signal: ctx.signal
           },
-          body: coverBuf,
-          signal: ctx.signal
-        },
-        undefined,
-        fetchFn
-      );
-      if (!thumbRes.ok) {
-        console.warn(`[youtube] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
+          undefined,
+          fetchFn
+        );
+        await thumbRes.body?.cancel?.().catch(() => undefined);
+        if (!thumbRes.ok) {
+          console.warn(`[youtube] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
+        }
       }
+    } catch (thumbErr) {
+      if (ctx.signal?.aborted) throw thumbErr;
+      console.warn(
+        `[youtube] Thumbnail upload failed for ${videoId} (continuing):`,
+        thumbErr instanceof Error ? thumbErr.message : thumbErr
+      );
     }
   }
 
@@ -461,7 +484,7 @@ export async function publishToYouTube(ctx: PostJobContext): Promise<PublishOutc
       },
       undefined,
       fetchFn
-    );
+    ).catch((err) => wrapStepError(`read-back (${videoId})`, err));
 
   let { res: checkRes, text: checkText } = await readYouTubeStatus();
 
