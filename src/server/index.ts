@@ -126,6 +126,9 @@ async function main() {
 
   // Secret-protected internal cron endpoint (call every 10 min on Render free)
   app.use("/internal", requireReady, wrapAsyncRouter(internalRouter));
+  app.use("/internal/*", (_req, res) => {
+    res.status(404).json({ error: "Internal route not found." });
+  });
 
   // API routes (all wrapped so async rejections hit Express error middleware instead of crashing)
   app.use("/api", requireReady);

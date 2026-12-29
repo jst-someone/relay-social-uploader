@@ -11,7 +11,8 @@ import {
 test("isNumericOnlyFilename identifies Android/phone numeric IDs without flagging normal names", () => {
   assert.equal(isNumericOnlyFilename("1000012345.mp4"), true);
   assert.equal(isNumericOnlyFilename("1766987654321.mov"), true);
-  assert.equal(isNumericOnlyFilename("1234.webm"), true);
+  assert.equal(isNumericOnlyFilename("20261229.mp4"), false);
+  assert.equal(isNumericOnlyFilename("1234.webm"), false);
   assert.equal(isNumericOnlyFilename("summer_trip_2026.mp4"), false);
   assert.equal(isNumericOnlyFilename("ep12.mp4"), false);
   assert.equal(isNumericOnlyFilename("video12345.mp4"), false);

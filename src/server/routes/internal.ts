@@ -91,7 +91,11 @@ export function setInProcessTimerCount(count: number): void {
   inProcessTimerCount = count;
 }
 
-internalRouter.post("/tick", async (req, res) => {
+internalRouter.all("/tick", async (req, res) => {
+  if (req.method !== "POST" && req.method !== "GET") {
+    res.status(405).json({ error: "Method not allowed." });
+    return;
+  }
   const provided = req.header("x-cron-secret") || "";
   if (!config.cronSecret || !timingSafeEqualStr(provided, config.cronSecret)) {
     res.status(401).json({ error: "Unauthorized cron tick." });
@@ -102,16 +106,11 @@ internalRouter.post("/tick", async (req, res) => {
   const admission = tryAcquireCronTick();
   const attemptIso = new Date().toISOString();
   if (!admission.acquired) {
-    const priorStatus = await readSchedulerStatus();
     await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
     res.json({
       ok: true,
       inProgress: true,
-      skippedOverlap: true,
-      runningForMs: admission.runningForMs ?? 0,
-      lastAttemptAt: attemptIso,
-      lastCronTickAt: priorStatus.lastCronTickAt ?? null,
-      inProcessTimerCount
+      skippedOverlap: true
     });
     return;
   }
@@ -120,7 +119,6 @@ internalRouter.post("/tick", async (req, res) => {
     console.warn(`[internal] Previous cron tick appeared hung (${Math.round((admission.runningForMs ?? 0) / 1000)}s); allowing recovery tick.`);
   }
 
-  const priorStatus = await readSchedulerStatus();
   await patchSchedulerStatus({ lastAttemptAt: attemptIso, inProcessTimerCount });
   const forceCleanup = req.query.cleanup === "1";
   const collectAnalytics = req.query.analytics === "1";
@@ -198,17 +196,15 @@ internalRouter.post("/tick", async (req, res) => {
       });
     }
 
+    // Keep HTTP body tiny (<150 bytes) for external cron monitors (e.g. cron-job.org);
+    // full error details are saved to app_settings.scheduler_status and logged above.
     return {
       ok: !hadError,
-      ...(hadError ? { errors } : {}),
-      lastAttemptAt: attemptIso,
-      lastCronTickAt: completedAt ?? status.lastCronTickAt ?? priorStatus.lastCronTickAt ?? null,
-      inProcessTimerCount,
-      tokensRefreshed,
-      automated,
+      ...(hadError ? { errorCount: errors.length } : {}),
       processed,
+      automated,
       cleaned,
-      cleanupDue,
+      tokensRefreshed,
       analyticsSaved
     };
   })();
@@ -223,15 +219,9 @@ internalRouter.post("/tick", async (req, res) => {
   let timeoutHandle: NodeJS.Timeout | undefined;
   const raceResult = await Promise.race([
     runPromise,
-    new Promise<{ ok: true; inProgress: true; lastAttemptAt: string; lastCronTickAt: string | null }>((resolve) => {
+    new Promise<{ ok: true; inProgress: true }>((resolve) => {
       timeoutHandle = setTimeout(
-        () =>
-          resolve({
-            ok: true,
-            inProgress: true,
-            lastAttemptAt: attemptIso,
-            lastCronTickAt: priorStatus.lastCronTickAt ?? null
-          }),
+        () => resolve({ ok: true, inProgress: true }),
         CRON_RESPONSE_WAIT_MS
       );
       timeoutHandle.unref?.();

@@ -54,7 +54,14 @@ import {
   youtubeTagsCharCount
 } from "../../shared/validation";
 import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
-import { api, ApiError, computeFileSha256, uploadChunkWithProgress } from "../api";
+import {
+  acquireUploadWakeLock,
+  api,
+  ApiError,
+  computeFileSha256,
+  uploadChunkWithProgress,
+  waitForForegroundAndOnline
+} from "../api";
 import { RollingSpeedTracker, uploadPartsInParallel } from "../uploadPool";
 import {
   deriveCleanVideoTitle,
@@ -796,6 +803,7 @@ export function ComposePage({
       }, 1000);
 
       let completedParts: Array<{ partNumber: number; etag: string }>;
+      const releaseWakeLock = await acquireUploadWakeLock();
       try {
         completedParts = await uploadPartsInParallel({
           partCount: init.partCount,
@@ -826,7 +834,11 @@ export function ComposePage({
                   return nextUrl;
                 },
                 onRetry: (attempt, maxAttempts, reason) => {
-                  notify(`Part ${partNumber}: ${reason} Retrying (${attempt}/${maxAttempts})...`, "info");
+                  if (reason.includes("background")) {
+                    notify("Upload paused while Chrome is in background — it will resume automatically.", "info");
+                  } else {
+                    notify(`Part ${partNumber}: ${reason} Retrying (${attempt}/${maxAttempts})...`, "info");
+                  }
                 }
               }
             );
@@ -842,6 +854,7 @@ export function ComposePage({
           }
         });
       } finally {
+        releaseWakeLock();
         window.clearInterval(stallTimer);
       }
 
@@ -856,6 +869,7 @@ export function ComposePage({
       let lastCompleteErr: unknown = null;
       for (let attempt = 1; attempt <= 3; attempt++) {
         try {
+          await waitForForegroundAndOnline(controller.signal);
           complete = await api.completeUpload(
             init.videoId,
             completedParts,
@@ -863,10 +877,12 @@ export function ComposePage({
           );
           break;
         } catch (compErr) {
+          if (compErr instanceof DOMException && compErr.name === "AbortError") throw compErr;
           lastCompleteErr = compErr;
           const isClientError =
             compErr instanceof ApiError && compErr.status >= 400 && compErr.status < 500 && compErr.status !== 409 && compErr.status !== 429;
           if (isClientError || attempt >= 3) break;
+          await waitForForegroundAndOnline(controller.signal);
           await new Promise<void>((resolve) => setTimeout(resolve, 1000 * attempt));
         }
       }

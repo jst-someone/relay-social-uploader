@@ -26,11 +26,12 @@ export function deriveCleanVideoTitle(filename: string): string {
 
 /**
  * Returns true for numeric-only camera/MediaStore IDs such as Android Photo Picker's
- * "1000012345.mp4" or timestamp filenames like "1766987654321.mp4".
+ * "1000012345.mp4" or 13-digit epoch timestamps like "1766987654321.mp4".
+ * Shorter numbers and 8-digit dates (e.g. "20261229.mp4", "1234.mp4") are treated as normal names.
  */
 export function isNumericOnlyFilename(filename: string): boolean {
   const base = filename.replace(/\.[^.]+$/, "").trim();
-  return /^\d{4,}$/.test(base);
+  return /^\d{9,}$/.test(base);
 }
 
 export interface LocalVideoProbeResult {
@@ -52,7 +53,7 @@ export async function readLocalVideoMetadataAndThumb(
     const vid = document.createElement("video");
     vid.muted = true;
     vid.playsInline = true;
-    vid.preload = "auto";
+    vid.preload = "metadata";
     let settled = false;
     let probe: LocalVideoProbeResult | undefined;
 

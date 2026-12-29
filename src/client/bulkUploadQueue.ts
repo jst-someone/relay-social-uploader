@@ -1,4 +1,10 @@
-import { api, computeFileSha256, uploadChunkWithProgress } from "./api";
+import {
+  acquireUploadWakeLock,
+  api,
+  computeFileSha256,
+  uploadChunkWithProgress,
+  waitForForegroundAndOnline
+} from "./api";
 import { RollingSpeedTracker, uploadPartsInParallel } from "./uploadPool";
 import {
   deriveCleanVideoTitle,
@@ -274,6 +280,7 @@ async function processBulkQueue(): Promise<void> {
         }, 1000);
 
         let parts: Array<{ partNumber: number; etag: string }>;
+        const releaseWakeLock = await acquireUploadWakeLock();
         try {
           parts = await uploadPartsInParallel({
             partCount: init.partCount,
@@ -302,8 +309,12 @@ async function processBulkQueue(): Promise<void> {
                     urlMap.set(pNum, nextUrl);
                     return nextUrl;
                   },
-                  onRetry: (attempt, maxAttempts) => {
-                    updateItem(id, { status: `Retrying ${attempt}/${maxAttempts}` });
+                  onRetry: (attempt, maxAttempts, reason) => {
+                    updateItem(id, {
+                      status: reason.includes("background")
+                        ? "Paused (background)"
+                        : `Retrying ${attempt}/${maxAttempts}`
+                    });
                   }
                 }
               );
@@ -314,6 +325,7 @@ async function processBulkQueue(): Promise<void> {
             }
           });
         } finally {
+          releaseWakeLock();
           window.clearInterval(stallTimer);
         }
 
@@ -325,12 +337,15 @@ async function processBulkQueue(): Promise<void> {
         let lastErr: unknown = null;
         for (let attempt = 1; attempt <= 3; attempt++) {
           try {
+            await waitForForegroundAndOnline(controller.signal);
             completeRes = await api.completeUpload(init.videoId, parts, clientProbe);
             break;
           } catch (compErr) {
+            if (compErr instanceof DOMException && compErr.name === "AbortError") throw compErr;
             lastErr = compErr;
             if (attempt < 3) {
               updateItem(id, { status: `Finalizing (${attempt}/3)...` });
+              await waitForForegroundAndOnline(controller.signal);
               await new Promise<void>((r) => setTimeout(r, 1000 * attempt));
             }
           }

@@ -40,13 +40,16 @@ test("findNextFreeSlotUtc resolves daily slot cleanly across DST fall-back", () 
   assert.equal(next.toISOString(), "2026-11-01T14:00:00.000Z");
 });
 
-test("internal cron tick guards overlaps, stamps lastCleanupAt after success, and reports errors", () => {
+test("internal cron tick guards overlaps, stamps lastCleanupAt after success, supports GET/POST, and returns compact JSON", () => {
   const root = process.cwd();
   const internalSrc = fs.readFileSync(path.join(root, "src/server/routes/internal.ts"), "utf8");
+  const indexSrc = fs.readFileSync(path.join(root, "src/server/index.ts"), "utf8");
 
+  assert.match(internalSrc, /internalRouter\.all\("\/tick"/);
   assert.match(internalSrc, /if \(tickInFlight\)/);
   assert.match(internalSrc, /skippedOverlap:\s*true/);
-  assert.match(internalSrc, /tickInFlight = false;/);
+  assert.match(internalSrc, /releaseCronTick\(runId\)/);
+  assert.match(indexSrc, /app\.use\("\/internal\/\*"/);
 
   const runCleanupIdx = internalSrc.indexOf("cleaned = await runR2Cleanup();");
   const stampIdx = internalSrc.indexOf("await patchSchedulerStatus({ lastCleanupAt: new Date().toISOString() });");
@@ -55,7 +58,7 @@ test("internal cron tick guards overlaps, stamps lastCleanupAt after success, an
     "lastCleanupAt must only be stamped after runR2Cleanup() succeeds"
   );
   assert.match(internalSrc, /\[internal\] Token refresh error:/);
-  assert.match(internalSrc, /\.\.\.\(hadError \? \{ errors \} : \{\}\)/);
+  assert.match(internalSrc, /\.\.\.\(hadError \? \{ errorCount: errors\.length \} : \{\}\)/);
 });
 
 test("calendar routes use STALE_LOCK_MINUTES and block rescheduling already-uploaded native posts", () => {

@@ -10,7 +10,20 @@ import {
   registerBulkQueueCallbacks,
   removeBulkQueueItem
 } from "../src/client/bulkUploadQueue.js";
+import {
+  acquireUploadWakeLock,
+  isAppBackgroundedOrOffline,
+  waitForForegroundAndOnline
+} from "../src/client/api.js";
 import { isTransientNetworkError } from "../src/server/jobs/runner.js";
+
+test("waitForForegroundAndOnline resolves immediately in Node/foreground and acquireUploadWakeLock is safe without navigator.wakeLock", async () => {
+  assert.equal(isAppBackgroundedOrOffline(), false);
+  await waitForForegroundAndOnline();
+  const release = await acquireUploadWakeLock();
+  assert.equal(typeof release, "function");
+  release();
+});
 
 test("bulkUploadQueue: deduplicates files by name:size:lastModified and rejects unsupported files", async () => {
   const notices: Array<{ msg: string; kind: string }> = [];

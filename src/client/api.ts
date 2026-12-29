@@ -448,10 +448,74 @@ export interface UploadChunkOptions {
 
 class RetryableUploadError extends Error {
   readonly refreshUrl: boolean;
-  constructor(message: string, refreshUrl = false) {
+  readonly pausedInBackground: boolean;
+  constructor(message: string, refreshUrl = false, pausedInBackground = false) {
     super(message);
     this.name = "RetryableUploadError";
     this.refreshUrl = refreshUrl;
+    this.pausedInBackground = pausedInBackground;
+  }
+}
+
+export function isAppBackgroundedOrOffline(): boolean {
+  const hidden = typeof document !== "undefined" && document.visibilityState === "hidden";
+  const offline = typeof navigator !== "undefined" && navigator.onLine === false;
+  return hidden || offline;
+}
+
+export function waitForForegroundAndOnline(signal?: AbortSignal): Promise<void> {
+  if (!isAppBackgroundedOrOffline()) return Promise.resolve();
+  return new Promise((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException("Upload aborted", "AbortError"));
+      return;
+    }
+    const cleanup = () => {
+      if (typeof document !== "undefined") {
+        document.removeEventListener("visibilitychange", check);
+      }
+      if (typeof window !== "undefined") {
+        window.removeEventListener("online", check);
+        window.removeEventListener("focus", check);
+      }
+      if (signal) {
+        signal.removeEventListener("abort", onAbort);
+      }
+    };
+    const check = () => {
+      if (!isAppBackgroundedOrOffline()) {
+        cleanup();
+        resolve();
+      }
+    };
+    const onAbort = () => {
+      cleanup();
+      reject(new DOMException("Upload aborted", "AbortError"));
+    };
+    if (typeof document !== "undefined") {
+      document.addEventListener("visibilitychange", check);
+    }
+    if (typeof window !== "undefined") {
+      window.addEventListener("online", check);
+      window.addEventListener("focus", check);
+    }
+    if (signal) {
+      signal.addEventListener("abort", onAbort, { once: true });
+    }
+  });
+}
+
+export async function acquireUploadWakeLock(): Promise<() => void> {
+  try {
+    const wl = (navigator as unknown as { wakeLock?: { request?: (t: string) => Promise<{ release?: () => Promise<void> }> } })
+      ?.wakeLock;
+    if (!wl?.request) return () => {};
+    const sentinel = await wl.request("screen");
+    return () => {
+      void sentinel?.release?.().catch(() => undefined);
+    };
+  } catch {
+    return () => {};
   }
 }
 
@@ -495,7 +559,14 @@ function uploadChunkOnce(
       if (idleTimer !== null) clearTimeout(idleTimer);
       idleTimer = setTimeout(() => {
         xhr.abort();
-        fail(new RetryableUploadError("Upload stalled with no progress."));
+        const bg = isAppBackgroundedOrOffline();
+        fail(
+          new RetryableUploadError(
+            bg ? "Upload paused while Chrome was in background." : "Upload stalled with no progress.",
+            false,
+            bg
+          )
+        );
       }, idleTimeoutMs);
     };
 
@@ -521,7 +592,16 @@ function uploadChunkOnce(
         if (idleTimer !== null) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           xhr.abort();
-          fail(new RetryableUploadError("Timed out waiting for Backblaze B2 confirmation response after uploading chunk."));
+          const bg = isAppBackgroundedOrOffline();
+          fail(
+            new RetryableUploadError(
+              bg
+                ? "Upload paused while Chrome was in background."
+                : "Timed out waiting for Backblaze B2 confirmation response after uploading chunk.",
+              false,
+              bg
+            )
+          );
         }, Math.max(idleTimeoutMs, 120_000));
       } else {
         resetIdleTimer();
@@ -549,10 +629,14 @@ function uploadChunkOnce(
       }
     };
     xhr.onerror = () => {
+      const bg = isAppBackgroundedOrOffline();
       fail(
         new RetryableUploadError(
-          "Network error while uploading video chunk to Backblaze B2.",
-          false
+          bg
+            ? "Upload paused while Chrome was in background or offline."
+            : "Network error while uploading video chunk to Backblaze B2.",
+          false,
+          bg
         )
       );
     };
@@ -590,22 +674,40 @@ export async function uploadChunkWithProgress(
   signal?: AbortSignal,
   options?: UploadChunkOptions
 ): Promise<string> {
-  const maxAttempts = options?.maxAttempts ?? 4;
+  const maxAttempts = options?.maxAttempts ?? 6;
   const idleTimeoutMs = options?.idleTimeoutMs ?? 60_000;
   let currentUrl = url;
+  let backgroundPauses = 0;
 
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     try {
+      await waitForForegroundAndOnline(signal);
       return await uploadChunkOnce(currentUrl, chunk, onProgress, signal, idleTimeoutMs);
     } catch (err) {
       if (err instanceof DOMException && err.name === "AbortError") throw err;
-      if (!(err instanceof RetryableUploadError) || attempt >= maxAttempts) {
-        if (err instanceof RetryableUploadError) {
-          throw new Error(
-            `${err.message} Failed after ${maxAttempts} attempts — check your internet connection and verify Backblaze B2 CORS allows PUT from this site with "exposeHeaders": ["ETag"].`
-          );
-        }
+      if (!(err instanceof RetryableUploadError)) {
         throw err;
+      }
+
+      const isBackgroundPause = err.pausedInBackground || isAppBackgroundedOrOffline();
+      if (isBackgroundPause && backgroundPauses < 25) {
+        backgroundPauses += 1;
+        attempt -= 1; // Don't burn network retries while Chrome is minimized/offline
+        onProgress(0);
+        options?.onRetry?.(
+          Math.max(1, attempt),
+          maxAttempts,
+          "Paused (Chrome in background) — will resume automatically"
+        );
+        await waitForForegroundAndOnline(signal);
+        await sleepAbortable(800, signal);
+        continue;
+      }
+
+      if (attempt >= maxAttempts) {
+        throw new Error(
+          `${err.message} Failed after ${maxAttempts} attempts — check your internet connection and verify Backblaze B2 CORS allows PUT from this site with "exposeHeaders": ["ETag"].`
+        );
       }
 
       onProgress(0);

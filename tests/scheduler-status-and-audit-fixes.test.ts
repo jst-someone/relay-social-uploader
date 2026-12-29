@@ -16,7 +16,8 @@ test("Scheduler status: live polling, attempt/error diagnostics, and honest 20s 
   assert.match(authSrc, /lastCronErrors/);
 
   assert.match(internalSrc, /lastTickErrors:\s*errors\.slice\(0, 5\)/);
-  assert.match(internalSrc, /lastCronTickAt:\s*priorStatus\.lastCronTickAt \?\? null/);
+  assert.match(internalSrc, /resolve\(\{\s*ok:\s*true,\s*inProgress:\s*true\s*\}\)/);
+  assert.match(internalSrc, /patchSchedulerStatus\(\{\s*lastAttemptAt:\s*attemptIso/);
 
   assert.match(appSrc, /api\s*\n?\s*\.getConfig\(\)/);
   assert.match(appSrc, /visibilitychange/);
