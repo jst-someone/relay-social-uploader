@@ -101,10 +101,19 @@ export async function readLocalVideoMetadataAndThumb(
     };
 
     vid.onloadedmetadata = () => {
+      const rawDur = Number.isFinite(vid.duration) && vid.duration > 0 && vid.duration <= 86_400
+        ? Number(vid.duration.toFixed(2))
+        : null;
+      const rawW = Number.isFinite(vid.videoWidth) && vid.videoWidth > 0 && vid.videoWidth <= 16_384
+        ? Math.round(vid.videoWidth)
+        : null;
+      const rawH = Number.isFinite(vid.videoHeight) && vid.videoHeight > 0 && vid.videoHeight <= 16_384
+        ? Math.round(vid.videoHeight)
+        : null;
       probe = {
-        durationSec: Number.isFinite(vid.duration) ? Number(vid.duration.toFixed(2)) : null,
-        width: vid.videoWidth || null,
-        height: vid.videoHeight || null
+        durationSec: rawDur,
+        width: rawW,
+        height: rawH
       };
       if (!captureThumb) {
         finish(null);

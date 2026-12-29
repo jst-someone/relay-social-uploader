@@ -727,6 +727,40 @@ videosRouter.post("/:id/publish", async (req, res) => {
         ["queued", "uploading", "processing", "scheduled", "paused"].includes(prior.status);
 
       if (priorIsActive) {
+        if (
+          parsed.data.saveAsDraft &&
+          prior.status === "paused" &&
+          !prior.remote_id &&
+          !prior.container_id
+        ) {
+          const upd = await client.query<PostDbRow>(
+            `UPDATE platform_posts
+             SET metadata_json = $2::jsonb,
+                 scheduled_for = $3,
+                 updated_at = NOW()
+             WHERE id = $1 AND status = 'paused' AND remote_id IS NULL AND container_id IS NULL
+             RETURNING *`,
+            [prior.id, JSON.stringify(e.metadata), isFutureScheduled ? e.scheduledFor : null]
+          );
+          if (upd.rows[0]) {
+            createdRows.push({
+              ...upd.rows[0],
+              account_name: acc.name,
+              account_username: acc.username
+            });
+            results.push({
+              accountId: e.accountId,
+              platform: e.platform,
+              accountName: acc.name,
+              accountUsername: acc.username,
+              status: "created",
+              postId: upd.rows[0].id,
+              postStatus: upd.rows[0].status,
+              publishedUrl: upd.rows[0].published_url
+            });
+            continue;
+          }
+        }
         results.push({
           accountId: e.accountId,
           platform: e.platform,
@@ -999,7 +1033,16 @@ videosRouter.post("/:id/restore", async (req, res) => {
     storage_key: string;
     upload_status: string;
     r2_deleted_at: Date | null;
-  }>(`SELECT storage_key, upload_status, r2_deleted_at FROM videos WHERE id = $1`, [id]);
+    size_bytes: string | number;
+    video_codec: string | null;
+    width: number | null;
+    height: number | null;
+    duration_sec: string | number | null;
+  }>(
+    `SELECT storage_key, upload_status, r2_deleted_at, size_bytes, video_codec, width, height, duration_sec
+     FROM videos WHERE id = $1`,
+    [id]
+  );
   if (rowRes.rowCount === 0) {
     res.status(404).json({ error: "Video not found." });
     return;
@@ -1016,8 +1059,9 @@ videosRouter.post("/:id/restore", async (req, res) => {
     return;
   }
   const { headObject } = await import("../storage.js");
+  let meta: { sizeBytes: number; contentType: string | null };
   try {
-    await headObject(row.storage_key, AbortSignal.timeout(15_000));
+    meta = await headObject(row.storage_key, AbortSignal.timeout(15_000));
   } catch (err) {
     if (isB2NotFoundError(err)) {
       res.status(409).json({ error: "Video object no longer exists in Backblaze B2 and cannot be restored." });
@@ -1026,9 +1070,23 @@ videosRouter.post("/:id/restore", async (req, res) => {
     res.status(503).json({ error: "Temporary Backblaze B2 error verifying video existence. Please retry." });
     return;
   }
+  const expectedSize = Number(row.size_bytes);
+  if (meta.sizeBytes <= 0 || (expectedSize > 0 && meta.sizeBytes !== expectedSize)) {
+    res.status(409).json({
+      error: `Video object size in Backblaze B2 (${meta.sizeBytes} bytes) does not match expected size (${expectedSize} bytes).`
+    });
+    return;
+  }
+  const hasCompleteProbe =
+    Boolean(row.video_codec) && Boolean(row.width) && Boolean(row.height) && row.duration_sec != null;
+  const targetStatus = hasCompleteProbe ? "uploaded" : "needs_probe";
   await query(
-    `UPDATE videos SET upload_status = 'uploaded', probe_error = NULL, updated_at = NOW() WHERE id = $1 AND upload_status = 'delete_failed'`,
-    [id]
+    `UPDATE videos
+     SET upload_status = $2,
+         probe_error = CASE WHEN $2 = 'needs_probe' THEN COALESCE(probe_error, 'Restored video requires re-probe before publishing.') ELSE NULL END,
+         updated_at = NOW()
+     WHERE id = $1 AND upload_status = 'delete_failed'`,
+    [id, targetStatus]
   );
-  res.json({ ok: true, uploadStatus: "uploaded" });
+  res.json({ ok: true, uploadStatus: targetStatus });
 });

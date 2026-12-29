@@ -169,18 +169,34 @@ calendarRouter.get("/drafts", async (_req, res) => {
   res.json({ drafts });
 });
 
-// DELETE /api/calendar/posts/:id  (delete a saved/paused draft safely)
+// DELETE /api/calendar/posts/:id  (delete a saved/paused draft safely; never orphan remote/native-scheduled posts)
 calendarRouter.delete("/posts/:id", async (req, res) => {
   const id = String(req.params.id);
   const del = await query(
     `DELETE FROM platform_posts
      WHERE id = $1
        AND status = 'paused'
+       AND remote_id IS NULL
+       AND container_id IS NULL
        AND (locked_at IS NULL OR locked_at < NOW() - ($2::text || ' minutes')::interval)
      RETURNING id`,
     [id, String(STALE_LOCK_MINUTES)]
   );
   if (del.rowCount === 0) {
+    const check = await query<{ status: string; remote_id: string | null; container_id: string | null }>(
+      `SELECT status, remote_id, container_id FROM platform_posts WHERE id = $1`,
+      [id]
+    );
+    if (check.rowCount === 0) {
+      res.status(404).json({ error: "Draft not found." });
+      return;
+    }
+    if (check.rows[0].remote_id || check.rows[0].container_id) {
+      res.status(409).json({
+        error: "This post was already uploaded to the platform. Delete or cancel it on the platform first to avoid duplicate or orphaned posts."
+      });
+      return;
+    }
     res.status(409).json({ error: "Only paused/draft posts that are not uploading can be deleted here." });
     return;
   }
@@ -212,11 +228,16 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
     account_username: string | null;
     expires_at: Date | null;
     refresh_expires_at: Date | null;
+    account_status: string;
+    upload_status: string;
+    r2_deleted_at: Date | null;
   }>(
     `SELECT pp.id, pp.platform, pp.status, pp.remote_id, pp.metadata_json, pp.locked_at,
-            sa.name AS account_name, sa.username AS account_username, sa.expires_at, sa.refresh_expires_at
+            sa.name AS account_name, sa.username AS account_username, sa.expires_at, sa.refresh_expires_at,
+            sa.status AS account_status, v.upload_status, v.r2_deleted_at
      FROM platform_posts pp
      JOIN social_accounts sa ON sa.id = pp.social_account_id
+     JOIN videos v ON v.id = pp.video_id
      WHERE pp.id = $1`,
     [id]
   );
@@ -225,6 +246,12 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
     return;
   }
   const existing = existingRes.rows[0];
+  if (!["queued", "scheduled", "paused"].includes(existing.status)) {
+    res.status(409).json({
+      error: `Cannot edit or reschedule a post in status "${existing.status}".`
+    });
+    return;
+  }
   if (
     existing.locked_at &&
     existing.locked_at.getTime() >= Date.now() - STALE_LOCK_MINUTES * 60_000
@@ -233,27 +260,51 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
     return;
   }
 
+  const isNativeScheduledRemote =
+    Boolean(existing.remote_id) &&
+    ((existing.platform === "youtube" &&
+      typeof existing.metadata_json.publishAt === "string" &&
+      existing.metadata_json.publishAt.length > 0) ||
+      (existing.platform === "facebook" &&
+        existing.metadata_json.videoState === "SCHEDULED" &&
+        typeof existing.metadata_json.scheduledPublishTime === "string" &&
+        existing.metadata_json.scheduledPublishTime.length > 0));
+
   const sets: string[] = ["updated_at = NOW()"];
   const params: unknown[] = [id];
   let nextMeta: Record<string, unknown> | null = parsed.data.metadata !== undefined
     ? { ...parsed.data.metadata }
     : null;
 
+  if (nextMeta !== null && isNativeScheduledRemote) {
+    // Never allow metadata-only PATCH to silently alter native schedule fields on already-uploaded YT/FB posts (#15)
+    if (existing.platform === "youtube") {
+      nextMeta.publishAt = existing.metadata_json.publishAt ?? null;
+      nextMeta.privacyStatus = existing.metadata_json.privacyStatus;
+    } else if (existing.platform === "facebook") {
+      nextMeta.videoState = existing.metadata_json.videoState;
+      nextMeta.scheduledPublishTime = existing.metadata_json.scheduledPublishTime ?? null;
+    }
+  }
+
   if (parsed.data.scheduledFor !== undefined) {
     if (parsed.data.scheduledFor !== null) {
-      const isNativeScheduledRemote =
-        Boolean(existing.remote_id) &&
-        ((existing.platform === "youtube" &&
-          typeof existing.metadata_json.publishAt === "string" &&
-          existing.metadata_json.publishAt.length > 0) ||
-          (existing.platform === "facebook" &&
-            existing.metadata_json.videoState === "SCHEDULED" &&
-            typeof existing.metadata_json.scheduledPublishTime === "string" &&
-            existing.metadata_json.scheduledPublishTime.length > 0));
       if (isNativeScheduledRemote) {
         const studio = existing.platform === "youtube" ? "YouTube Studio" : "Meta Business Suite";
         res.status(409).json({
-          error: `This post is already uploaded and natively scheduled on ${existing.platform}. Change the time in ${studio}, or use Publish now.`
+          error: `This post is already uploaded and natively scheduled on ${existing.platform}. Change the time in ${studio}, or use Post now.`
+        });
+        return;
+      }
+      if (existing.r2_deleted_at || existing.upload_status !== "uploaded") {
+        res.status(409).json({
+          error: `Cannot schedule this post because the video is not ready (${existing.r2_deleted_at ? "deleted from storage" : existing.upload_status}).`
+        });
+        return;
+      }
+      if (existing.account_status !== "connected") {
+        res.status(409).json({
+          error: `Reconnect ${existing.platform} (${existing.account_username || existing.account_name}) before scheduling.`
         });
         return;
       }
@@ -310,10 +361,12 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
     sets.push(`metadata_json = $${params.length}::jsonb`);
   }
 
+  // CAS guard: only mutate posts still in an editable state and not locked (#3)
   const updated = await query(
     `UPDATE platform_posts
      SET ${sets.join(", ")}
      WHERE id = $1
+       AND status IN ('queued', 'scheduled', 'paused')
        AND (locked_at IS NULL OR locked_at < NOW() - ($${params.length + 1}::text || ' minutes')::interval)
      RETURNING id, status, scheduled_for`,
     [...params, String(STALE_LOCK_MINUTES)]
@@ -325,11 +378,70 @@ calendarRouter.patch("/posts/:id", async (req, res) => {
   res.json({ ok: true, post: updated.rows[0] });
 });
 
+async function checkPostPublishEligibility(id: string): Promise<{ ok: true; scheduledFor: Date | null } | { ok: false; status: number; error: string }> {
+  const res = await query<{
+    status: string;
+    scheduled_for: Date | null;
+    account_status: string;
+    account_name: string;
+    account_username: string | null;
+    platform: Platform;
+    expires_at: Date | null;
+    upload_status: string;
+    r2_deleted_at: Date | null;
+  }>(
+    `SELECT pp.status, pp.scheduled_for,
+            sa.status AS account_status, sa.name AS account_name, sa.username AS account_username,
+            pp.platform, sa.expires_at,
+            v.upload_status, v.r2_deleted_at
+     FROM platform_posts pp
+     JOIN social_accounts sa ON sa.id = pp.social_account_id
+     JOIN videos v ON v.id = pp.video_id
+     WHERE pp.id = $1`,
+    [id]
+  );
+  if (res.rowCount === 0) {
+    return { ok: false, status: 404, error: "Post not found." };
+  }
+  const r = res.rows[0];
+  if (r.r2_deleted_at || r.upload_status !== "uploaded") {
+    return {
+      ok: false,
+      status: 409,
+      error: `Video is not ready to publish (${r.r2_deleted_at ? "deleted from storage" : r.upload_status}).`
+    };
+  }
+  if (r.account_status !== "connected") {
+    return {
+      ok: false,
+      status: 409,
+      error: `Reconnect ${r.platform} (${r.account_username || r.account_name}) before publishing.`
+    };
+  }
+  if (
+    (r.platform === "facebook" || r.platform === "instagram") &&
+    r.expires_at &&
+    r.expires_at.getTime() <= Date.now()
+  ) {
+    return {
+      ok: false,
+      status: 409,
+      error: `Your ${r.platform} token for ${r.account_username || r.account_name} has expired. Reconnect it in Connections first.`
+    };
+  }
+  return { ok: true, scheduledFor: r.scheduled_for };
+}
+
 // POST /api/calendar/posts/:id/publish-now
 calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
   const id = String(req.params.id);
-  // Strip native provider scheduling fields and switch YouTube to public even if already uploaded
-  // so publish-now genuinely publishes immediately instead of re-parking (#9).
+  const elig = await checkPostPublishEligibility(id);
+  if (!elig.ok) {
+    res.status(elig.status).json({ error: elig.error });
+    return;
+  }
+  // Only switch YouTube to public when it was actually scheduled with a non-null publishAt (#4).
+  // Preserve explicit private/unlisted drafts! Convert FB SCHEDULED/DRAFT to PUBLISHED on post-now.
   const updated = await query(
     `UPDATE platform_posts
      SET status = 'queued',
@@ -339,13 +451,13 @@ calendarRouter.post("/posts/:id/publish-now", async (req, res) => {
          locked_at = NULL,
          lock_token = NULL,
          metadata_json = CASE
-           WHEN platform = 'youtube' AND (metadata_json ? 'publishAt' OR metadata_json->>'privacyStatus' = 'private')
+           WHEN platform = 'youtube' AND COALESCE(metadata_json->>'publishAt', '') <> ''
              THEN jsonb_set(
                     jsonb_set(metadata_json, '{publishAt}', 'null'::jsonb),
                     '{privacyStatus}',
                     '"public"'::jsonb
                   )
-           WHEN platform = 'facebook' AND metadata_json->>'videoState' = 'SCHEDULED'
+           WHEN platform = 'facebook' AND metadata_json->>'videoState' IN ('SCHEDULED', 'DRAFT')
              THEN jsonb_set(
                     jsonb_set(metadata_json, '{videoState}', '"PUBLISHED"'::jsonb),
                     '{scheduledPublishTime}',
@@ -392,6 +504,18 @@ calendarRouter.post("/posts/:id/pause", async (req, res) => {
 // POST /api/calendar/posts/:id/resume
 calendarRouter.post("/posts/:id/resume", async (req, res) => {
   const id = String(req.params.id);
+  const elig = await checkPostPublishEligibility(id);
+  if (!elig.ok) {
+    res.status(elig.status).json({ error: elig.error });
+    return;
+  }
+  // Never silently fire an immediate publish when resuming a draft with a past tentative time (#17)
+  if (elig.scheduledFor && elig.scheduledFor.getTime() <= Date.now()) {
+    res.status(409).json({
+      error: "This draft's scheduled time is in the past. Pick a new future time with Schedule now, or click Post now."
+    });
+    return;
+  }
   const updated = await query(
     `UPDATE platform_posts
      SET status = CASE WHEN scheduled_for IS NOT NULL THEN 'scheduled' ELSE 'queued' END,

@@ -182,34 +182,18 @@ export async function getPresignedGetUrl(
 
 const DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS = 60_000;
 
-export async function getObjectRangeStream(
-  key: string,
-  start: number,
-  endInclusive: number,
-  abortSignal?: AbortSignal
-): Promise<{ stream: Readable; contentLength: number }> {
-  // Only apply header/connect timeout on initial send (not total stream lifetime)
-  const headerSignal = withS3TimeoutSignal(abortSignal, DEFAULT_S3_OP_TIMEOUT_MS);
-  const res = await getB2Client().send(
-    new GetObjectCommand({
-      Bucket: config.b2.bucket,
-      Key: key,
-      Range: `bytes=${start}-${endInclusive}`
-    }),
-    { abortSignal: headerSignal }
-  );
-  if (!res.Body) {
-    throw new Error(`Backblaze B2 returned empty body for range ${start}-${endInclusive}`);
-  }
-  const stream = res.Body as Readable;
+export function attachStreamIdleTimeout(
+  stream: Readable,
+  idleTimeoutMs = DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS
+): () => void {
   let idleTimer: NodeJS.Timeout | undefined;
   const resetIdle = () => {
     if (idleTimer) clearTimeout(idleTimer);
     idleTimer = setTimeout(() => {
       stream.destroy(
-        new Error(`Backblaze B2 stream idle for ${DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS}ms (no progress).`)
+        new Error(`Backblaze B2 stream idle for ${idleTimeoutMs}ms (no progress).`)
       );
-    }, DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS);
+    }, idleTimeoutMs);
     idleTimer.unref?.();
   };
   const cleanup = () => {
@@ -221,16 +205,71 @@ export async function getObjectRangeStream(
   };
   resetIdle();
   stream.on("data", resetIdle);
+  // Keep stream paused until the consumer (for-await / pipe) attaches so no chunks are dropped.
+  if (typeof stream.pause === "function") {
+    stream.pause();
+  }
   stream.once("end", cleanup);
   stream.once("error", cleanup);
   stream.once("close", cleanup);
+  return cleanup;
+}
+
+export async function getObjectRangeStream(
+  key: string,
+  start: number,
+  endInclusive: number,
+  abortSignal?: AbortSignal
+): Promise<{ stream: Readable; contentLength: number }> {
+  // Dedicated header/connect timeout cleared as soon as headers arrive so slow-but-progressing
+  // body reads are never aborted at 60s; parent abortSignal remains wired for lock cancellation.
+  const headerController = new AbortController();
+  const onParentAbort = () =>
+    headerController.abort(abortSignal?.reason ?? new Error("Storage stream aborted."));
   if (abortSignal) {
-    const onParentAbort = () => stream.destroy(abortSignal.reason ?? new Error("Storage stream aborted."));
     if (abortSignal.aborted) {
       onParentAbort();
     } else {
       abortSignal.addEventListener("abort", onParentAbort, { once: true });
-      stream.once("close", () => abortSignal.removeEventListener("abort", onParentAbort));
+    }
+  }
+  const headerTimer = setTimeout(() => {
+    headerController.abort(
+      new Error(`Backblaze B2 range header timed out after ${DEFAULT_S3_OP_TIMEOUT_MS}ms.`)
+    );
+  }, DEFAULT_S3_OP_TIMEOUT_MS);
+  headerTimer.unref?.();
+
+  let res;
+  try {
+    res = await getB2Client().send(
+      new GetObjectCommand({
+        Bucket: config.b2.bucket,
+        Key: key,
+        Range: `bytes=${start}-${endInclusive}`
+      }),
+      { abortSignal: headerController.signal }
+    );
+  } finally {
+    clearTimeout(headerTimer);
+    if (abortSignal) {
+      abortSignal.removeEventListener("abort", onParentAbort);
+    }
+  }
+
+  if (!res.Body) {
+    throw new Error(`Backblaze B2 returned empty body for range ${start}-${endInclusive}`);
+  }
+  const stream = res.Body as Readable;
+  attachStreamIdleTimeout(stream, DEFAULT_S3_STREAM_IDLE_TIMEOUT_MS);
+  if (abortSignal) {
+    const onStreamAbort = () =>
+      stream.destroy(abortSignal.reason ?? new Error("Storage stream aborted."));
+    if (abortSignal.aborted) {
+      onStreamAbort();
+    } else {
+      abortSignal.addEventListener("abort", onStreamAbort, { once: true });
+      stream.once("close", () => abortSignal.removeEventListener("abort", onStreamAbort));
     }
   }
   return {

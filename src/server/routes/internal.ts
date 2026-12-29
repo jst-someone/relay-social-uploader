@@ -79,7 +79,7 @@ internalRouter.post("/tick", async (req, res) => {
       inProgress: true,
       skippedOverlap: true,
       lastAttemptAt: attemptIso,
-      lastCronTickAt: priorStatus.lastCronTickAt ?? attemptIso,
+      lastCronTickAt: priorStatus.lastCronTickAt ?? null,
       inProcessTimerCount
     });
     return;
@@ -94,13 +94,13 @@ internalRouter.post("/tick", async (req, res) => {
     const errors: string[] = [];
     const tokensRefreshed = await refreshExpiringInstagramTokens().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`token_refresh: ${msg}`);
+      errors.push(`token_refresh: ${msg.slice(0, 200)}`);
       console.warn("[internal] Token refresh error:", msg);
       return 0;
     });
     const automated = await runAutomationTick().catch((err) => {
       const msg = err instanceof Error ? err.message : String(err);
-      errors.push(`automation: ${msg}`);
+      errors.push(`automation: ${msg.slice(0, 200)}`);
       console.warn("[internal] Automation tick error:", msg);
       return 0;
     });
@@ -111,7 +111,7 @@ internalRouter.post("/tick", async (req, res) => {
     while (processed < CRON_MAX_JOBS_PER_TICK && Date.now() - tickStartMs < CRON_DRAIN_TIME_BUDGET_MS) {
       const didWork = await runJobTick().catch((err) => {
         const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`runner: ${msg}`);
+        errors.push(`runner: ${msg.slice(0, 200)}`);
         console.warn("[internal] Job tick error:", msg);
         return false;
       });
@@ -131,7 +131,7 @@ internalRouter.post("/tick", async (req, res) => {
         await patchSchedulerStatus({ lastCleanupAt: new Date().toISOString() });
       } catch (err) {
         const msg = err instanceof Error ? err.message : String(err);
-        errors.push(`cleanup: ${msg}`);
+        errors.push(`cleanup: ${msg.slice(0, 200)}`);
         console.warn("[internal] Cleanup error:", msg);
       }
     }
@@ -139,7 +139,7 @@ internalRouter.post("/tick", async (req, res) => {
     const analyticsSaved = collectAnalytics
       ? await collectDailyAnalytics().catch((err) => {
           const msg = err instanceof Error ? err.message : String(err);
-          errors.push(`analytics: ${msg}`);
+          errors.push(`analytics: ${msg.slice(0, 200)}`);
           console.warn("[internal] Analytics error:", msg);
           return 0;
         })
@@ -157,7 +157,7 @@ internalRouter.post("/tick", async (req, res) => {
     } else {
       await patchSchedulerStatus({
         lastTickOk: false,
-        lastTickErrors: errors.slice(0, 5),
+        lastTickErrors: errors.slice(0, 5).map((e) => e.slice(0, 200)),
         inProcessTimerCount
       });
     }

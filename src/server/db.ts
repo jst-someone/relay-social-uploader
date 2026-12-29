@@ -435,6 +435,14 @@ export async function withSharedSessionLockClient<T>(
   fn: (withLock: <R>(name: string, key: AdvisoryLockKey, work: () => Promise<R>) => Promise<AdvisoryLockResult<R>>) => Promise<T>,
   clientFactory?: () => Promise<AdvisoryLockClient>
 ): Promise<T> {
+  if (!clientFactory) {
+    const targetUrl = getDedicatedDatabaseUrl();
+    if (isPoolerUrl(targetUrl)) {
+      throw new PoolerLockConfigError(
+        `Shared session advisory lock cannot safely run on a pooled (-pooler.) DATABASE_URL. Set DIRECT_DATABASE_URL to your non-pooled Neon endpoint.`
+      );
+    }
+  }
   const client = clientFactory ? await clientFactory() : await createDedicatedClient();
   try {
     const withLock = async <R>(
@@ -518,6 +526,14 @@ export async function runMigrations(
   const maxLockRetries = Math.max(0, Math.floor(options?.maxLockRetries ?? 3));
 
   const runOnce = async (): Promise<string[]> => {
+    if (!options?.clientFactory) {
+      const targetUrl = getDedicatedDatabaseUrl();
+      if (isPoolerUrl(targetUrl)) {
+        throw new PoolerLockConfigError(
+          `Migrations advisory lock cannot safely run on a pooled (-pooler.) DATABASE_URL. Set DIRECT_DATABASE_URL to your non-pooled Neon endpoint.`
+        );
+      }
+    }
     const client = options?.clientFactory
       ? await options.clientFactory()
       : await createDedicatedClient();

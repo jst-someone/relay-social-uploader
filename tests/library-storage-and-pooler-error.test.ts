@@ -53,7 +53,7 @@ test("library storage & folder counts match Library visibility and separate inco
   );
   assert.match(
     libraryRoute,
-    /SUM\(CASE WHEN r2_deleted_at IS NULL AND upload_status IN \('uploading', 'failed', 'deleting'\) THEN size_bytes ELSE 0 END\)/
+    /upload_status IN \('uploading', 'failed'\)\s+AND NOT EXISTS \(SELECT 1 FROM platform_posts pp WHERE pp\.video_id = videos\.id\)\s+AND \(upload_status = 'failed' OR updated_at < NOW\(\) - interval '30 minutes'\)/
   );
   assert.match(libraryRoute, /incompleteCount:\s*Number\(row\.incomplete_count\)/);
   assert.match(libraryRoute, /incompleteBytes:\s*Number\(row\.incomplete_bytes\)/);

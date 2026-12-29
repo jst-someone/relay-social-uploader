@@ -1125,13 +1125,20 @@ export function ComposePage({
       } else {
         setPublishWarnings([]);
       }
-      if (res.createdCount > 0) {
+      const savedCount = res.createdCount;
+      const skippedCount = Math.max(0, readyAccounts.length - savedCount);
+      if (savedCount > 0 && skippedCount === 0) {
         notify(
-          `Saved ${res.createdCount} draft${res.createdCount === 1 ? "" : "s"}. Edit, post now, or schedule from Calendar → Drafts.`,
+          `Saved ${savedCount} draft${savedCount === 1 ? "" : "s"}. Edit, post now, or schedule from Calendar → Drafts.`,
           "success"
         );
+      } else if (savedCount > 0 && skippedCount > 0) {
+        notify(
+          `Saved ${savedCount} draft(s); ${skippedCount} account(s) already have an active or published post.`,
+          "info"
+        );
       } else {
-        notify("A draft or active post already exists for the selected account(s).", "info");
+        notify("A draft, scheduled post, or published post already exists for the selected account(s).", "info");
       }
     } catch (err) {
       notify(err instanceof Error ? err.message : "Failed to save draft.", "error");

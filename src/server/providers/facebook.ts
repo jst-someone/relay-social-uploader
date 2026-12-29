@@ -792,35 +792,35 @@ export async function publishToFacebook(ctx: PostJobContext): Promise<PublishOut
     await ctx.saveProgress({ status: "processing", containerId: "finished" });
   }
 
-  // Optional thumbnail upload via Video Thumbnails API (only once right after finish)
+  // Optional thumbnail upload via Video Thumbnails API (only once right after finish; never fail live Reel)
   if (ctx.coverKey && !alreadyFinished) {
-    const coverBuf = await ctx.getCoverBuffer();
-    if (coverBuf) {
-      const coverMime = coverMimeTypeFromKey(ctx.coverKey);
-      const coverExt = coverMime === "image/png" ? "png" : coverMime === "image/webp" ? "webp" : "jpg";
-      const form = new FormData();
-      form.append("source", new Blob([coverBuf], { type: coverMime }), `cover.${coverExt}`);
-      form.append("is_preferred", "true");
-      form.append("access_token", ctx.accessToken);
-      const thumbRes = await fetchWithTimeout(
-        `${graphBase()}/${encodeURIComponent(videoId)}/thumbnails`,
-        {
-          method: "POST",
-          body: form,
-          signal: ctx.signal
-        },
-        undefined,
-        fetchFn
-      ).catch((err) => {
-        console.warn(`[facebook] Thumbnail upload failed for ${videoId}:`, err instanceof Error ? err.message : err);
-        return null;
-      });
-      if (thumbRes) {
+    try {
+      const coverBuf = await ctx.getCoverBuffer();
+      if (coverBuf) {
+        const coverMime = coverMimeTypeFromKey(ctx.coverKey);
+        const coverExt = coverMime === "image/png" ? "png" : coverMime === "image/webp" ? "webp" : "jpg";
+        const form = new FormData();
+        form.append("source", new Blob([coverBuf], { type: coverMime }), `cover.${coverExt}`);
+        form.append("is_preferred", "true");
+        form.append("access_token", ctx.accessToken);
+        const thumbRes = await fetchWithTimeout(
+          `${graphBase()}/${encodeURIComponent(videoId)}/thumbnails`,
+          {
+            method: "POST",
+            body: form,
+            signal: ctx.signal
+          },
+          undefined,
+          fetchFn
+        );
         await thumbRes.body?.cancel?.().catch(() => undefined);
         if (!thumbRes.ok) {
           console.warn(`[facebook] Thumbnail upload returned ${thumbRes.status} for ${videoId}`);
         }
       }
+    } catch (err) {
+      if (ctx.signal?.aborted) throw err;
+      console.warn(`[facebook] Thumbnail upload failed for ${videoId} (continuing):`, err instanceof Error ? err.message : err);
     }
   }
 

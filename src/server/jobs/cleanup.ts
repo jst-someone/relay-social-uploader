@@ -67,14 +67,30 @@ export async function recoverStrandedDeletingVideos(): Promise<void> {
 
   if (!isR2Configured()) return;
 
-  const stranded = await query<{ id: string; storage_key: string }>(
-    `SELECT id, storage_key
+  const stranded = await query<{
+    id: string;
+    storage_key: string;
+    video_codec: string | null;
+    width: number | null;
+    height: number | null;
+    duration_sec: string | number | null;
+  }>(
+    `SELECT id, storage_key, video_codec, width, height, duration_sec
      FROM videos
      WHERE upload_status = 'deleting'
        AND r2_deleted_at IS NULL
        AND updated_at < NOW() - interval '30 minutes'
      LIMIT 50`
-  ).catch(() => ({ rows: [] as Array<{ id: string; storage_key: string }> }));
+  ).catch(() => ({
+    rows: [] as Array<{
+      id: string;
+      storage_key: string;
+      video_codec: string | null;
+      width: number | null;
+      height: number | null;
+      duration_sec: string | number | null;
+    }>
+  }));
 
   for (const row of stranded.rows) {
     try {
@@ -83,12 +99,15 @@ export async function recoverStrandedDeletingVideos(): Promise<void> {
         `headObject(recover ${row.id})`,
         15_000
       );
-      // Object still exists in B2 -> safe to restore to 'uploaded'
+      const hasCompleteProbe =
+        Boolean(row.video_codec) && Boolean(row.width) && Boolean(row.height) && row.duration_sec != null;
+      const targetStatus = hasCompleteProbe ? "uploaded" : "needs_probe";
+      // Object still exists in B2 -> restore preserving needs_probe quarantine
       await query(
         `UPDATE videos
-         SET upload_status = 'uploaded', updated_at = NOW()
+         SET upload_status = $2, updated_at = NOW()
          WHERE id = $1 AND upload_status = 'deleting' AND r2_deleted_at IS NULL`,
-        [row.id]
+        [row.id, targetStatus]
       ).catch(() => undefined);
     } catch (err) {
       if (isNotFoundError(err)) {

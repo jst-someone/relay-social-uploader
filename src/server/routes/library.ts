@@ -95,8 +95,16 @@ libraryRouter.get("/storage", async (_req, res) => {
        COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploaded', 'needs_probe', 'delete_failed') THEN size_bytes ELSE 0 END), 0)::text AS total_bytes,
        COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploaded', 'needs_probe', 'delete_failed') THEN 1 END)::text AS video_count,
        COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploaded', 'needs_probe', 'delete_failed') AND keep = TRUE THEN size_bytes ELSE 0 END), 0)::text AS kept_bytes,
-       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploading', 'failed', 'deleting') THEN 1 END)::text AS incomplete_count,
-       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploading', 'failed', 'deleting') THEN size_bytes ELSE 0 END), 0)::text AS incomplete_bytes
+       COUNT(CASE WHEN r2_deleted_at IS NULL
+         AND upload_status IN ('uploading', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)
+         AND (upload_status = 'failed' OR updated_at < NOW() - interval '30 minutes')
+         THEN 1 END)::text AS incomplete_count,
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL
+         AND upload_status IN ('uploading', 'failed')
+         AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)
+         AND (upload_status = 'failed' OR updated_at < NOW() - interval '30 minutes')
+         THEN size_bytes ELSE 0 END), 0)::text AS incomplete_bytes
      FROM videos`
   );
   const settingsRes = await query<{ value_json: { r2BudgetGb?: number; autoCleanupEnabled?: boolean; autoCleanupDays?: number } }>(
@@ -129,21 +137,26 @@ function isB2NotFoundError(err: unknown): boolean {
   );
 }
 
-// Recover completed-but-stuck uploading rows (as needs_probe) or abort/remove unfinished ones
+// Recover completed-but-stuck stale uploading rows (as needs_probe) or abort/remove unfinished ones.
+// Safe against active uploads: requires upload_status='failed' OR updated_at > 30 min old, AND takes
+// the per-video upload advisory lock before touching B2 or deleting DB rows.
 libraryRouter.post("/incomplete-uploads/cleanup", async (_req, res) => {
   const { abortMultipartUpload, deleteObject, headObject, isR2Configured } = await import("../storage.js");
+  const { withUploadVideoLock } = await import("./uploads.js");
   const rowsRes = await query<{
     id: string;
     storage_key: string;
+    cover_key: string | null;
     multipart_upload_id: string | null;
     upload_status: string;
     size_bytes: string | number;
   }>(
-    `SELECT id, storage_key, multipart_upload_id, upload_status, size_bytes
+    `SELECT id, storage_key, cover_key, multipart_upload_id, upload_status, size_bytes
      FROM videos
      WHERE r2_deleted_at IS NULL
        AND upload_status IN ('uploading', 'failed')
        AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)
+       AND (upload_status = 'failed' OR updated_at < NOW() - interval '30 minutes')
      ORDER BY created_at DESC
      LIMIT 50`
   );
@@ -155,67 +168,112 @@ libraryRouter.post("/incomplete-uploads/cleanup", async (_req, res) => {
 
   for (const row of rowsRes.rows) {
     try {
-      if (b2Ready) {
-        let existing: { sizeBytes: number; contentType: string | null } | null = null;
-        try {
-          existing = await headObject(row.storage_key, AbortSignal.timeout(15_000));
-        } catch (err) {
-          if (!isB2NotFoundError(err)) {
-            skipped += 1;
-            continue;
-          }
+      const acquired = await withUploadVideoLock(row.id, async () => {
+        // Re-check row status under lock so we never race complete/abort
+        const freshRes = await query<{
+          storage_key: string;
+          cover_key: string | null;
+          multipart_upload_id: string | null;
+          upload_status: string;
+          size_bytes: string | number;
+          r2_deleted_at: Date | null;
+          has_posts: boolean;
+        }>(
+          `SELECT v.storage_key, v.cover_key, v.multipart_upload_id, v.upload_status, v.size_bytes, v.r2_deleted_at,
+                  EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = v.id) AS has_posts
+           FROM videos v
+           WHERE v.id = $1`,
+          [row.id]
+        );
+        const fresh = freshRes.rows[0];
+        if (
+          !fresh ||
+          fresh.r2_deleted_at ||
+          fresh.has_posts ||
+          !["uploading", "failed"].includes(fresh.upload_status)
+        ) {
+          skipped += 1;
+          return;
         }
 
-        if (existing && existing.sizeBytes > 0 && existing.sizeBytes === Number(row.size_bytes)) {
-          const upd = await query(
-            `UPDATE videos
-             SET upload_status = 'needs_probe',
-                 multipart_upload_id = NULL,
-                 probe_error = 'Recovered from interrupted upload; click Re-probe to inspect.',
-                 updated_at = NOW()
-             WHERE id = $1 AND upload_status IN ('uploading', 'failed') AND r2_deleted_at IS NULL`,
-            [row.id]
-          );
-          if (upd.rowCount && upd.rowCount > 0) recovered += 1;
-          continue;
-        }
-
-        if (existing && existing.sizeBytes > 0) {
-          // Mismatched/partial object stored in B2 — remove it before deleting DB row
+        if (b2Ready) {
+          let existing: { sizeBytes: number; contentType: string | null } | null = null;
           try {
-            await deleteObject(row.storage_key, AbortSignal.timeout(15_000));
+            existing = await headObject(fresh.storage_key, AbortSignal.timeout(15_000));
           } catch (err) {
             if (!isB2NotFoundError(err)) {
               skipped += 1;
-              continue;
+              return;
             }
           }
-        }
 
-        if (row.multipart_upload_id) {
-          try {
-            await abortMultipartUpload(row.storage_key, row.multipart_upload_id, AbortSignal.timeout(15_000));
-          } catch (err) {
-            if (!isB2NotFoundError(err)) {
-              skipped += 1;
-              continue;
+          if (existing && existing.sizeBytes > 0 && existing.sizeBytes === Number(fresh.size_bytes)) {
+            if (fresh.multipart_upload_id) {
+              await abortMultipartUpload(fresh.storage_key, fresh.multipart_upload_id, AbortSignal.timeout(15_000)).catch(
+                () => undefined
+              );
+            }
+            const upd = await query(
+              `UPDATE videos
+               SET upload_status = 'needs_probe',
+                   multipart_upload_id = NULL,
+                   probe_error = 'Recovered from interrupted upload; click Re-probe to inspect.',
+                   updated_at = NOW()
+               WHERE id = $1 AND upload_status IN ('uploading', 'failed') AND r2_deleted_at IS NULL`,
+              [row.id]
+            );
+            if (upd.rowCount && upd.rowCount > 0) recovered += 1;
+            return;
+          }
+
+          if (existing && existing.sizeBytes > 0) {
+            try {
+              await deleteObject(fresh.storage_key, AbortSignal.timeout(15_000));
+            } catch (err) {
+              if (!isB2NotFoundError(err)) {
+                skipped += 1;
+                return;
+              }
             }
           }
-        }
-      } else if (row.upload_status !== "failed" || row.multipart_upload_id) {
-        skipped += 1;
-        continue;
-      }
 
-      const del = await query(
-        `DELETE FROM videos
-         WHERE id = $1
-           AND r2_deleted_at IS NULL
-           AND upload_status IN ('uploading', 'failed')
-           AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)`,
-        [row.id]
-      );
-      if (del.rowCount && del.rowCount > 0) removed += 1;
+          if (fresh.cover_key) {
+            try {
+              await deleteObject(fresh.cover_key, AbortSignal.timeout(15_000));
+            } catch (err) {
+              if (!isB2NotFoundError(err)) {
+                skipped += 1;
+                return;
+              }
+            }
+          }
+
+          if (fresh.multipart_upload_id) {
+            try {
+              await abortMultipartUpload(fresh.storage_key, fresh.multipart_upload_id, AbortSignal.timeout(15_000));
+            } catch (err) {
+              if (!isB2NotFoundError(err)) {
+                skipped += 1;
+                return;
+              }
+            }
+          }
+        } else if (fresh.upload_status !== "failed" || fresh.multipart_upload_id) {
+          skipped += 1;
+          return;
+        }
+
+        const del = await query(
+          `DELETE FROM videos
+           WHERE id = $1
+             AND r2_deleted_at IS NULL
+             AND upload_status IN ('uploading', 'failed')
+             AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)`,
+          [row.id]
+        );
+        if (del.rowCount && del.rowCount > 0) removed += 1;
+      });
+      if (!acquired) skipped += 1;
     } catch {
       skipped += 1;
     }
