@@ -5,7 +5,7 @@ import express from "express";
 import cookieParser from "cookie-parser";
 import helmet from "helmet";
 import { config, validateRequiredConfig } from "./config.js";
-import { closePool, runMigrations } from "./db.js";
+import { closePool, getDedicatedDatabaseUrl, isPoolerUrl, runMigrations } from "./db.js";
 import { collectDailyAnalytics } from "./analytics.js";
 import { runAutomationTick } from "./automation.js";
 import { wrapAsyncRouter } from "./http.js";
@@ -162,12 +162,19 @@ async function main() {
   app.use(
     (
       err: unknown,
-      _req: express.Request,
+      req: express.Request,
       res: express.Response,
       _next: express.NextFunction
     ) => {
-      console.error("[http] Unhandled error:", err instanceof Error ? err.message : err);
+      const msg = err instanceof Error ? err.message : String(err);
+      const errCode = (err as { code?: string; statusCode?: number })?.code;
+      const statusCode = (err as { statusCode?: number })?.statusCode;
+      console.error(`[http] Unhandled error on ${req.method} ${req.originalUrl}:`, msg);
       if (res.headersSent) return;
+      if (errCode === "POOLER_LOCK_CONFIG" || statusCode === 503) {
+        res.status(503).json({ error: msg });
+        return;
+      }
       res.status(500).json({ error: "Internal server error." });
     }
   );
@@ -226,6 +233,11 @@ async function main() {
   process.on("SIGINT", () => void shutdown(0));
 
   try {
+    if (isPoolerUrl(getDedicatedDatabaseUrl())) {
+      console.warn(
+        "[startup] WARNING: DATABASE_URL uses a pooled (-pooler.) endpoint without DIRECT_DATABASE_URL. Session advisory locks (upload completion, abort, automation, OAuth selection) will return HTTP 503 until DIRECT_DATABASE_URL is set to the non-pooled Neon connection string."
+      );
+    }
     console.log("[startup] running migrations");
     const applied = await runMigrations();
     console.log(

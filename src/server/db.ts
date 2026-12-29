@@ -119,7 +119,17 @@ export function getDedicatedDatabaseUrl(): string {
   return direct || config.databaseUrl;
 }
 
-function isPoolerUrl(rawUrl: string): boolean {
+export class PoolerLockConfigError extends Error {
+  readonly code = "POOLER_LOCK_CONFIG";
+  readonly statusCode = 503;
+
+  constructor(message: string) {
+    super(message);
+    this.name = "PoolerLockConfigError";
+  }
+}
+
+export function isPoolerUrl(rawUrl: string): boolean {
   try {
     const parsed = new URL(rawUrl);
     return parsed.hostname.includes("-pooler.");
@@ -269,7 +279,7 @@ export async function withAdvisoryLock<T>(
   if (options.mode === "session" && !options.clientFactory && !options.pool) {
     const targetUrl = getDedicatedDatabaseUrl();
     if (isPoolerUrl(targetUrl)) {
-      throw new Error(
+      throw new PoolerLockConfigError(
         `Session advisory lock "${options.name}" cannot safely run on a pooled (-pooler.) DATABASE_URL. Set DIRECT_DATABASE_URL to your non-pooled Neon endpoint.`
       );
     }

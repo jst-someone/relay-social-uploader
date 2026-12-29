@@ -280,10 +280,17 @@ export const api = {
       usedBytes: number;
       keptBytes: number;
       activeVideos: number;
+      incompleteCount: number;
+      incompleteBytes: number;
       budgetGb: number;
       autoCleanupEnabled: boolean;
       autoCleanupDays: number;
     }>("/api/library/storage"),
+  cleanupIncompleteUploads: () =>
+    request<{ recovered: number; removed: number; skipped: number }>(
+      "/api/library/incomplete-uploads/cleanup",
+      { method: "POST" }
+    ),
   checkDuplicates: (hash: string) =>
     request<{
       matches: Array<{ id: string; title: string; createdAt: string; postedAccountIds: string[] }>;

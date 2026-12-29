@@ -88,6 +88,8 @@ export function LibraryPage({
     usedBytes: number;
     keptBytes: number;
     activeVideos: number;
+    incompleteCount: number;
+    incompleteBytes: number;
     budgetGb: number;
     autoCleanupEnabled: boolean;
     autoCleanupDays: number;
@@ -99,6 +101,7 @@ export function LibraryPage({
   const [bulkQueue, setBulkQueue] = useState<Array<{ name: string; pct: number; status: string; speedBps?: number }>>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [cleaningIncomplete, setCleaningIncomplete] = useState(false);
   const [editingVideoId, setEditingVideoId] = useState<string | null>(null);
   const [editingTitle, setEditingTitle] = useState("");
   const [savingTitleId, setSavingTitleId] = useState<string | null>(null);
@@ -189,6 +192,35 @@ export function LibraryPage({
       notify(err instanceof Error ? err.message : "Failed to rename video.", "error");
     } finally {
       setSavingTitleId(null);
+    }
+  };
+
+  const handleCleanupIncomplete = async () => {
+    const count = storage?.incompleteCount ?? 0;
+    if (count <= 0) return;
+    if (
+      !confirm(
+        `Check ${count} incomplete/failed upload(s)? Any file that already finished storing in Backblaze B2 will be restored to your library (as "Needs probe"); unfinished ones will be aborted and removed. Make sure no upload is currently running.`
+      )
+    ) {
+      return;
+    }
+    setCleaningIncomplete(true);
+    try {
+      const res = await api.cleanupIncompleteUploads();
+      const parts: string[] = [];
+      if (res.recovered > 0) parts.push(`${res.recovered} restored`);
+      if (res.removed > 0) parts.push(`${res.removed} removed`);
+      if (res.skipped > 0) parts.push(`${res.skipped} skipped`);
+      notify(
+        parts.length > 0 ? `Cleanup complete: ${parts.join(", ")}.` : "No incomplete uploads needed cleanup.",
+        res.skipped > 0 && res.recovered === 0 && res.removed === 0 ? "info" : "success"
+      );
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to clean up incomplete uploads.", "error");
+    } finally {
+      setCleaningIncomplete(false);
     }
   };
 
@@ -500,6 +532,23 @@ export function LibraryPage({
                 {storage.autoCleanupEnabled ? `ON (${storage.autoCleanupDays}d)` : "OFF"}
               </span>
             </div>
+            {storage.incompleteCount > 0 && (
+              <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 text-[11px] text-amber-400">
+                <span>
+                  {storage.incompleteCount} incomplete/failed{" "}
+                  {storage.incompleteCount === 1 ? "upload" : "uploads"} ({formatBytes(storage.incompleteBytes)}) not
+                  counted in library
+                </span>
+                <button
+                  type="button"
+                  disabled={cleaningIncomplete}
+                  onClick={() => void handleCleanupIncomplete()}
+                  className="studio-btn-secondary py-0.5 px-2 text-[10px] shrink-0 disabled:opacity-50"
+                >
+                  {cleaningIncomplete ? "Checking..." : "Recover / Clean up"}
+                </button>
+              </div>
+            )}
           </div>
         </div>
       )}

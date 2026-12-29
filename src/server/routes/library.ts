@@ -20,7 +20,7 @@ libraryRouter.get("/folders", async (_req, res) => {
   }>(
     `SELECT f.*, COUNT(v.id)::text AS video_count
      FROM folders f
-     LEFT JOIN videos v ON v.folder_id = f.id AND v.r2_deleted_at IS NULL AND v.upload_status NOT IN ('deleted')
+     LEFT JOIN videos v ON v.folder_id = f.id AND v.r2_deleted_at IS NULL AND v.upload_status IN ('uploaded', 'needs_probe', 'delete_failed')
      GROUP BY f.id
      ORDER BY f.name ASC`
   );
@@ -88,11 +88,15 @@ libraryRouter.get("/storage", async (_req, res) => {
     total_bytes: string;
     video_count: string;
     kept_bytes: string;
+    incomplete_count: string;
+    incomplete_bytes: string;
   }>(
     `SELECT
-       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status NOT IN ('deleted') THEN size_bytes ELSE 0 END), 0)::text AS total_bytes,
-       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status NOT IN ('deleted') THEN 1 END)::text AS video_count,
-       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status NOT IN ('deleted') AND keep = TRUE THEN size_bytes ELSE 0 END), 0)::text AS kept_bytes
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploaded', 'needs_probe', 'delete_failed') THEN size_bytes ELSE 0 END), 0)::text AS total_bytes,
+       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploaded', 'needs_probe', 'delete_failed') THEN 1 END)::text AS video_count,
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploaded', 'needs_probe', 'delete_failed') AND keep = TRUE THEN size_bytes ELSE 0 END), 0)::text AS kept_bytes,
+       COUNT(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploading', 'failed', 'deleting') THEN 1 END)::text AS incomplete_count,
+       COALESCE(SUM(CASE WHEN r2_deleted_at IS NULL AND upload_status IN ('uploading', 'failed', 'deleting') THEN size_bytes ELSE 0 END), 0)::text AS incomplete_bytes
      FROM videos`
   );
   const settingsRes = await query<{ value_json: { r2BudgetGb?: number; autoCleanupEnabled?: boolean; autoCleanupDays?: number } }>(
@@ -104,10 +108,120 @@ libraryRouter.get("/storage", async (_req, res) => {
     usedBytes: Number(row.total_bytes),
     keptBytes: Number(row.kept_bytes),
     activeVideos: Number(row.video_count),
+    incompleteCount: Number(row.incomplete_count),
+    incompleteBytes: Number(row.incomplete_bytes),
     budgetGb: Number(s.r2BudgetGb ?? 10),
     autoCleanupEnabled: Boolean(s.autoCleanupEnabled),
     autoCleanupDays: Number(s.autoCleanupDays ?? 7)
   });
+});
+
+function isB2NotFoundError(err: unknown): boolean {
+  if (!err || typeof err !== "object") return false;
+  const e = err as { name?: string; Code?: string; $metadata?: { httpStatusCode?: number } };
+  return (
+    e.name === "NoSuchKey" ||
+    e.name === "NotFound" ||
+    e.name === "NoSuchUpload" ||
+    e.Code === "NoSuchKey" ||
+    e.Code === "NoSuchUpload" ||
+    e.$metadata?.httpStatusCode === 404
+  );
+}
+
+// Recover completed-but-stuck uploading rows (as needs_probe) or abort/remove unfinished ones
+libraryRouter.post("/incomplete-uploads/cleanup", async (_req, res) => {
+  const { abortMultipartUpload, deleteObject, headObject, isR2Configured } = await import("../storage.js");
+  const rowsRes = await query<{
+    id: string;
+    storage_key: string;
+    multipart_upload_id: string | null;
+    upload_status: string;
+    size_bytes: string | number;
+  }>(
+    `SELECT id, storage_key, multipart_upload_id, upload_status, size_bytes
+     FROM videos
+     WHERE r2_deleted_at IS NULL
+       AND upload_status IN ('uploading', 'failed')
+       AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)
+     ORDER BY created_at DESC
+     LIMIT 50`
+  );
+
+  let recovered = 0;
+  let removed = 0;
+  let skipped = 0;
+  const b2Ready = isR2Configured();
+
+  for (const row of rowsRes.rows) {
+    try {
+      if (b2Ready) {
+        let existing: { sizeBytes: number; contentType: string | null } | null = null;
+        try {
+          existing = await headObject(row.storage_key, AbortSignal.timeout(15_000));
+        } catch (err) {
+          if (!isB2NotFoundError(err)) {
+            skipped += 1;
+            continue;
+          }
+        }
+
+        if (existing && existing.sizeBytes > 0 && existing.sizeBytes === Number(row.size_bytes)) {
+          const upd = await query(
+            `UPDATE videos
+             SET upload_status = 'needs_probe',
+                 multipart_upload_id = NULL,
+                 probe_error = 'Recovered from interrupted upload; click Re-probe to inspect.',
+                 updated_at = NOW()
+             WHERE id = $1 AND upload_status IN ('uploading', 'failed') AND r2_deleted_at IS NULL`,
+            [row.id]
+          );
+          if (upd.rowCount && upd.rowCount > 0) recovered += 1;
+          continue;
+        }
+
+        if (existing && existing.sizeBytes > 0) {
+          // Mismatched/partial object stored in B2 — remove it before deleting DB row
+          try {
+            await deleteObject(row.storage_key, AbortSignal.timeout(15_000));
+          } catch (err) {
+            if (!isB2NotFoundError(err)) {
+              skipped += 1;
+              continue;
+            }
+          }
+        }
+
+        if (row.multipart_upload_id) {
+          try {
+            await abortMultipartUpload(row.storage_key, row.multipart_upload_id, AbortSignal.timeout(15_000));
+          } catch (err) {
+            if (!isB2NotFoundError(err)) {
+              skipped += 1;
+              continue;
+            }
+          }
+        }
+      } else if (row.upload_status !== "failed" || row.multipart_upload_id) {
+        skipped += 1;
+        continue;
+      }
+
+      const del = await query(
+        `DELETE FROM videos
+         WHERE id = $1
+           AND r2_deleted_at IS NULL
+           AND upload_status IN ('uploading', 'failed')
+           AND NOT EXISTS (SELECT 1 FROM platform_posts pp WHERE pp.video_id = videos.id)`,
+        [row.id]
+      );
+      if (del.rowCount && del.rowCount > 0) removed += 1;
+    } catch {
+      skipped += 1;
+    }
+  }
+
+  res.json({ recovered, removed, skipped });
 });
 
 // Check duplicate video by SHA-256 hash
