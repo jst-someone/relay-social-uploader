@@ -14,7 +14,8 @@ import {
   Download,
   Pencil,
   Check,
-  X
+  X,
+  RotateCcw
 } from "lucide-react";
 import type { FolderDTO, Platform, PlatformPostDTO, VideoDTO } from "../../shared/types";
 import {
@@ -23,15 +24,20 @@ import {
   formatBytes,
   formatDuration
 } from "../../shared/validation";
-import { api, computeFileSha256, uploadChunkWithProgress } from "../api";
-import { RollingSpeedTracker, uploadPartsInParallel } from "../uploadPool";
+import { api } from "../api";
 import {
-  deriveCleanVideoTitle,
-  inferVideoMime,
-  isNumericOnlyFilename,
-  readLocalVideoMetadataAndThumb,
-  uploadVideoThumbnailBlob
-} from "../videoThumb";
+  type BulkQueueItem,
+  cancelBulkQueueItem,
+  clearFinishedBulkQueueItems,
+  enqueueBulkFiles,
+  getBulkQueueSnapshot,
+  registerBulkQueueCallbacks,
+  removeBulkQueueItem,
+  retryBulkQueueItem,
+  subscribeBulkQueue,
+  updateBulkQueueTitle
+} from "../bulkUploadQueue";
+import { isNumericOnlyFilename } from "../videoThumb";
 import { PlatformIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
 import { useToast } from "../components/Toast";
@@ -105,20 +111,7 @@ export function LibraryPage({
   const [statusFilter, setStatusFilter] = useState<"all" | "unpublished" | "published">("all");
   const [search, setSearch] = useState("");
   const [newFolderName, setNewFolderName] = useState("");
-  type BulkQueueItem = {
-    id: string;
-    file: File;
-    name: string;
-    title: string;
-    isNumericName: boolean;
-    targetFolder: string | null;
-    pct: number;
-    status: string;
-    speedBps?: number;
-  };
-  const [bulkQueue, setBulkQueue] = useState<BulkQueueItem[]>([]);
-  const bulkQueueRef = useRef<BulkQueueItem[]>([]);
-  const bulkWorkerRunningRef = useRef(false);
+  const [bulkQueue, setBulkQueue] = useState<BulkQueueItem[]>(() => getBulkQueueSnapshot());
   const [failedThumbIds, setFailedThumbIds] = useState<Record<string, boolean>>({});
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
@@ -144,6 +137,7 @@ export function LibraryPage({
       setVideos(vRes.videos);
       setHasMore(Boolean(vRes.hasMore));
       setStorage(sRes);
+      setFailedThumbIds({});
     } catch (err) {
       if (loadSeqRef.current !== seq) return;
       notify(err instanceof Error ? err.message : "Failed to load media library.", "error");
@@ -155,6 +149,18 @@ export function LibraryPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  useEffect(() => {
+    registerBulkQueueCallbacks(notify, load);
+    setBulkQueue(getBulkQueueSnapshot());
+    const unsub = subscribeBulkQueue(() => {
+      setBulkQueue(getBulkQueueSnapshot());
+    });
+    return () => {
+      unsub();
+      registerBulkQueueCallbacks(notify, null);
+    };
+  }, [notify, load]);
 
   const handleDeleteVideo = async (video: VideoDTO) => {
     const label = video.title || video.originalFilename;
@@ -257,266 +263,9 @@ export function LibraryPage({
     }
   };
 
-  const updateBulkItem = (id: string, patch: Partial<BulkQueueItem>) => {
-    bulkQueueRef.current = bulkQueueRef.current.map((it) => (it.id === id ? { ...it, ...patch } : it));
-    setBulkQueue(bulkQueueRef.current);
-  };
-
-  const handleBulkTitleChange = (id: string, nextTitle: string) => {
-    updateBulkItem(id, { title: nextTitle });
-  };
-
-  const dismissFinishedBulkItems = () => {
-    const activeStatuses = new Set(["Queued", "Hashing...", "Uploading", "Saving thumbnail..."]);
-    bulkQueueRef.current = bulkQueueRef.current.filter(
-      (it) =>
-        activeStatuses.has(it.status) ||
-        it.status.startsWith("Retrying") ||
-        it.status.startsWith("Finalizing")
-    );
-    setBulkQueue(bulkQueueRef.current);
-  };
-
-  const processBulkQueue = async () => {
-    if (bulkWorkerRunningRef.current) return;
-    bulkWorkerRunningRef.current = true;
-
-    let succeeded = 0;
-    let quarantined = 0;
-    let failed = 0;
-
-    try {
-      while (true) {
-        const nextItem = bulkQueueRef.current.find((it) => it.status === "Queued");
-        if (!nextItem) break;
-
-        const { id, file, targetFolder } = nextItem;
-        let initializedVideoId: string | null = null;
-        let completeSent = false;
-        const mimeType = inferVideoMime(file) || "video/mp4";
-        updateBulkItem(id, { status: "Hashing..." });
-
-        try {
-          const [hash, localMedia] = await Promise.all([
-            computeFileSha256(file),
-            readLocalVideoMetadataAndThumb(file, { captureThumb: true, maxWidth: 720, timeoutMs: 6000 })
-          ]);
-          const clientProbe = localMedia.probe;
-          const dup = hash ? await api.checkDuplicates(hash) : { matches: [] };
-          if (dup.matches.length > 0) {
-            notify(`Note: "${file.name}" matches an existing file (${dup.matches[0].title}).`, "info");
-          }
-
-          // Read latest title in case user renamed this item while it was queued/hashing
-          const latestBeforeInit = bulkQueueRef.current.find((it) => it.id === id);
-          const initTitle = (latestBeforeInit?.title ?? nextItem.title).trim() || deriveCleanVideoTitle(file.name);
-
-          const init = await api.initUpload(file.name, file.size, mimeType, {
-            folderId: targetFolder,
-            fileHash: hash,
-            title: initTitle
-          });
-          initializedVideoId = init.videoId;
-          const urlMap = new Map(init.parts.map((p) => [p.partNumber, p.url]));
-          const speedTracker = new RollingSpeedTracker(3_000);
-          let signingChain: Promise<void> = Promise.resolve();
-          const ensurePartUrl = async (pNum: number): Promise<string> => {
-            const existing = urlMap.get(pNum);
-            if (existing) return existing;
-            let resolvedUrl = "";
-            const next = signingChain.then(async () => {
-              const cached = urlMap.get(pNum);
-              if (cached) {
-                resolvedUrl = cached;
-                return;
-              }
-              const batch = Array.from(
-                { length: Math.min(50, init.partCount - pNum + 1) },
-                (_, k) => pNum + k
-              ).filter((n) => !urlMap.has(n));
-              const more = await api.signMoreParts(init.videoId, batch);
-              for (const item of more.parts) urlMap.set(item.partNumber, item.url);
-              resolvedUrl = urlMap.get(pNum) ?? "";
-            });
-            signingChain = next.catch(() => {});
-            await next;
-            if (!resolvedUrl) throw new Error(`Could not sign upload URL for part ${pNum}.`);
-            return resolvedUrl;
-          };
-
-          const stallTimer = window.setInterval(() => {
-            const currentSpeed = speedTracker.getSpeedBps(Date.now());
-            const cur = bulkQueueRef.current.find((it) => it.id === id);
-            if (cur && cur.status.startsWith("Uploading") && cur.speedBps !== currentSpeed) {
-              updateBulkItem(id, { speedBps: currentSpeed });
-            }
-          }, 1000);
-
-          let parts: Array<{ partNumber: number; etag: string }>;
-          try {
-            parts = await uploadPartsInParallel({
-              partCount: init.partCount,
-              concurrency: 3,
-              speedTracker,
-              getPartByteLength: (pNum) => {
-                const start = (pNum - 1) * init.partSize;
-                const end = Math.min(start + init.partSize, file.size);
-                return Math.max(0, end - start);
-              },
-              uploadPart: async (pNum, partSignal, onPartProgress) => {
-                const partUrl = await ensurePartUrl(pNum);
-                const start = (pNum - 1) * init.partSize;
-                const end = Math.min(start + init.partSize, file.size);
-                return uploadChunkWithProgress(
-                  partUrl,
-                  file.slice(start, end),
-                  onPartProgress,
-                  partSignal,
-                  {
-                    refreshUrl: async () => {
-                      const refreshed = await api.signMoreParts(init.videoId, [pNum]);
-                      const nextUrl = refreshed.parts[0]?.url;
-                      if (!nextUrl) throw new Error("Could not refresh upload URL.");
-                      urlMap.set(pNum, nextUrl);
-                      return nextUrl;
-                    },
-                    onRetry: (attempt, maxAttempts) => {
-                      updateBulkItem(id, { status: `Retrying ${attempt}/${maxAttempts}` });
-                    }
-                  }
-                );
-              },
-              onProgress: ({ loadedBytes, speedBps }) => {
-                const pct = Math.min(100, Math.round((loadedBytes / file.size) * 100));
-                updateBulkItem(id, { pct, status: "Uploading", speedBps });
-              }
-            });
-          } finally {
-            window.clearInterval(stallTimer);
-          }
-
-          // Never auto-abort after completeUpload has been sent; retry idempotently & poll (#7)
-          completeSent = true;
-          initializedVideoId = null;
-          let finalStatus = "uploaded";
-          let completeRes: Awaited<ReturnType<typeof api.completeUpload>> | null = null;
-          let lastErr: unknown = null;
-          for (let attempt = 1; attempt <= 3; attempt++) {
-            try {
-              completeRes = await api.completeUpload(init.videoId, parts, clientProbe);
-              break;
-            } catch (compErr) {
-              lastErr = compErr;
-              if (attempt < 3) {
-                updateBulkItem(id, { status: `Finalizing (${attempt}/3)...` });
-                await new Promise<void>((r) => setTimeout(r, 1000 * attempt));
-              }
-            }
-          }
-          if (completeRes) {
-            finalStatus = completeRes.uploadStatus ?? "uploaded";
-          } else {
-            const check = await api.getVideo(init.videoId).catch(() => null);
-            if (check?.video.uploadStatus === "uploaded" || check?.video.uploadStatus === "needs_probe") {
-              finalStatus = check.video.uploadStatus;
-            } else {
-              throw lastErr ?? new Error("Upload completion could not be verified.");
-            }
-          }
-
-          // If user edited the queued name after initUpload started, sync it now
-          const latestAfter = bulkQueueRef.current.find((it) => it.id === id);
-          const finalTitle = (latestAfter?.title ?? initTitle).trim();
-          if (finalTitle && finalTitle !== initTitle) {
-            await api.updateLibraryVideo(init.videoId, { title: finalTitle }).catch(() => undefined);
-          }
-
-          // Best-effort auto-captured frame thumbnail so Library always shows a real picture
-          if (localMedia.thumbBlob) {
-            updateBulkItem(id, { pct: 100, status: "Saving thumbnail..." });
-            await uploadVideoThumbnailBlob(init.videoId, localMedia.thumbBlob, {
-              requestCoverUpload: api.requestCoverUpload,
-              confirmCoverUpload: api.confirmCoverUpload
-            });
-          }
-
-          if (finalStatus === "needs_probe") {
-            quarantined++;
-            updateBulkItem(id, { pct: 100, status: "Needs probe", speedBps: 0 });
-          } else {
-            succeeded++;
-            updateBulkItem(id, { pct: 100, status: "Done", speedBps: 0 });
-          }
-          await load();
-        } catch (err) {
-          if (initializedVideoId && !completeSent) {
-            await api.abortUpload(initializedVideoId).catch(() => undefined);
-          }
-          failed++;
-          updateBulkItem(id, {
-            status: err instanceof Error ? err.message : "Failed",
-            speedBps: 0
-          });
-        }
-      }
-
-      const summaryParts: string[] = [];
-      if (succeeded > 0) summaryParts.push(`${succeeded} ready`);
-      if (quarantined > 0) summaryParts.push(`${quarantined} need probe`);
-      if (failed > 0) summaryParts.push(`${failed} failed`);
-      if (failed > 0 && succeeded === 0 && quarantined === 0) {
-        notify(`Bulk upload failed for all ${failed} file(s).`, "error");
-      } else if (quarantined > 0 || failed > 0) {
-        notify(`Bulk upload finished: ${summaryParts.join(", ")}.`, "info");
-      } else if (succeeded > 0) {
-        notify(`Bulk upload complete (${succeeded} file(s)).`, "success");
-      }
-      await load();
-    } finally {
-      bulkWorkerRunningRef.current = false;
-      // Handle rare race where another file was appended right as the loop exited
-      if (bulkQueueRef.current.some((it) => it.status === "Queued")) {
-        void processBulkQueue();
-      }
-    }
-  };
-
   const handleBulkUpload = (files: FileList) => {
-    const arr = Array.from(files).filter((f) => Boolean(inferVideoMime(f)));
-    if (arr.length === 0) {
-      notify("No supported video files selected.", "error");
-      return;
-    }
-
     const targetFolder = selectedFolder === "all" || selectedFolder === "unfiled" ? null : selectedFolder;
-    const newItems: BulkQueueItem[] = arr.map((f, idx) => ({
-      id: `${Date.now()}-${idx}-${Math.random().toString(36).slice(2, 8)}`,
-      file: f,
-      name: f.name,
-      title: deriveCleanVideoTitle(f.name) || f.name,
-      isNumericName: isNumericOnlyFilename(f.name),
-      targetFolder,
-      pct: 0,
-      status: "Queued"
-    }));
-
-    const wasRunning = bulkWorkerRunningRef.current;
-    bulkQueueRef.current = [...bulkQueueRef.current, ...newItems];
-    setBulkQueue(bulkQueueRef.current);
-
-    if (wasRunning) {
-      notify(
-        `Added ${newItems.length} video${newItems.length === 1 ? "" : "s"} to the upload queue. Previous uploads will finish first.`,
-        "info"
-      );
-    } else if (newItems.some((it) => it.isNumericName)) {
-      notify(
-        "Tip: your phone sent numeric file IDs. You can rename each video in the queue or after upload.",
-        "info"
-      );
-    }
-
-    void processBulkQueue();
+    enqueueBulkFiles(files, targetFolder);
   };
 
   const hashCounts = useMemo(() => {
@@ -635,15 +384,21 @@ export function LibraryPage({
             </p>
             <button
               type="button"
-              onClick={dismissFinishedBulkItems}
+              onClick={clearFinishedBulkQueueItems}
               className="studio-btn-ghost py-0.5 px-2 text-xs"
             >
               Clear finished
             </button>
           </div>
           {bulkQueue.map((item) => {
-            const canEditName =
-              item.status !== "Done" && item.status !== "Needs probe";
+            const canEditName = item.state !== "done" && item.state !== "needs_probe";
+            const canCancel = item.state === "queued" || item.state === "active";
+            const canRetry = item.state === "failed" || item.state === "cancelled";
+            const canRemove =
+              item.state === "done" ||
+              item.state === "needs_probe" ||
+              item.state === "failed" ||
+              item.state === "cancelled";
             return (
               <div key={item.id} className="flex flex-wrap sm:flex-nowrap items-center gap-2.5 text-xs">
                 <div className="flex-1 min-w-[140px]">
@@ -653,7 +408,7 @@ export function LibraryPage({
                         type="text"
                         value={item.title}
                         maxLength={255}
-                        onChange={(e) => handleBulkTitleChange(item.id, e.target.value)}
+                        onChange={(e) => updateBulkQueueTitle(item.id, e.target.value)}
                         placeholder={item.isNumericName ? "Name this video (phone sent numeric ID)" : "Video name"}
                         aria-label={`Name for ${item.name}`}
                         className={`studio-input py-0.5 px-2 text-xs flex-1 min-w-0 ${
@@ -668,13 +423,66 @@ export function LibraryPage({
                   )}
                 </div>
                 <div className="w-24 sm:w-28 h-1.5 rounded-full bg-surface-muted overflow-hidden shrink-0">
-                  <div className="h-full bg-accent" style={{ width: `${item.pct}%` }} />
+                  <div
+                    className={`h-full ${
+                      item.state === "failed"
+                        ? "bg-rose-500"
+                        : item.state === "cancelled"
+                          ? "bg-amber-500"
+                          : "bg-accent"
+                    }`}
+                    style={{ width: `${item.pct}%` }}
+                  />
                 </div>
-                <span className="font-mono text-[11px] text-ink-muted shrink-0">
+                <span
+                  className={`font-mono text-[11px] shrink-0 max-w-[200px] truncate ${
+                    item.state === "failed"
+                      ? "text-rose-400"
+                      : item.state === "cancelled"
+                        ? "text-amber-400"
+                        : "text-ink-muted"
+                  }`}
+                  title={item.error || item.status}
+                >
                   {item.status === "Uploading"
                     ? `${item.pct}% · ${item.speedBps && item.speedBps > 0 ? `${formatBytes(item.speedBps)}/s` : "—"}`
                     : item.status}
                 </span>
+                <div className="flex items-center gap-1 shrink-0">
+                  {canRetry && (
+                    <button
+                      type="button"
+                      onClick={() => retryBulkQueueItem(item.id)}
+                      title="Retry upload"
+                      aria-label={`Retry ${item.title || item.name}`}
+                      className="studio-btn-ghost p-1 text-ink-secondary hover:text-ink"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {canCancel && (
+                    <button
+                      type="button"
+                      onClick={() => cancelBulkQueueItem(item.id)}
+                      title="Cancel upload"
+                      aria-label={`Cancel ${item.title || item.name}`}
+                      className="studio-btn-ghost p-1 text-ink-secondary hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                  {!canCancel && canRemove && (
+                    <button
+                      type="button"
+                      onClick={() => removeBulkQueueItem(item.id)}
+                      title="Remove from queue"
+                      aria-label={`Remove ${item.title || item.name}`}
+                      className="studio-btn-ghost p-1 text-ink-secondary hover:text-ink"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  )}
+                </div>
               </div>
             );
           })}

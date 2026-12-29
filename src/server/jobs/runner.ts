@@ -132,7 +132,10 @@ export function isTransientNetworkError(err: unknown): boolean {
       msg.includes("und_err_socket") ||
       msg.includes("und_err_body_timeout") ||
       msg.includes("und_err_headers_timeout") ||
-      msg.includes("und_err_connect_timeout")
+      msg.includes("und_err_connect_timeout") ||
+      msg.includes("stream idle") ||
+      msg.includes("buffer read idle") ||
+      msg.includes("stream stalled")
     ) {
       return true;
     }

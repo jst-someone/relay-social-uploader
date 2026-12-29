@@ -151,20 +151,26 @@ export async function uploadVideoThumbnailBlob(
       coverKey: string,
       coverToken: string
     ) => Promise<{ ok: boolean; coverKey: string; sizeBytes: number }>;
-  }
+  },
+  timeoutMs = 20_000
 ): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
   try {
     const contentType = "image/jpeg";
     const { coverKey, coverToken, uploadUrl } = await deps.requestCoverUpload(videoId, contentType);
     const putRes = await fetch(uploadUrl, {
       method: "PUT",
       headers: { "Content-Type": contentType },
-      body: thumbBlob
+      body: thumbBlob,
+      signal: controller.signal
     });
     if (!putRes.ok) return null;
     await deps.confirmCoverUpload(videoId, coverKey, coverToken);
     return coverKey;
   } catch {
     return null;
+  } finally {
+    clearTimeout(timer);
   }
 }

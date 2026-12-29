@@ -241,6 +241,7 @@ test("Structural guards: 5 MB part size, pre-upload SHA-256, parallel uploads, a
   const uploadsRoute = fs.readFileSync(path.join(root, "src/server/routes/uploads.ts"), "utf8");
   const composePage = fs.readFileSync(path.join(root, "src/client/pages/ComposePage.tsx"), "utf8");
   const libraryPage = fs.readFileSync(path.join(root, "src/client/pages/LibraryPage.tsx"), "utf8");
+  const bulkQueue = fs.readFileSync(path.join(root, "src/client/bulkUploadQueue.ts"), "utf8");
   const libraryRoute = fs.readFileSync(path.join(root, "src/server/routes/library.ts"), "utf8");
 
   // Keep 5 MB part size untouched
@@ -252,13 +253,14 @@ test("Structural guards: 5 MB part size, pre-upload SHA-256, parallel uploads, a
   const initIdx = composePage.indexOf("await api.initUpload(");
   assert.ok(hashIdx > 0 && initIdx > hashIdx, "computeFileSha256 must run before api.initUpload");
 
-  // Both ComposePage and LibraryPage use concurrency: 3 and RollingSpeedTracker
+  // Both ComposePage and bulkUploadQueue (used by LibraryPage) use concurrency: 3 and RollingSpeedTracker
   assert.match(composePage, /uploadPartsInParallel\(/);
   assert.match(composePage, /concurrency:\s*3/);
   assert.match(composePage, /new RollingSpeedTracker\(3_000\)/);
-  assert.match(libraryPage, /uploadPartsInParallel\(/);
-  assert.match(libraryPage, /concurrency:\s*3/);
-  assert.match(libraryPage, /new RollingSpeedTracker\(3_000\)/);
+  assert.match(bulkQueue, /uploadPartsInParallel\(/);
+  assert.match(bulkQueue, /concurrency:\s*3/);
+  assert.match(bulkQueue, /new RollingSpeedTracker\(3_000\)/);
+  assert.match(libraryPage, /from "\.\.\/bulkUploadQueue"/);
 
   // Library download route & rename/download UI exist
   assert.match(libraryRoute, /libraryRouter\.get\("\/videos\/:id\/download"/);

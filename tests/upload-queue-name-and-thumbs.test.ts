@@ -35,15 +35,18 @@ test("inferVideoMime supports blank mobile MIME types via extension fallback", (
 test("Library FIFO queue, Compose active-upload guard, and thumbnail preview wiring", () => {
   const root = process.cwd();
   const libraryPage = fs.readFileSync(path.join(root, "src/client/pages/LibraryPage.tsx"), "utf8");
+  const bulkQueue = fs.readFileSync(path.join(root, "src/client/bulkUploadQueue.ts"), "utf8");
   const composePage = fs.readFileSync(path.join(root, "src/client/pages/ComposePage.tsx"), "utf8");
   const videosRoute = fs.readFileSync(path.join(root, "src/server/routes/videos.ts"), "utf8");
 
-  // Library bulk upload appends to a persistent FIFO queue keyed by item.id
-  assert.match(libraryPage, /bulkQueueRef\.current = \[\.\.\.bulkQueueRef\.current, \.\.\.newItems\]/);
-  assert.match(libraryPage, /bulkWorkerRunningRef\.current/);
+  // Library bulk upload appends to a persistent module-level FIFO queue keyed by item.id
+  assert.match(bulkQueue, /let workerRunning = false/);
+  assert.match(bulkQueue, /const newItems: BulkQueueItem\[\] = \[\]/);
+  assert.match(bulkQueue, /items = \[\.\.\.items, \.\.\.newItems\]/);
+  assert.match(libraryPage, /subscribeBulkQueue/);
   assert.match(libraryPage, /key=\{item\.id\}/);
-  assert.match(libraryPage, /handleBulkTitleChange/);
-  assert.match(libraryPage, /dismissFinishedBulkItems/);
+  assert.match(libraryPage, /updateBulkQueueTitle/);
+  assert.match(libraryPage, /clearFinishedBulkQueueItems/);
 
   // Library renders coverUrl img OR muted video frame fallback from downloadUrl
   assert.match(libraryPage, /src=\{v\.coverUrl\}/);

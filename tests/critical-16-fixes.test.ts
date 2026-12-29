@@ -247,7 +247,8 @@ test("#5, #7, #8, #10, #12, #13, #14, #15, #16: structural safety invariants", (
   assert.ok(statusPage.includes("Publish warnings ({initialWarnings.length})"));
 
   const lib = fs.readFileSync(path.resolve("src/client/pages/LibraryPage.tsx"), "utf8");
+  const bulkQueue = fs.readFileSync(path.resolve("src/client/bulkUploadQueue.ts"), "utf8");
   assert.ok(lib.includes("api.reprobeVideo(v.id)"));
   assert.ok(lib.includes("api.restoreVideo(v.id)"));
-  assert.ok(lib.includes('status: "Needs probe"'));
+  assert.ok(bulkQueue.includes('status: "Needs probe"'));
 });
