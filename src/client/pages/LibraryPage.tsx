@@ -830,14 +830,27 @@ export function LibraryPage({
                       >
                         {v.keep ? <PinOff className="h-3.5 w-3.5 text-emerald-500" /> : <Pin className="h-3.5 w-3.5" />}
                       </button>
-                      {(v.posts.length > 0 || v.uploadStatus === "uploaded") && (
+                      {v.posts.length > 0 && (
                         <button
                           type="button"
-                          onClick={() => (v.posts.length > 0 ? onOpenVideo(v.id) : onReuseVideo(v.id))}
+                          onClick={() => onOpenVideo(v.id)}
                           className="studio-btn-secondary py-1 px-2 text-[11px]"
-                          title={v.posts.length > 0 ? "View status" : "Publish"}
+                          title="View status"
+                          aria-label={`View status for ${v.title || v.originalFilename}`}
                         >
                           <ArrowUpRight className="h-3 w-3" />
+                        </button>
+                      )}
+                      {v.uploadStatus === "uploaded" && !v.r2DeletedAt && (
+                        <button
+                          type="button"
+                          onClick={() => onReuseVideo(v.id)}
+                          className="studio-btn-secondary py-1 px-2 text-[11px] inline-flex items-center gap-1"
+                          title="Load in upload"
+                          aria-label={`Load ${v.title || v.originalFilename} in upload`}
+                        >
+                          <UploadCloud className="h-3 w-3" />
+                          <span>Load</span>
                         </button>
                       )}
                       {v.uploadStatus === "needs_probe" && (

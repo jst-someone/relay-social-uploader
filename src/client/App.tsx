@@ -674,6 +674,7 @@ function AppShell() {
                   : undefined
               }
               onDismissWarnings={() => setPendingPublishWarnings(null)}
+              onReuseVideo={(id) => navigate({ page: "compose", reuseVideoId: id })}
               onBack={() => navigate({ page: "history" })}
             />
           )}

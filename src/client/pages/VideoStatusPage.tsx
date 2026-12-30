@@ -13,7 +13,8 @@ import {
   Sparkles,
   CheckCircle2,
   HardDrive,
-  Film
+  Film,
+  UploadCloud
 } from "lucide-react";
 import type { PlatformPostDTO, VideoDTO } from "../../shared/types";
 import {
@@ -37,11 +38,13 @@ export function VideoStatusPage({
   videoId,
   initialWarnings,
   onDismissWarnings,
+  onReuseVideo,
   onBack
 }: {
   videoId: string;
   initialWarnings?: string[];
   onDismissWarnings?: () => void;
+  onReuseVideo?: (videoId: string) => void;
   onBack: () => void;
 }) {
   const { notify } = useToast();
@@ -238,12 +241,24 @@ export function VideoStatusPage({
             </span>
           </div>
         </div>
-        {video.downloadUrl && (
-          <a href={video.downloadUrl} className="studio-btn-secondary text-xs shrink-0 w-full sm:w-auto">
-            <Download className="h-3.5 w-3.5" />
-            Download video
-          </a>
-        )}
+        <div className="flex flex-col sm:flex-row gap-2 shrink-0 w-full sm:w-auto">
+          {onReuseVideo && video.uploadStatus === "uploaded" && !video.r2DeletedAt && (
+            <button
+              type="button"
+              onClick={() => onReuseVideo(video.id)}
+              className="studio-btn-primary text-xs w-full sm:w-auto"
+            >
+              <UploadCloud className="h-3.5 w-3.5" />
+              Load in upload
+            </button>
+          )}
+          {video.downloadUrl && (
+            <a href={video.downloadUrl} className="studio-btn-secondary text-xs w-full sm:w-auto">
+              <Download className="h-3.5 w-3.5" />
+              Download video
+            </a>
+          )}
+        </div>
       </div>
 
       {/* Per-Platform Cards */}
