@@ -897,3 +897,69 @@ export const TIKTOK_DRAFT_CHECKLIST = [
   "Set paid/commercial content disclosure (if applicable)",
   "Choose who can watch (privacy) and tap Post"
 ];
+
+export interface AccountReadinessResult {
+  ready: boolean;
+  expired: boolean;
+  refreshExpired: boolean;
+  reason: string | null;
+}
+
+/**
+ * Single source of truth for account connection readiness across Sidebar,
+ * Connections page, and Compose targets.
+ */
+export function getAccountReadiness(
+  acc: {
+    platform: Platform;
+    status: "connected" | "needs_reconnect";
+    expiresAt: string | null;
+    refreshExpiresAt: string | null;
+    hasRefreshToken?: boolean;
+    lastError?: string | null;
+  },
+  nowMs = Date.now()
+): AccountReadinessResult {
+  const autoRefreshable =
+    (acc.platform === "youtube" || acc.platform === "tiktok") && acc.hasRefreshToken !== false;
+  const refreshExpired =
+    autoRefreshable &&
+    acc.refreshExpiresAt !== null &&
+    Date.parse(acc.refreshExpiresAt) <= nowMs;
+  const accessExpired =
+    !autoRefreshable &&
+    acc.expiresAt !== null &&
+    Date.parse(acc.expiresAt) <= nowMs;
+  const expired = accessExpired || refreshExpired;
+
+  if (acc.status !== "connected") {
+    return {
+      ready: false,
+      expired,
+      refreshExpired,
+      reason: acc.lastError?.trim() || `${PLATFORM_LABELS[acc.platform]} account needs reconnect.`
+    };
+  }
+  if (refreshExpired) {
+    return {
+      ready: false,
+      expired: true,
+      refreshExpired: true,
+      reason: `${PLATFORM_LABELS[acc.platform]} refresh token expired. Reconnect in Connections.`
+    };
+  }
+  if (accessExpired) {
+    return {
+      ready: false,
+      expired: true,
+      refreshExpired: false,
+      reason: `${PLATFORM_LABELS[acc.platform]} access token expired. Reconnect in Connections.`
+    };
+  }
+  return {
+    ready: true,
+    expired: false,
+    refreshExpired: false,
+    reason: null
+  };
+}

@@ -101,6 +101,15 @@ export const api = {
       method: "PATCH",
       body: JSON.stringify({ defaultAiGenerated })
     }),
+  testAccount: (id: string) =>
+    request<{
+      ok: boolean;
+      detail?: string;
+      quotaNote?: string | null;
+      lastVerifiedAt?: string;
+      error?: string;
+      needsReconnect?: boolean;
+    }>(`/api/accounts/${id}/test`, { method: "POST" }),
   disconnectAccount: (id: string, confirmHistoryDelete = false) =>
     request<{ ok: boolean; warning?: string }>(
       `/api/accounts/${id}/disconnect${confirmHistoryDelete ? "?confirmHistoryDelete=1" : ""}`,
@@ -329,6 +338,7 @@ export const api = {
       budgetGb: number;
       autoCleanupEnabled: boolean;
       autoCleanupDays: number;
+      lastCleanupAt?: string | null;
     }>("/api/library/storage"),
   cleanupIncompleteUploads: () =>
     request<{ recovered: number; removed: number; skipped: number }>(

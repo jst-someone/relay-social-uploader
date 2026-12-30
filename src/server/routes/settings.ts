@@ -27,7 +27,7 @@ const patchSchema = z.object({
   timezone: z.string().min(1).max(64).optional(),
   r2BudgetGb: z.number().min(1).max(10_000).optional(),
   autoCleanupEnabled: z.boolean().optional(),
-  autoCleanupDays: z.number().int().min(1).max(365).optional(),
+  autoCleanupDays: z.number().int().min(0).max(365).optional(),
   automationGlobalPaused: z.boolean().optional(),
   browserNotificationsEnabled: z.boolean().optional()
 });

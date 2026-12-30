@@ -876,8 +876,17 @@ export function CalendarPage({
                 <button
                   type="button"
                   disabled={actionBusy}
-                  onClick={() => void handlePublishDraftNow()}
-                  className="studio-btn-primary text-xs flex-1 sm:flex-initial"
+                  onClick={() => {
+                    if (
+                      !confirm(
+                        "Publish this scheduled post immediately instead of waiting for its scheduled time?"
+                      )
+                    ) {
+                      return;
+                    }
+                    void handlePublishDraftNow();
+                  }}
+                  className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50 flex-1 sm:flex-initial"
                 >
                   <Send className="h-3.5 w-3.5" />
                   Post now
@@ -895,26 +904,26 @@ export function CalendarPage({
                 </button>
               )}
               {selected.status === "paused" && (
-                <>
-                  <button
-                    type="button"
-                    disabled={actionBusy}
-                    onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
-                    className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
-                  >
-                    <Play className="h-3.5 w-3.5" />
-                    Resume
-                  </button>
-                  <button
-                    type="button"
-                    disabled={actionBusy}
-                    onClick={() => void handleDeleteDraft(selected)}
-                    className="studio-btn-ghost text-xs text-rose-500 hover:bg-rose-500/10"
-                  >
-                    <Trash2 className="h-3.5 w-3.5" />
-                    Delete draft
-                  </button>
-                </>
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => handleAction(() => api.resumePost(selected.id), "Post resumed.")}
+                  className="studio-btn-secondary text-xs flex-1 sm:flex-initial"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                  Resume
+                </button>
+              )}
+              {(selected.status === "paused" || selected.status === "scheduled" || selected.status === "queued") && (
+                <button
+                  type="button"
+                  disabled={actionBusy}
+                  onClick={() => void handleDeleteDraft(selected)}
+                  className="studio-btn-ghost text-xs text-rose-500 hover:bg-rose-500/10"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {selected.status === "paused" ? "Delete draft" : "Delete scheduled post"}
+                </button>
               )}
               <button
                 type="button"

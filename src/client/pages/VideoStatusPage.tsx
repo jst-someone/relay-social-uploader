@@ -396,7 +396,7 @@ export function VideoStatusPage({
                   </div>
                 </div>
 
-                <div className="flex items-center gap-2">
+                <div className="flex flex-wrap items-center gap-2">
                   <StatusBadge status={post.status} />
                   {(post.status === "scheduled" || post.status === "paused" || post.status === "queued") && (
                     <button
@@ -416,11 +416,15 @@ export function VideoStatusPage({
                       rel="noreferrer"
                       className="studio-btn-secondary py-1.5 px-2.5 text-xs"
                     >
-                      Open
+                      View post
                       <ExternalLink className="h-3.5 w-3.5" />
                     </a>
                   )}
                 </div>
+              </div>
+              <div className="flex flex-wrap items-center gap-x-3 gap-y-1 font-mono text-[10px] text-ink-muted">
+                <span>Post ID: {post.id}</span>
+                {post.remoteId && <span>Platform ID: {post.remoteId}</span>}
               </div>
 
               {(post.status === "scheduled" || post.status === "paused" || post.status === "queued") &&
@@ -482,13 +486,20 @@ export function VideoStatusPage({
                         <button
                           type="button"
                           disabled={editBusy}
-                          onClick={() =>
+                          onClick={() => {
+                            if (
+                              !confirm(
+                                "Publish this scheduled post immediately instead of waiting for its scheduled time?"
+                              )
+                            ) {
+                              return;
+                            }
                             void handleScheduleAction(
                               () => api.publishNow(post.id),
                               "Moved post to immediate publish queue."
-                            )
-                          }
-                          className="studio-btn-secondary py-1.5 px-3 text-xs"
+                            );
+                          }}
+                          className="inline-flex items-center justify-center gap-1.5 rounded-lg border border-amber-500/40 bg-amber-500/15 px-3 py-1.5 text-xs font-medium text-amber-200 hover:bg-amber-500/25 disabled:opacity-50"
                         >
                           <Send className="h-3.5 w-3.5" />
                           Post now
@@ -508,31 +519,42 @@ export function VideoStatusPage({
                         </button>
                       )}
                       {post.status === "paused" && (
-                        <>
-                          <button
-                            type="button"
-                            disabled={editBusy}
-                            onClick={() =>
-                              void handleScheduleAction(() => api.resumePost(post.id), "Post resumed.")
+                        <button
+                          type="button"
+                          disabled={editBusy}
+                          onClick={() =>
+                            void handleScheduleAction(() => api.resumePost(post.id), "Post resumed.")
+                          }
+                          className="studio-btn-secondary py-1.5 px-3 text-xs"
+                        >
+                          <Play className="h-3.5 w-3.5" />
+                          Resume
+                        </button>
+                      )}
+                      {(post.status === "paused" || post.status === "scheduled" || post.status === "queued") && (
+                        <button
+                          type="button"
+                          disabled={editBusy}
+                          onClick={() => {
+                            if (
+                              !confirm(
+                                post.status === "paused"
+                                  ? "Delete this saved draft?"
+                                  : "Delete this scheduled post? The video will stay in your Media Library."
+                              )
+                            ) {
+                              return;
                             }
-                            className="studio-btn-secondary py-1.5 px-3 text-xs"
-                          >
-                            <Play className="h-3.5 w-3.5" />
-                            Resume
-                          </button>
-                          <button
-                            type="button"
-                            disabled={editBusy}
-                            onClick={() => {
-                              if (!confirm("Delete this saved draft?")) return;
-                              void handleScheduleAction(() => api.deleteDraft(post.id), "Draft deleted.");
-                            }}
-                            className="studio-btn-ghost py-1.5 px-3 text-xs text-rose-500 hover:bg-rose-500/10 ml-auto"
-                          >
-                            <Trash2 className="h-3.5 w-3.5" />
-                            Delete draft
-                          </button>
-                        </>
+                            void handleScheduleAction(
+                              () => api.deleteDraft(post.id),
+                              post.status === "paused" ? "Draft deleted." : "Scheduled post deleted."
+                            );
+                          }}
+                          className="studio-btn-ghost py-1.5 px-3 text-xs text-rose-500 hover:bg-rose-500/10 ml-auto"
+                        >
+                          <Trash2 className="h-3.5 w-3.5" />
+                          {post.status === "paused" ? "Delete draft" : "Delete scheduled post"}
+                        </button>
                       )}
                     </div>
                   </div>

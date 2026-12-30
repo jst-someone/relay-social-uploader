@@ -875,6 +875,15 @@ export async function processSingleClaimedJob(job: ClaimedJobRow): Promise<void>
       return;
     }
 
+    if (isTerminalSuccess) {
+      await query(
+        `UPDATE social_accounts
+         SET status = 'connected', last_error = NULL, last_verified_at = NOW(), updated_at = NOW()
+         WHERE id = $1`,
+        [job.social_account_id]
+      ).catch(() => undefined);
+    }
+
     if (outcome.status === "published") {
       await safeRecordLog("info", "runner", `Published "${job.video_title}" to ${job.platform} (${accountLabel}).`, {
         postId: job.id,

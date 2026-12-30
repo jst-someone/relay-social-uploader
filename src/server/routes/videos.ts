@@ -699,6 +699,13 @@ videosRouter.post("/:id/publish", async (req, res) => {
   }
 
   const txResult = await withTransaction(async (client) => {
+    const lockedVideoRes = await client.query<{
+      id: string;
+      file_hash: string | null;
+      title: string | null;
+    }>(`SELECT id, file_hash, title FROM videos WHERE id = $1 FOR UPDATE`, [videoId]);
+    const lockedVideo = lockedVideoRes.rows[0] ?? null;
+
     const createdRows: PostDbRow[] = [];
     const results: PublishTargetResult[] = [...blockedResults];
 
@@ -710,6 +717,16 @@ videosRouter.post("/:id/publish", async (req, res) => {
         : isFutureScheduled
         ? "scheduled"
         : "queued";
+
+      // Serialize concurrent publish attempts for the same (video, account) or same file_hash+account
+      await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+        `publish:${videoId}:${e.accountId}`
+      ]);
+      if (lockedVideo?.file_hash) {
+        await client.query(`SELECT pg_advisory_xact_lock(hashtextextended($1, 0))`, [
+          `publish_hash:${lockedVideo.file_hash}:${e.accountId}`
+        ]);
+      }
 
       // Lock latest existing row for this (video, account) inside transaction
       const priorRes = await client.query<PostDbRow>(
@@ -769,7 +786,8 @@ videosRouter.post("/:id/publish", async (req, res) => {
           status: "active_exists",
           postId: prior.id,
           postStatus: prior.status,
-          publishedUrl: prior.published_url
+          publishedUrl: prior.published_url,
+          publishedAt: prior.published_at ? prior.published_at.toISOString() : null
         });
         continue;
       }
@@ -791,9 +809,56 @@ videosRouter.post("/:id/publish", async (req, res) => {
           status: priorStatus,
           postId: prior.id,
           postStatus: prior.status,
-          publishedUrl: prior.published_url
+          publishedUrl: prior.published_url,
+          publishedAt: prior.published_at ? prior.published_at.toISOString() : prior.created_at.toISOString(),
+          matchedBy: "same_video"
         });
         continue;
+      }
+
+      // Cross-video duplicate protection: block publishing the same file_hash or same title to the
+      // same platform/account unless user explicitly passes allowRepublish=true.
+      if (!allowRepublish && !parsed.data.saveAsDraft) {
+        const targetTitle = ((parsed.data.title ?? lockedVideo?.title ?? "") || "").trim();
+        const dupCrossRes = await client.query<{
+          id: string;
+          status: PostDbRow["status"];
+          published_url: string | null;
+          published_at: Date | null;
+          created_at: Date;
+          matched_by: "file_hash" | "title";
+        }>(
+          `SELECT pp.id, pp.status, pp.published_url, pp.published_at, pp.created_at,
+                  CASE WHEN $2::text IS NOT NULL AND v.file_hash = $2::text THEN 'file_hash' ELSE 'title' END AS matched_by
+           FROM platform_posts pp
+           JOIN videos v ON v.id = pp.video_id
+           WHERE pp.social_account_id = $1
+             AND pp.video_id <> $4
+             AND pp.status IN ('published', 'queued', 'uploading', 'processing', 'scheduled')
+             AND (
+               ($2::text IS NOT NULL AND v.file_hash = $2::text)
+               OR ($3::text <> '' AND LOWER(COALESCE(v.title, '')) = LOWER($3::text))
+             )
+           ORDER BY pp.published_at DESC NULLS LAST, pp.created_at DESC
+           LIMIT 1`,
+          [e.accountId, lockedVideo?.file_hash ?? null, targetTitle, videoId]
+        );
+        const dupCross = dupCrossRes.rows[0];
+        if (dupCross) {
+          results.push({
+            accountId: e.accountId,
+            platform: e.platform,
+            accountName: acc.name,
+            accountUsername: acc.username,
+            status: "duplicate_published",
+            postId: dupCross.id,
+            postStatus: dupCross.status,
+            publishedUrl: dupCross.published_url,
+            publishedAt: (dupCross.published_at ?? dupCross.created_at).toISOString(),
+            matchedBy: dupCross.matched_by
+          });
+          continue;
+        }
       }
 
       if (prior?.status === "needs_check" && !confirmNeedsCheckRepublish) {

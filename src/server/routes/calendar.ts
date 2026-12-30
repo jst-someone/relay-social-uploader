@@ -173,13 +173,13 @@ calendarRouter.get("/drafts", async (_req, res) => {
   res.json({ drafts, hasMore });
 });
 
-// DELETE /api/calendar/posts/:id  (delete a saved/paused draft safely; never orphan remote/native-scheduled posts)
+// DELETE /api/calendar/posts/:id  (delete a saved/paused/scheduled/queued post safely without deleting the video)
 calendarRouter.delete("/posts/:id", async (req, res) => {
   const id = String(req.params.id);
   const del = await query(
     `DELETE FROM platform_posts
      WHERE id = $1
-       AND status = 'paused'
+       AND status IN ('paused', 'scheduled', 'queued')
        AND remote_id IS NULL
        AND container_id IS NULL
        AND (locked_at IS NULL OR locked_at < NOW() - ($2::text || ' minutes')::interval)
@@ -192,7 +192,7 @@ calendarRouter.delete("/posts/:id", async (req, res) => {
       [id]
     );
     if (check.rowCount === 0) {
-      res.status(404).json({ error: "Draft not found." });
+      res.status(404).json({ error: "Scheduled post not found." });
       return;
     }
     if (check.rows[0].remote_id || check.rows[0].container_id) {
@@ -201,7 +201,7 @@ calendarRouter.delete("/posts/:id", async (req, res) => {
       });
       return;
     }
-    res.status(409).json({ error: "Only paused/draft posts that are not uploading can be deleted here." });
+    res.status(409).json({ error: "Only paused, scheduled, or queued posts that are not uploading can be deleted here." });
     return;
   }
   res.json({ ok: true });

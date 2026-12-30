@@ -17,6 +17,7 @@ import {
   CheckCheck
 } from "lucide-react";
 import type { ConfigStatusDTO, NotificationDTO, Platform, SocialAccountDTO } from "../shared/types";
+import { getAccountReadiness } from "../shared/validation";
 import { api, ApiError } from "./api";
 import { BrandMark, PlatformIcon } from "./components/Icons";
 import { ToastProvider, useToast } from "./components/Toast";
@@ -400,26 +401,19 @@ function AppShell() {
         {/* Quick account readiness indicator */}
         <div className="rounded-xl border border-border bg-surface-elevated p-3 space-y-2">
           {(() => {
-            const isAccExpired = (a: SocialAccountDTO) =>
-              ((a.platform === "facebook" || a.platform === "instagram") &&
-                a.expiresAt !== null &&
-                Date.parse(a.expiresAt) <= Date.now()) ||
-              ((a.platform === "youtube" || a.platform === "tiktok") &&
-                a.refreshExpiresAt !== null &&
-                Date.parse(a.refreshExpiresAt) <= Date.now());
             return (
               <>
                 <div className="flex items-center justify-between">
                   <span className="text-[11px] font-medium text-ink-muted">Channels</span>
                   <span className="font-mono text-[10px] text-ink-muted">
-                    {accounts.filter((a) => a.status === "connected" && !isAccExpired(a)).length} ready
+                    {accounts.filter((a) => getAccountReadiness(a).ready).length} ready
                   </span>
                 </div>
                 <div className="grid grid-cols-4 gap-1.5">
                   {(["youtube", "instagram", "facebook", "tiktok"] as Platform[]).map((p) => {
                     const pAccs = accounts.filter((a) => a.platform === p);
-                    const anyOk = pAccs.some((a) => a.status === "connected" && !isAccExpired(a));
-                    const anyWarn = pAccs.some((a) => a.status === "needs_reconnect" || isAccExpired(a));
+                    const anyOk = pAccs.some((a) => getAccountReadiness(a).ready);
+                    const anyWarn = pAccs.some((a) => !getAccountReadiness(a).ready);
                     return (
                       <button
                         key={p}

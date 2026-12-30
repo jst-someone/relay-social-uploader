@@ -106,6 +106,7 @@ export function LibraryPage({
     budgetGb: number;
     autoCleanupEnabled: boolean;
     autoCleanupDays: number;
+    lastCleanupAt?: string | null;
   } | null>(null);
   const [selectedFolder, setSelectedFolder] = useState<string>("all");
   const [statusFilter, setStatusFilter] = useState<"all" | "unpublished" | "published">("all");
@@ -351,7 +352,9 @@ export function LibraryPage({
               </span>
               <span>
                 Keep: {formatBytes(storage.keptBytes)} · Auto-cleanup:{" "}
-                {storage.autoCleanupEnabled ? `ON (${storage.autoCleanupDays}d)` : "OFF"}
+                {storage.autoCleanupEnabled && storage.autoCleanupDays > 0
+                  ? `ON (${storage.autoCleanupDays}d · Last: ${storage.lastCleanupAt ? new Date(storage.lastCleanupAt).toLocaleDateString() : "never"})`
+                  : "OFF"}
               </span>
             </div>
             {storage.incompleteCount > 0 && (

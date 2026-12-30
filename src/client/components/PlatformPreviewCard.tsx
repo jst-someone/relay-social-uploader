@@ -26,6 +26,7 @@ interface PlatformPreviewCardProps {
   previewAccounts?: PreviewAccountOption[];
   selectedAccountId?: string | null;
   onSelectAccount?: (accountId: string) => void;
+  platformIssues?: Partial<Record<Platform, string[]>>;
 }
 
 export function PlatformPreviewCard({
@@ -43,7 +44,8 @@ export function PlatformPreviewCard({
   availablePlatforms,
   previewAccounts = [],
   selectedAccountId = null,
-  onSelectAccount
+  onSelectAccount,
+  platformIssues
 }: PlatformPreviewCardProps) {
   const platformsToShow = availablePlatforms ?? (["youtube", "instagram", "facebook", "tiktok"] as Platform[]);
   const hasPlatforms = platformsToShow.length > 0;
@@ -62,6 +64,7 @@ export function PlatformPreviewCard({
       }).primary
     : accountNames[effectivePlatform] || `Your ${PLATFORM_LABELS[effectivePlatform]}`;
   const isTikTokDraft = effectivePlatform === "tiktok";
+  const activeIssues = platformIssues?.[effectivePlatform] ?? [];
   const videoRef = useRef<HTMLVideoElement>(null);
   const [isPlaying, setIsPlaying] = useState(false);
   const [isMuted, setIsMuted] = useState(false);
@@ -100,25 +103,37 @@ export function PlatformPreviewCard({
       <div className="flex items-center justify-between gap-2 border-b border-border px-4 py-3">
         <span className="text-xs font-medium text-ink-secondary">Live preview</span>
         {platformsToShow.length > 1 ? (
-          <div className="flex items-center gap-1 rounded-lg bg-surface-muted p-0.5">
-            {platformsToShow.map((p) => (
-              <button
-                key={p}
-                type="button"
-                onClick={() => onSelectPlatform(p)}
-                className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all ${
-                  effectivePlatform === p
-                    ? "bg-surface text-ink shadow-sm"
-                    : "text-ink-muted hover:text-ink"
-                } ${!enabledMap[p] ? "opacity-45" : ""}`}
-                title={`${PLATFORM_LABELS[p]}${enabledMap[p] ? "" : " (check issues)"}`}
-              >
-                <PlatformIcon platform={p} className="h-3.5 w-3.5" />
-                {!enabledMap[p] && (
-                  <span className="text-[9px] font-medium text-amber-400">check issues</span>
-                )}
-              </button>
-            ))}
+          <div className="flex flex-wrap items-center gap-1 rounded-lg bg-surface-muted p-0.5">
+            {platformsToShow.map((p) => {
+              const pIssues = platformIssues?.[p] ?? [];
+              const hasIssues = !enabledMap[p] || pIssues.length > 0;
+              return (
+                <button
+                  key={p}
+                  type="button"
+                  onClick={() => onSelectPlatform(p)}
+                  className={`flex items-center gap-1.5 rounded-md px-2 py-1 text-xs font-medium transition-all ${
+                    effectivePlatform === p
+                      ? "bg-surface text-ink shadow-sm"
+                      : "text-ink-muted hover:text-ink"
+                  } ${!enabledMap[p] ? "opacity-75" : ""}`}
+                  title={
+                    hasIssues && pIssues.length > 0
+                      ? `${PLATFORM_LABELS[p]}: ${pIssues.join(" · ")}`
+                      : PLATFORM_LABELS[p]
+                  }
+                >
+                  <PlatformIcon platform={p} className="h-3.5 w-3.5" />
+                  <span>{PLATFORM_LABELS[p]}</span>
+                  {hasIssues && (
+                    <span
+                      className="h-1.5 w-1.5 rounded-full bg-rose-500 shrink-0"
+                      aria-label={`${PLATFORM_LABELS[p]} has issues`}
+                    />
+                  )}
+                </button>
+              );
+            })}
           </div>
         ) : platformsToShow.length === 1 ? (
           <span className="inline-flex items-center gap-1.5 rounded-md bg-surface-muted px-2 py-1 text-[11px] font-medium text-ink">
@@ -129,6 +144,16 @@ export function PlatformPreviewCard({
           <span className="text-[11px] text-ink-muted">No target</span>
         )}
       </div>
+      {activeIssues.length > 0 && (
+        <div className="border-b border-rose-500/25 bg-rose-500/10 px-4 py-2.5 text-[11px] text-rose-300 space-y-1">
+          <p className="font-semibold">{PLATFORM_LABELS[effectivePlatform]} issues:</p>
+          <ul className="list-disc pl-4 space-y-0.5">
+            {activeIssues.map((issue, idx) => (
+              <li key={idx}>{issue}</li>
+            ))}
+          </ul>
+        </div>
+      )}
 
       {hasPlatforms && previewAccounts.length > 1 && onSelectAccount && (
         <div className="flex items-center gap-1 overflow-x-auto no-scrollbar border-b border-border bg-surface-elevated px-3 py-1.5">

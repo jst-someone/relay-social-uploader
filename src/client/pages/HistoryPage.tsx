@@ -145,7 +145,7 @@ export function HistoryPage({
             className="studio-input pl-9"
           />
         </div>
-        <div className="flex overflow-x-auto no-scrollbar sm:flex-wrap gap-1 rounded-lg border border-border bg-surface p-1">
+        <div className="flex flex-wrap gap-1 rounded-lg border border-border bg-surface p-1">
           {(
             [
               ["all", "All"],
@@ -248,23 +248,38 @@ export function HistoryPage({
                           name: post.accountName,
                           username: post.accountUsername
                         });
+                        const displayPostId = post.remoteId || post.id.slice(0, 8);
                         return (
                           <div
                             key={post.id}
-                            className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border border-border bg-surface-elevated pl-1.5 pr-0.5 py-0.5"
+                            className="inline-flex max-w-full min-w-0 items-center gap-1.5 rounded-full border border-border bg-surface-elevated pl-1.5 pr-1.5 py-0.5"
                             title={
                               post.errorCode || post.errorMessage
-                                ? `${PLATFORM_LABELS[post.platform]} · ${accountLabel}: ${formatProviderFailureReason(post.errorCode, post.errorMessage, post.status).summary}`
-                                : `${PLATFORM_LABELS[post.platform]} · ${accountLabel}`
+                                ? `${PLATFORM_LABELS[post.platform]} · ${accountLabel} (${displayPostId}): ${formatProviderFailureReason(post.errorCode, post.errorMessage, post.status).summary}`
+                                : `${PLATFORM_LABELS[post.platform]} · ${accountLabel} (${displayPostId})`
                             }
                           >
                             <PlatformIcon platform={post.platform} className="h-3.5 w-3.5 shrink-0" />
-                            <span className="max-w-[120px] truncate text-[10px] font-medium text-ink-secondary">
+                            <span className="max-w-[110px] truncate text-[10px] font-medium text-ink-secondary">
                               {accountChip}
                             </span>
                             <StatusBadge status={post.status as PostStatus} compact />
+                            <span className="font-mono text-[9px] text-ink-muted shrink-0" title={`Post ID: ${post.id}${post.remoteId ? ` · Remote: ${post.remoteId}` : ""}`}>
+                              #{displayPostId}
+                            </span>
+                            {post.publishedUrl && (
+                              <a
+                                href={post.publishedUrl}
+                                target="_blank"
+                                rel="noreferrer"
+                                onClick={(e) => e.stopPropagation()}
+                                className="text-[10px] font-medium text-accent hover:underline shrink-0"
+                              >
+                                View post
+                              </a>
+                            )}
                             {post.scheduledFor && post.status === "scheduled" && (
-                              <CalendarClock className="mr-1 h-3 w-3 text-indigo-400 shrink-0" />
+                              <CalendarClock className="mr-0.5 h-3 w-3 text-indigo-400 shrink-0" />
                             )}
                           </div>
                         );

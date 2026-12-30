@@ -42,10 +42,10 @@ test("D5–D10, D12: History, Automation, Preview, Scheduler, App, and AI drawer
   const automation = fs.readFileSync(path.resolve("src/client/pages/AutomationPage.tsx"), "utf8");
   assert.ok(automation.includes("Reconnect in Connections to automate"));
 
-  // D7: Preview "check issues" inline
+  // D7: Preview surfaces platform issues inline when tab is selected (keeping platform name on tab)
   const preview = fs.readFileSync(path.resolve("src/client/components/PlatformPreviewCard.tsx"), "utf8");
-  assert.ok(preview.includes("check issues"));
-  assert.ok(preview.includes(">check issues</span>"));
+  assert.ok(preview.includes("platformIssues"));
+  assert.ok(preview.includes("issues:"));
 
   // D8: Scheduler status note refreshes & shows cron hint inline
   const scheduler = fs.readFileSync(path.resolve("src/client/components/SchedulerStatusNote.tsx"), "utf8");

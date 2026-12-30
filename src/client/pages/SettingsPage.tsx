@@ -208,26 +208,50 @@ export function SettingsPage({
             <input
               type="checkbox"
               disabled={!loaded}
-              checked={settings.autoCleanupEnabled}
-              onChange={(e) => setSettings((s) => ({ ...s, autoCleanupEnabled: e.target.checked }))}
+              checked={settings.autoCleanupEnabled && settings.autoCleanupDays > 0}
+              onChange={(e) => {
+                const checked = e.target.checked;
+                setSettings((s) => ({
+                  ...s,
+                  autoCleanupEnabled: checked,
+                  autoCleanupDays: checked ? (s.autoCleanupDays > 0 ? s.autoCleanupDays : 14) : s.autoCleanupDays
+                }));
+              }}
               className="mt-0.5 accent-accent"
             />
-            <div>
-              <p className="font-medium text-ink">Optional Backblaze B2 auto-cleanup</p>
+            <div className="space-y-0.5">
+              <p className="font-medium text-ink">
+                Published-video auto-cleanup:{" "}
+                <span className={settings.autoCleanupEnabled && settings.autoCleanupDays > 0 ? "text-emerald-500" : "text-ink-muted"}>
+                  {settings.autoCleanupEnabled && settings.autoCleanupDays > 0 ? `ON (${settings.autoCleanupDays}d)` : "OFF"}
+                </span>
+              </p>
               <p className="text-[11px] text-ink-muted">
-                Deletes completed files after {settings.autoCleanupDays}d. Never deletes videos marked <strong>Keep</strong>.
+                {settings.autoCleanupEnabled && settings.autoCleanupDays > 0
+                  ? `Deletes completed files after ${settings.autoCleanupDays}d. Never deletes videos marked Keep.`
+                  : "Published videos stay in B2 until you delete them."}
+              </p>
+              <p className="font-mono text-[10px] text-ink-muted">
+                Last cleanup: {lastCronTickAt ? new Date(lastCronTickAt).toLocaleString() : "never"}
               </p>
             </div>
           </label>
           <div className="space-y-1.5">
-            <label className="studio-label">Auto-cleanup delay (days after all posts finish)</label>
+            <label className="studio-label">Published-video cleanup (days, 0 = OFF)</label>
             <input
               type="number"
               disabled={!loaded}
-              min={1}
+              min={0}
               max={365}
               value={settings.autoCleanupDays}
-              onChange={(e) => setSettings((s) => ({ ...s, autoCleanupDays: Number(e.target.value) || 7 }))}
+              onChange={(e) => {
+                const days = Math.max(0, Math.min(365, Number(e.target.value) || 0));
+                setSettings((s) => ({
+                  ...s,
+                  autoCleanupDays: days,
+                  autoCleanupEnabled: days > 0 ? s.autoCleanupEnabled : false
+                }));
+              }}
               className="studio-input font-mono text-xs"
             />
           </div>

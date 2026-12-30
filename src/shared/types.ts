@@ -37,6 +37,7 @@ export interface SocialAccountDTO {
   hasRefreshToken?: boolean;
   scopes: string | null;
   lastError: string | null;
+  lastVerifiedAt?: string | null;
   updatedAt: string;
 }
 
@@ -134,6 +135,7 @@ export interface PublishTargetResult {
   status:
     | "created"
     | "already_published"
+    | "duplicate_published"
     | "previously_failed"
     | "draft_exists"
     | "needs_check_exists"
@@ -142,6 +144,8 @@ export interface PublishTargetResult {
   postId: string | null;
   postStatus: PostStatus | null;
   publishedUrl: string | null;
+  publishedAt?: string | null;
+  matchedBy?: "same_video" | "file_hash" | "title";
   error?: string | null;
 }
 

@@ -20,7 +20,7 @@ import type {
   Platform,
   SocialAccountDTO
 } from "../../shared/types";
-import { formatAccountCompactLabel, formatAccountDisplay } from "../../shared/validation";
+import { formatAccountCompactLabel, formatAccountDisplay, getAccountReadiness } from "../../shared/validation";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { useToast } from "../components/Toast";
@@ -95,6 +95,10 @@ export function ConnectionsPage({
 }) {
   const { notify } = useToast();
   const [disconnectingId, setDisconnectingId] = useState<string | null>(null);
+  const [testingId, setTestingId] = useState<string | null>(null);
+  const [testResults, setTestResults] = useState<
+    Record<string, { ok: boolean; message: string; quotaNote?: string | null }>
+  >({});
   const [showSetup, setShowSetup] = useState(false);
 
   const [fbSelectionId, setFbSelectionId] = useState<string | null>(null);
@@ -365,17 +369,10 @@ export function ConnectionsPage({
                       const autoRefreshable =
                         (card.platform === "youtube" || card.platform === "tiktok") &&
                         account.hasRefreshToken !== false;
-                      const refreshExpired =
-                        autoRefreshable &&
-                        account.refreshExpiresAt !== null &&
-                        Date.parse(account.refreshExpiresAt) <= Date.now();
-                      const isExpired =
-                        (!autoRefreshable &&
-                          account.expiresAt !== null &&
-                          Date.parse(account.expiresAt) <= Date.now()) ||
-                        refreshExpired;
-                      const needsReconnect = account.status === "needs_reconnect" || isExpired;
+                      const readiness = getAccountReadiness(account);
+                      const needsReconnect = !readiness.ready;
                       const disp = formatAccountDisplay(account);
+                      const testRes = testResults[account.id];
                       return (
                         <div
                           key={account.id}
@@ -407,16 +404,22 @@ export function ConnectionsPage({
                                   <p className="truncate text-[11px] text-ink-secondary">{disp.secondary}</p>
                                 )}
                                 <p className="truncate font-mono text-[10px] text-ink-muted">
-                                  {refreshExpired
+                                  {readiness.refreshExpired
                                     ? "Refresh token expired"
                                     : formatExpiry(account.expiresAt, autoRefreshable)}
+                                </p>
+                                <p className="truncate font-mono text-[10px] text-ink-muted">
+                                  Last verified:{" "}
+                                  {account.lastVerifiedAt
+                                    ? new Date(account.lastVerifiedAt).toLocaleString()
+                                    : "Not verified yet"}
                                 </p>
                               </div>
                             </div>
                             {needsReconnect ? (
                               <span className="inline-flex items-center gap-1 rounded-full border border-amber-500/25 bg-amber-500/10 px-2 py-0.5 text-[10px] font-medium text-amber-500 shrink-0">
                                 <AlertTriangle className="h-3 w-3" />
-                                {isExpired && account.status !== "needs_reconnect" ? "Expired" : "Reconnect"}
+                                {readiness.expired && account.status !== "needs_reconnect" ? "Expired" : "Reconnect"}
                               </span>
                             ) : (
                               <span className="inline-flex items-center gap-1 rounded-full border border-emerald-500/25 bg-emerald-500/10 px-2 py-0.5 text-[10px] font-medium text-emerald-500 shrink-0">
@@ -426,10 +429,25 @@ export function ConnectionsPage({
                             )}
                           </div>
 
-                          {needsReconnect && account.lastError && (
+                          {needsReconnect && readiness.reason && (
                             <p className="rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-400">
-                              {account.lastError}
+                              {readiness.reason}
                             </p>
+                          )}
+
+                          {testRes && (
+                            <div
+                              className={`rounded px-2.5 py-1.5 text-[11px] space-y-0.5 ${
+                                testRes.ok
+                                  ? "bg-emerald-500/10 text-emerald-300"
+                                  : "bg-rose-500/10 text-rose-300"
+                              }`}
+                            >
+                              <p className="font-medium">{testRes.message}</p>
+                              {testRes.quotaNote && (
+                                <p className="text-[10px] opacity-85">{testRes.quotaNote}</p>
+                              )}
+                            </div>
                           )}
 
                           <label className="flex items-center gap-2 text-[11px] text-ink-secondary cursor-pointer">
@@ -444,13 +462,59 @@ export function ConnectionsPage({
                           </label>
 
                           <div className="flex flex-wrap items-center justify-between gap-2 pt-1.5 border-t border-border">
-                            <a
-                              href={`/api/oauth/${card.provider}/start`}
-                              className="studio-btn-secondary py-1 px-2.5 text-[11px]"
-                            >
-                              <RefreshCw className="h-3 w-3" />
-                              Reconnect
-                            </a>
+                            <div className="flex items-center gap-1.5">
+                              <button
+                                type="button"
+                                disabled={testingId === account.id}
+                                onClick={async () => {
+                                  setTestingId(account.id);
+                                  try {
+                                    const res = await api.testAccount(account.id);
+                                    if (res.ok) {
+                                      setTestResults((prev) => ({
+                                        ...prev,
+                                        [account.id]: {
+                                          ok: true,
+                                          message: res.detail || "Connection verified.",
+                                          quotaNote: res.quotaNote
+                                        }
+                                      }));
+                                      notify(res.detail || "Connection verified.", "success");
+                                    } else {
+                                      setTestResults((prev) => ({
+                                        ...prev,
+                                        [account.id]: {
+                                          ok: false,
+                                          message: res.error || "Connection test failed."
+                                        }
+                                      }));
+                                      notify(res.error || "Connection test failed.", "error");
+                                    }
+                                    onAccountsChanged();
+                                  } catch (err) {
+                                    const msg = err instanceof Error ? err.message : "Connection test failed.";
+                                    setTestResults((prev) => ({
+                                      ...prev,
+                                      [account.id]: { ok: false, message: msg }
+                                    }));
+                                    notify(msg, "error");
+                                  } finally {
+                                    setTestingId(null);
+                                  }
+                                }}
+                                className="studio-btn-secondary py-1 px-2.5 text-[11px]"
+                              >
+                                <ShieldCheck className="h-3 w-3" />
+                                {testingId === account.id ? "Testing..." : "Test connection"}
+                              </button>
+                              <a
+                                href={`/api/oauth/${card.provider}/start`}
+                                className="studio-btn-secondary py-1 px-2.5 text-[11px]"
+                              >
+                                <RefreshCw className="h-3 w-3" />
+                                Reconnect
+                              </a>
+                            </div>
                             <button
                               type="button"
                               disabled={disconnectingId === account.id}
@@ -480,30 +544,28 @@ export function ConnectionsPage({
               </div>
 
               <div className="pt-3 border-t border-border">
-                <a
-                  href={configured ? `/api/oauth/${card.provider}/start` : "#"}
-                  onClick={(e) => {
-                    if (!configured) {
-                      e.preventDefault();
-                      notify(`Configure ${card.envHint} in your environment first.`, "error");
-                    }
-                  }}
-                  className={`${platformAccounts.length > 0 ? "studio-btn-secondary" : "studio-btn-primary"} w-full text-xs ${
-                    !configured ? "opacity-55" : ""
-                  }`}
-                >
-                  {platformAccounts.length > 0 ? (
-                    <>
-                      <Plus className="h-3.5 w-3.5" />
-                      Add another {card.title} account
-                    </>
-                  ) : (
-                    <>
-                      <Link2 className="h-3.5 w-3.5" />
-                      Connect {card.title}
-                    </>
-                  )}
-                </a>
+                {configured ? (
+                  <a
+                    href={`/api/oauth/${card.provider}/start`}
+                    className={`${platformAccounts.length > 0 ? "studio-btn-secondary" : "studio-btn-primary"} w-full text-xs`}
+                  >
+                    {platformAccounts.length > 0 ? (
+                      <>
+                        <Plus className="h-3.5 w-3.5" />
+                        Add another {card.title} account
+                      </>
+                    ) : (
+                      <>
+                        <Link2 className="h-3.5 w-3.5" />
+                        Connect {card.title}
+                      </>
+                    )}
+                  </a>
+                ) : (
+                  <p className="text-center font-mono text-[11px] text-ink-muted py-1">
+                    Set {card.envHint} on the server to enable {card.title} OAuth.
+                  </p>
+                )}
               </div>
             </div>
           );

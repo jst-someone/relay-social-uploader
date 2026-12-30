@@ -42,6 +42,7 @@ import {
   formatBytes,
   formatDuration,
   formatHashtagTrimNote,
+  getAccountReadiness,
   normalizeHashtags,
   PLATFORM_LABELS,
   utf8ByteLength,
@@ -158,10 +159,12 @@ export function ComposePage({
   const [commonCaption, setCommonCaption] = useState("");
   const [hashtagDraft, setHashtagDraft] = useState("");
   const [hashtags, setHashtags] = useState<string[]>([]);
-  const [aiGenerated, setAiGenerated] = useState(false); // Always defaults OFF unless user enables or account default applies
+  const [aiGenerated, setAiGenerated] = useState(false);
+  const aiManuallyToggledRef = useRef(false);
   const [aiAccountOverrides, setAiAccountOverrides] = useState<Record<string, boolean>>({});
   const [paidPromotion, setPaidPromotion] = useState(false);
   const [showAiModal, setShowAiModal] = useState(false);
+  const [confirmSkipBlocked, setConfirmSkipBlocked] = useState(false);
   const [tiktokCreatorInfo, setTiktokCreatorInfo] = useState<{
     privacyLevelOptions: string[];
     maxVideoPostDurationSec: number;
@@ -179,22 +182,7 @@ export function ComposePage({
   const [selectedAccountIds, setSelectedAccountIds] = useState<string[]>([]);
   const didAutoSelectRef = useRef(false);
 
-  const isAccountExpired = (a: SocialAccountDTO): boolean => {
-    const metaExpired =
-      (a.platform === "facebook" || a.platform === "instagram") &&
-      a.expiresAt !== null &&
-      Date.parse(a.expiresAt) <= Date.now();
-    const refreshExpired =
-      (a.platform === "youtube" || a.platform === "tiktok") &&
-      a.refreshExpiresAt !== null &&
-      Date.parse(a.refreshExpiresAt) <= Date.now();
-    return metaExpired || refreshExpired;
-  };
-
-  const isAccountSelectable = (a: SocialAccountDTO): boolean => {
-    if (a.status !== "connected") return false;
-    return !isAccountExpired(a);
-  };
+  const isAccountSelectable = (a: SocialAccountDTO): boolean => getAccountReadiness(a).ready;
 
   const loadFolders = useCallback(() => {
     setFoldersError(null);
@@ -591,14 +579,47 @@ export function ComposePage({
     };
   }, [directPostAllowed, selectedTikTokAccountId]);
 
+  const getTargetReasons = (acc: SocialAccountDTO): string[] => {
+    const reasons: string[] = [];
+    const readiness = getAccountReadiness(acc);
+    if (!readiness.ready && readiness.reason) {
+      reasons.push(readiness.reason);
+    }
+    if (validation && !validation[acc.platform].compatible) {
+      reasons.push(...validation[acc.platform].blockers);
+    }
+    if (!metaChecks[acc.platform].valid) {
+      reasons.push(...metaChecks[acc.platform].errors);
+    }
+    return Array.from(new Set(reasons));
+  };
+
+  const blockedSelectedTargets = useMemo(() => {
+    return accounts
+      .filter((acc) => selectedAccountIds.includes(acc.id))
+      .map((acc) => ({ account: acc, reasons: getTargetReasons(acc) }))
+      .filter((entry) => entry.reasons.length > 0);
+  }, [accounts, selectedAccountIds, validation, metaChecks]);
+
+  const platformIssues = useMemo(() => {
+    const out: Partial<Record<Platform, string[]>> = {};
+    for (const entry of blockedSelectedTargets) {
+      const p = entry.account.platform;
+      out[p] = Array.from(new Set([...(out[p] ?? []), ...entry.reasons]));
+    }
+    return out;
+  }, [blockedSelectedTargets]);
+
+  useEffect(() => {
+    if (aiManuallyToggledRef.current) return;
+    const selected = accounts.filter((acc) => selectedAccountIds.includes(acc.id));
+    setAiGenerated(selected.some((acc) => acc.defaultAiGenerated));
+  }, [accounts, selectedAccountIds]);
+
   const readyAccounts = useMemo(() => {
     return accounts.filter((acc) => {
       if (!selectedAccountIds.includes(acc.id)) return false;
-      if (acc.status !== "connected") return false;
-      if (isAccountExpired(acc)) return false;
-      if (validation && !validation[acc.platform].compatible) return false;
-      if (!metaChecks[acc.platform].valid) return false;
-      return true;
+      return getTargetReasons(acc).length === 0;
     });
   }, [accounts, selectedAccountIds, validation, metaChecks]);
 
@@ -1225,6 +1246,7 @@ export function ComposePage({
       const priorNonActive = results.filter(
         (r) =>
           r.status === "already_published" ||
+          r.status === "duplicate_published" ||
           r.status === "previously_failed" ||
           r.status === "draft_exists" ||
           r.status === "needs_check_exists"
@@ -1453,19 +1475,23 @@ export function ComposePage({
         {accounts.length === 0 ? (
           <p className="text-xs text-ink-muted">No connected accounts yet. Link channels on Connections.</p>
         ) : (
+          <>
           <div className="grid gap-2 sm:grid-cols-2 lg:grid-cols-4">
             {accounts.map((acc) => {
               const checked = selectedAccountIds.includes(acc.id);
-              const acctReady = acc.status === "connected" && !isAccountExpired(acc);
-              const isOk =
-                acctReady &&
-                (!validation || validation[acc.platform].compatible) &&
-                metaChecks[acc.platform].valid;
+              const readiness = getAccountReadiness(acc);
+              const acctReady = readiness.ready;
+              const reasons = getTargetReasons(acc);
+              const isOk = reasons.length === 0;
               const disp = formatAccountDisplay(acc);
               return (
                 <label
                   key={acc.id}
-                  title={`${PLATFORM_LABELS[acc.platform]} · ${formatAccountCompactLabel(acc)}`}
+                  title={
+                    reasons.length > 0
+                      ? `${PLATFORM_LABELS[acc.platform]} · ${formatAccountCompactLabel(acc)}: ${reasons.join(" · ")}`
+                      : `${PLATFORM_LABELS[acc.platform]} · ${formatAccountCompactLabel(acc)}`
+                  }
                   className={`flex items-center justify-between gap-2 rounded-lg border px-3 py-2 text-xs transition-colors min-w-0 ${
                     checked
                       ? "border-accent/50 bg-accent/5"
@@ -1496,9 +1522,11 @@ export function ComposePage({
                     </span>
                     <span className="min-w-0 flex flex-col leading-tight">
                       <span className="truncate font-semibold text-ink">{disp.primary}</span>
-                      {disp.secondary && (
+                      {!isOk && reasons[0] ? (
+                        <span className="truncate text-[10px] text-rose-400">{reasons[0]}</span>
+                      ) : disp.secondary ? (
                         <span className="truncate text-[10px] text-ink-muted">{disp.secondary}</span>
-                      )}
+                      ) : null}
                     </span>
                   </span>
                   <span className={`text-[10px] shrink-0 ${!acctReady ? "text-amber-400" : isOk ? "text-emerald-500" : "text-rose-400"}`}>
@@ -1508,6 +1536,27 @@ export function ComposePage({
               );
             })}
           </div>
+          {blockedSelectedTargets.length > 0 && (
+            <div className="rounded-lg border border-amber-500/30 bg-amber-500/10 px-3 py-2 text-xs text-amber-300 space-y-1">
+              <p className="font-semibold flex items-center gap-1.5">
+                <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                {blockedSelectedTargets.length === 1
+                  ? "1 selected target cannot publish yet:"
+                  : `${blockedSelectedTargets.length} selected targets cannot publish yet:`}
+              </p>
+              <ul className="list-disc pl-5 space-y-0.5 text-[11px]">
+                {blockedSelectedTargets.map(({ account: acc, reasons }) => (
+                  <li key={acc.id}>
+                    <strong>
+                      {PLATFORM_LABELS[acc.platform]} ({formatAccountCompactLabel(acc)})
+                    </strong>
+                    : {reasons.join(" · ")}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+          </>
         )}
       </div>
 
@@ -1933,7 +1982,7 @@ export function ComposePage({
                           AI-generated content
                         </span>
                         <p className="text-[11px] leading-relaxed text-ink-muted">
-                          Turn on if the video has realistic AI-generated or altered content.
+                          Sets AI disclosure per platform (YouTube synthetic media, Instagram &amp; Facebook AI-generated, TikTok AIGC). Auto-initialized from your selected account defaults.
                         </p>
                       </div>
                     </label>
@@ -2412,6 +2461,7 @@ export function ComposePage({
             previewAccounts={previewAccounts}
             selectedAccountId={previewAccountId}
             onSelectAccount={setPreviewAccountId}
+            platformIssues={platformIssues}
           />
 
           {/* Persistent server publish warnings (D4) */}
@@ -2499,17 +2549,22 @@ export function ComposePage({
               type="button"
               disabled={
                 upload.phase !== "ready" ||
-                readyAccounts.length === 0 ||
+                selectedAccountIds.length === 0 ||
                 (scheduleMode === "schedule" && (scheduleTooSoon || scheduleExpiryBlockers.length > 0))
               }
               onClick={() => {
                 setPublishResults(null);
+                setConfirmSkipBlocked(false);
                 setShowReview(true);
               }}
               className="studio-btn-primary w-full py-2.5"
             >
               {scheduleMode === "schedule" ? <CalendarClock className="h-4 w-4" /> : <Send className="h-4 w-4" />}
-              Review & {scheduleMode === "schedule" ? "schedule" : "publish"} ({readyAccounts.length})
+              Review & {scheduleMode === "schedule" ? "schedule" : "publish"} (
+              {blockedSelectedTargets.length > 0
+                ? `${readyAccounts.length}/${selectedAccountIds.length} ready`
+                : readyAccounts.length}
+              )
             </button>
 
             <button
@@ -2519,7 +2574,11 @@ export function ComposePage({
               className="studio-btn-secondary w-full py-2 text-xs"
             >
               {publishing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Save className="h-3.5 w-3.5" />}
-              Save as draft ({readyAccounts.length})
+              Save as draft (
+              {blockedSelectedTargets.length > 0
+                ? `${readyAccounts.length}/${selectedAccountIds.length} ready`
+                : readyAccounts.length}
+              )
             </button>
           </div>
         </div>
@@ -2589,9 +2648,11 @@ export function ComposePage({
                         ? "Draft already sent"
                         : r.status === "needs_check_exists"
                         ? "May already be live (needs_check)"
-                        : "Already published";
+                        : r.status === "duplicate_published"
+                        ? `Duplicate ${r.matchedBy === "file_hash" ? "file" : "title"} already posted${r.publishedAt ? ` (${new Date(r.publishedAt).toLocaleString()})` : ""}`
+                        : `Already published${r.publishedAt ? ` (${new Date(r.publishedAt).toLocaleString()})` : ""}`;
                     const tone =
-                      r.status === "needs_check_exists" || r.status === "previously_failed"
+                      r.status === "needs_check_exists" || r.status === "previously_failed" || r.status === "duplicate_published"
                         ? "text-rose-300 font-medium"
                         : "text-ink-muted";
                     return (
@@ -2630,6 +2691,44 @@ export function ComposePage({
                       />
                       <span>
                         I checked the target platform and confirmed this post is <strong>NOT already live</strong>. Allow posting again.
+                      </span>
+                    </label>
+                  )}
+                </div>
+              )}
+
+              {!publishResults && blockedSelectedTargets.length > 0 && (
+                <div className="space-y-2 rounded-xl border border-amber-500/30 bg-amber-500/10 p-3.5 text-xs text-amber-200">
+                  <p className="font-semibold flex items-center gap-1.5">
+                    <AlertTriangle className="h-3.5 w-3.5 shrink-0" />
+                    {readyAccounts.length === 0
+                      ? "No selected platforms are ready to publish:"
+                      : `${blockedSelectedTargets.length} selected platform(s) will be skipped:`}
+                  </p>
+                  <ul className="list-disc pl-5 space-y-1 text-[11px]">
+                    {blockedSelectedTargets.map(({ account: acc, reasons }) => (
+                      <li key={acc.id}>
+                        <strong>
+                          {PLATFORM_LABELS[acc.platform]} ({formatAccountCompactLabel(acc)})
+                        </strong>
+                        : {reasons.join(" · ")}
+                      </li>
+                    ))}
+                  </ul>
+                  {readyAccounts.length > 0 && (
+                    <label className="mt-2 flex items-start gap-2 rounded-lg border border-amber-500/30 bg-black/20 p-2.5 text-[11px] cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={confirmSkipBlocked}
+                        onChange={(e) => setConfirmSkipBlocked(e.target.checked)}
+                        className="mt-0.5 accent-amber-500"
+                      />
+                      <span>
+                        Skip{" "}
+                        {blockedSelectedTargets
+                          .map((b) => PLATFORM_LABELS[b.account.platform])
+                          .join(", ")}{" "}
+                        and continue with {readyAccounts.length} ready platform{readyAccounts.length === 1 ? "" : "s"}.
                       </span>
                     </label>
                   )}
@@ -2713,7 +2812,7 @@ export function ComposePage({
                   .filter((r) => r.status === "draft_exists")
                   .map((r) => r.accountId);
                 const publishedIds = publishResults
-                  .filter((r) => r.status === "already_published")
+                  .filter((r) => r.status === "already_published" || r.status === "duplicate_published")
                   .map((r) => r.accountId);
                 const needsCheckIds = publishResults
                   .filter((r) => r.status === "needs_check_exists")
@@ -2784,13 +2883,21 @@ export function ComposePage({
                   </button>
                   <button
                     type="button"
-                    disabled={publishing || uploadingCover || (scheduleMode === "schedule" && scheduleExpiryBlockers.length > 0)}
+                    disabled={
+                      publishing ||
+                      uploadingCover ||
+                      readyAccounts.length === 0 ||
+                      (blockedSelectedTargets.length > 0 && !confirmSkipBlocked) ||
+                      (scheduleMode === "schedule" && scheduleExpiryBlockers.length > 0)
+                    }
                     onClick={() => void handleConfirmPublish(false)}
-                    className="studio-btn-primary text-xs"
+                    className="studio-btn-primary text-xs disabled:opacity-45"
                   >
                     {publishing || uploadingCover ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Send className="h-3.5 w-3.5" />}
                     {uploadingCover
                       ? "Uploading cover..."
+                      : readyAccounts.length === 0
+                      ? "Fix issues before publishing"
                       : `Confirm & ${scheduleMode === "schedule" ? "schedule" : "publish"} (${readyAccounts.length})`}
                   </button>
                 </>

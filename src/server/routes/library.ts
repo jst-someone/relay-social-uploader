@@ -107,11 +107,18 @@ libraryRouter.get("/storage", async (_req, res) => {
          THEN size_bytes ELSE 0 END), 0)::text AS incomplete_bytes
      FROM videos`
   );
-  const settingsRes = await query<{ value_json: { r2BudgetGb?: number; autoCleanupEnabled?: boolean; autoCleanupDays?: number } }>(
-    `SELECT value_json FROM app_settings WHERE key = 'general'`
-  );
+  const [settingsRes, schedRes] = await Promise.all([
+    query<{ value_json: { r2BudgetGb?: number; autoCleanupEnabled?: boolean; autoCleanupDays?: number } }>(
+      `SELECT value_json FROM app_settings WHERE key = 'general'`
+    ),
+    query<{ value_json: { lastCleanupAt?: string | null } }>(
+      `SELECT value_json FROM app_settings WHERE key = 'scheduler_status'`
+    )
+  ]);
   const row = stats.rows[0];
   const s = settingsRes.rows[0]?.value_json ?? {};
+  const autoCleanupDays = Number(s.autoCleanupDays ?? 7);
+  const autoCleanupEnabled = Boolean(s.autoCleanupEnabled) && autoCleanupDays > 0;
   res.json({
     usedBytes: Number(row.total_bytes),
     keptBytes: Number(row.kept_bytes),
@@ -119,8 +126,9 @@ libraryRouter.get("/storage", async (_req, res) => {
     incompleteCount: Number(row.incomplete_count),
     incompleteBytes: Number(row.incomplete_bytes),
     budgetGb: Number(s.r2BudgetGb ?? 10),
-    autoCleanupEnabled: Boolean(s.autoCleanupEnabled),
-    autoCleanupDays: Number(s.autoCleanupDays ?? 7)
+    autoCleanupEnabled,
+    autoCleanupDays,
+    lastCleanupAt: schedRes.rows[0]?.value_json?.lastCleanupAt ?? null
   });
 });
 
