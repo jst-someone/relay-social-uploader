@@ -668,6 +668,7 @@ function AppShell() {
           {route.page === "video" && (
             <VideoStatusPage
               videoId={route.videoId}
+              displayTimezone={displayTimezone}
               initialWarnings={
                 pendingPublishWarnings?.videoId === route.videoId
                   ? pendingPublishWarnings.warnings

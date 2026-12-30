@@ -14,7 +14,13 @@ import {
   CheckCircle2,
   HardDrive,
   Film,
-  UploadCloud
+  UploadCloud,
+  Pencil,
+  Send,
+  Pause,
+  Play,
+  Trash2,
+  CalendarClock
 } from "lucide-react";
 import type { PlatformPostDTO, VideoDTO } from "../../shared/types";
 import {
@@ -25,6 +31,7 @@ import {
   PLATFORM_LABELS,
   TIKTOK_DRAFT_CHECKLIST
 } from "../../shared/validation";
+import { formatUtcToDatetimeLocalInTz, parseDatetimeLocalInTzToUtcMs } from "../../shared/timezone";
 import { api } from "../api";
 import { PlatformIcon } from "../components/Icons";
 import { StatusBadge } from "../components/StatusBadge";
@@ -36,22 +43,30 @@ function isActiveStatus(s: PlatformPostDTO["status"]): boolean {
 
 export function VideoStatusPage({
   videoId,
+  displayTimezone,
   initialWarnings,
   onDismissWarnings,
   onReuseVideo,
   onBack
 }: {
   videoId: string;
+  displayTimezone?: string;
   initialWarnings?: string[];
   onDismissWarnings?: () => void;
   onReuseVideo?: (videoId: string) => void;
   onBack: () => void;
 }) {
   const { notify } = useToast();
+  const localTz = displayTimezone || Intl.DateTimeFormat().resolvedOptions().timeZone || "UTC";
   const [video, setVideo] = useState<VideoDTO | null>(null);
   const [loading, setLoading] = useState(true);
   const [warningsDismissed, setWarningsDismissed] = useState(false);
   const [retryingId, setRetryingId] = useState<string | null>(null);
+  const [editingPostId, setEditingPostId] = useState<string | null>(null);
+  const [editTitle, setEditTitle] = useState("");
+  const [editCaption, setEditCaption] = useState("");
+  const [editScheduleVal, setEditScheduleVal] = useState("");
+  const [editBusy, setEditBusy] = useState(false);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [checkedItems, setCheckedItems] = useState<Record<string, boolean>>({});
   const [lastUpdated, setLastUpdated] = useState<Date | null>(null);
@@ -130,6 +145,79 @@ export function VideoStatusPage({
       setTimeout(() => setCopiedId((curr) => (curr === post.id ? null : curr)), 2000);
     } catch {
       notify("Could not copy automatically. Select the text below manually.", "error");
+    }
+  };
+
+  const openPostEditor = (post: PlatformPostDTO) => {
+    if (editingPostId === post.id) {
+      setEditingPostId(null);
+      return;
+    }
+    const meta = post.metadata ?? {};
+    setEditTitle(String(meta.title ?? ""));
+    setEditCaption(
+      post.platform === "youtube" || post.platform === "facebook"
+        ? String(meta.description ?? "")
+        : String(meta.caption ?? "")
+    );
+    const iso = post.scheduledFor;
+    setEditScheduleVal(iso ? formatUtcToDatetimeLocalInTz(iso, localTz) : "");
+    setEditingPostId(post.id);
+  };
+
+  const handleSavePostEdit = async (post: PlatformPostDTO) => {
+    const baseMeta = { ...(post.metadata ?? {}) };
+    if (post.platform === "youtube") {
+      baseMeta.title = editTitle.trim();
+      baseMeta.description = editCaption;
+    } else if (post.platform === "facebook") {
+      baseMeta.title = editTitle.trim() || undefined;
+      baseMeta.description = editCaption;
+    } else {
+      baseMeta.caption = editCaption;
+    }
+
+    let nextScheduledFor: string | undefined;
+    if (editScheduleVal.trim()) {
+      const parsedMs = parseDatetimeLocalInTzToUtcMs(editScheduleVal, localTz);
+      if (Number.isNaN(parsedMs) || parsedMs <= Date.now() + 60_000) {
+        notify("Scheduled time must be at least 1 minute in the future.", "error");
+        return;
+      }
+      const origIso = post.scheduledFor;
+      const origLocal = origIso ? formatUtcToDatetimeLocalInTz(origIso, localTz) : "";
+      if (editScheduleVal !== origLocal) {
+        nextScheduledFor = new Date(parsedMs).toISOString();
+      }
+    }
+
+    setEditBusy(true);
+    try {
+      await api.updateCalendarPost(post.id, {
+        metadata: baseMeta,
+        ...(nextScheduledFor ? { scheduledFor: nextScheduledFor } : {})
+      });
+      notify(nextScheduledFor ? "Post updated and rescheduled." : "Post changes saved.", "success");
+      setEditingPostId(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Failed to save post changes.", "error");
+    } finally {
+      setEditBusy(false);
+    }
+  };
+
+  const handleScheduleAction = async (fn: () => Promise<unknown>, successMsg: string) => {
+    setEditBusy(true);
+    try {
+      await fn();
+      notify(successMsg, "success");
+      setEditingPostId(null);
+      await load();
+    } catch (err) {
+      notify(err instanceof Error ? err.message : "Action failed.", "error");
+    } finally {
+      setEditBusy(false);
     }
   };
 
@@ -310,6 +398,17 @@ export function VideoStatusPage({
 
                 <div className="flex items-center gap-2">
                   <StatusBadge status={post.status} />
+                  {(post.status === "scheduled" || post.status === "paused" || post.status === "queued") && (
+                    <button
+                      type="button"
+                      disabled={editBusy}
+                      onClick={() => openPostEditor(post)}
+                      className="studio-btn-secondary py-1.5 px-2.5 text-xs"
+                    >
+                      <Pencil className="h-3.5 w-3.5" />
+                      {editingPostId === post.id ? "Close" : "Edit"}
+                    </button>
+                  )}
                   {post.publishedUrl && (
                     <a
                       href={post.publishedUrl}
@@ -323,6 +422,121 @@ export function VideoStatusPage({
                   )}
                 </div>
               </div>
+
+              {(post.status === "scheduled" || post.status === "paused" || post.status === "queued") &&
+                editingPostId === post.id && (
+                  <div className="rounded-xl border border-border bg-surface-elevated p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="text-xs font-semibold text-ink inline-flex items-center gap-1.5">
+                        <CalendarClock className="h-3.5 w-3.5 text-ink-secondary" />
+                        Edit scheduled post ({localTz})
+                      </p>
+                    </div>
+                    {(post.platform === "youtube" || post.platform === "facebook") && (
+                      <input
+                        type="text"
+                        disabled={editBusy}
+                        value={editTitle}
+                        maxLength={post.platform === "youtube" ? 100 : 120}
+                        onChange={(e) => setEditTitle(e.target.value)}
+                        placeholder="Title"
+                        aria-label="Post title"
+                        className="studio-input text-xs"
+                      />
+                    )}
+                    <textarea
+                      rows={3}
+                      disabled={editBusy}
+                      value={editCaption}
+                      onChange={(e) => setEditCaption(e.target.value)}
+                      placeholder={
+                        post.platform === "youtube" || post.platform === "facebook" ? "Description" : "Caption"
+                      }
+                      aria-label={
+                        post.platform === "youtube" || post.platform === "facebook" ? "Post description" : "Post caption"
+                      }
+                      className="studio-input text-xs resize-y"
+                    />
+                    <div className="space-y-1">
+                      <label className="studio-label">
+                        {post.status === "paused" ? "Schedule time" : "Reschedule time"} ({localTz})
+                      </label>
+                      <input
+                        type="datetime-local"
+                        disabled={editBusy}
+                        value={editScheduleVal}
+                        onChange={(e) => setEditScheduleVal(e.target.value)}
+                        className="studio-input font-mono text-xs"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                      <button
+                        type="button"
+                        disabled={editBusy}
+                        onClick={() => void handleSavePostEdit(post)}
+                        className="studio-btn-primary py-1.5 px-3 text-xs"
+                      >
+                        {editBusy ? "Saving..." : "Save changes"}
+                      </button>
+                      {(post.status === "scheduled" || post.status === "paused") && (
+                        <button
+                          type="button"
+                          disabled={editBusy}
+                          onClick={() =>
+                            void handleScheduleAction(
+                              () => api.publishNow(post.id),
+                              "Moved post to immediate publish queue."
+                            )
+                          }
+                          className="studio-btn-secondary py-1.5 px-3 text-xs"
+                        >
+                          <Send className="h-3.5 w-3.5" />
+                          Post now
+                        </button>
+                      )}
+                      {(post.status === "scheduled" || post.status === "queued") && (
+                        <button
+                          type="button"
+                          disabled={editBusy}
+                          onClick={() =>
+                            void handleScheduleAction(() => api.pausePost(post.id), "Post paused.")
+                          }
+                          className="studio-btn-secondary py-1.5 px-3 text-xs"
+                        >
+                          <Pause className="h-3.5 w-3.5" />
+                          Pause
+                        </button>
+                      )}
+                      {post.status === "paused" && (
+                        <>
+                          <button
+                            type="button"
+                            disabled={editBusy}
+                            onClick={() =>
+                              void handleScheduleAction(() => api.resumePost(post.id), "Post resumed.")
+                            }
+                            className="studio-btn-secondary py-1.5 px-3 text-xs"
+                          >
+                            <Play className="h-3.5 w-3.5" />
+                            Resume
+                          </button>
+                          <button
+                            type="button"
+                            disabled={editBusy}
+                            onClick={() => {
+                              if (!confirm("Delete this saved draft?")) return;
+                              void handleScheduleAction(() => api.deleteDraft(post.id), "Draft deleted.");
+                            }}
+                            className="studio-btn-ghost py-1.5 px-3 text-xs text-rose-500 hover:bg-rose-500/10 ml-auto"
+                          >
+                            <Trash2 className="h-3.5 w-3.5" />
+                            Delete draft
+                          </button>
+                        </>
+                      )}
+                    </div>
+                  </div>
+                )}
 
               {/* Resumable upload byte progress */}
               {(post.status === "uploading" || (post.uploadOffset > 0 && post.status === "queued")) && (
