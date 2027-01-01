@@ -59,6 +59,8 @@ test("internal cron tick guards overlaps, stamps lastCleanupAt after success, su
   );
   assert.match(internalSrc, /\[internal\] Token refresh error:/);
   assert.match(internalSrc, /\.\.\.\(hadError \? \{ errorCount: errors\.length \} : \{\}\)/);
+  assert.match(internalSrc, /const CRON_RESPONSE_WAIT_MS = 8_000;/);
+  assert.doesNotMatch(internalSrc, /return \{\s*ok: !hadError,[\s\S]*tokensRefreshed/);
 });
 
 test("calendar routes use STALE_LOCK_MINUTES and block rescheduling already-uploaded native posts", () => {

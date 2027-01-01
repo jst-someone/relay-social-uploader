@@ -21,7 +21,7 @@ export async function waitForInternalTicksIdle(timeoutMs = 10_000): Promise<void
 }
 
 const CRON_CLEANUP_INTERVAL_MS = 6 * 60 * 60 * 1000;
-const CRON_RESPONSE_WAIT_MS = 20_000;
+const CRON_RESPONSE_WAIT_MS = 8_000;
 const CRON_DRAIN_TIME_BUDGET_MS = 40_000;
 const CRON_MAX_JOBS_PER_TICK = 5;
 
@@ -196,16 +196,11 @@ internalRouter.all("/tick", async (req, res) => {
       });
     }
 
-    // Keep HTTP body tiny (<150 bytes) for external cron monitors (e.g. cron-job.org);
-    // full error details are saved to app_settings.scheduler_status and logged above.
+    // Keep HTTP body tiny (<40 bytes) for external cron monitors (e.g. cron-job.org);
+    // full counters and error details are saved to app_settings.scheduler_status and logged above.
     return {
       ok: !hadError,
-      ...(hadError ? { errorCount: errors.length } : {}),
-      processed,
-      automated,
-      cleaned,
-      tokensRefreshed,
-      analyticsSaved
+      ...(hadError ? { errorCount: errors.length } : {})
     };
   })();
 
@@ -215,7 +210,7 @@ internalRouter.all("/tick", async (req, res) => {
     activeInternalTicks.delete(runPromise);
   });
 
-  // Respond quickly if a large upload runs past 20s so external cron services never time out and pause the job
+  // Respond quickly if a large upload runs past 8s so external cron services never time out and pause the job
   let timeoutHandle: NodeJS.Timeout | undefined;
   const raceResult = await Promise.race([
     runPromise,

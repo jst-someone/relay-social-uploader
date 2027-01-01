@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import path from "node:path";
 
-test("Scheduler status: live polling, attempt/error diagnostics, and honest 20s timeout response", () => {
+test("Scheduler status: live polling, attempt/error diagnostics, and honest 8s timeout response", () => {
   const root = process.cwd();
   const authSrc = fs.readFileSync(path.join(root, "src/server/routes/auth.ts"), "utf8");
   const internalSrc = fs.readFileSync(path.join(root, "src/server/routes/internal.ts"), "utf8");
