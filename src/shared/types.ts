@@ -333,6 +333,23 @@ export interface NotificationDTO {
   createdAt: string;
 }
 
+export interface EmailNotificationFilters {
+  failed: boolean;
+  reconnect: boolean;
+  automation: boolean;
+  published: boolean;
+  info: boolean;
+}
+
+export interface EmailStatusDTO {
+  configured: boolean;
+  missing: string[];
+  recipientMasked: string | null;
+  lastSentAt: string | null;
+  lastError: string | null;
+  lastErrorAt: string | null;
+}
+
 export interface AppSettingsDTO {
   timezone: string;
   r2BudgetGb: number;
@@ -340,6 +357,7 @@ export interface AppSettingsDTO {
   autoCleanupDays: number;
   automationGlobalPaused: boolean;
   browserNotificationsEnabled: boolean;
+  emailNotifications?: EmailNotificationFilters;
 }
 
 export interface AppLogDTO {

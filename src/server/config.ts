@@ -44,6 +44,15 @@ export interface AppConfig {
     model: string;
     baseUrl: string;
   };
+  smtp: {
+    host: string;
+    port: number;
+    secure: boolean;
+    user: string;
+    pass: string;
+    to: string;
+    from: string;
+  };
   enableAnalyticsScopes: boolean;
   r2CleanupDays: number;
 }
@@ -80,12 +89,27 @@ export function parseCleanupDays(raw: string | undefined, fallback = 7): number 
   return Math.min(365, Math.floor(parsed));
 }
 
+export function parseSmtpPort(raw: string | undefined, fallback = 465): number {
+  const parsed = Number(raw?.trim());
+  if (!Number.isInteger(parsed) || parsed < 1 || parsed > 65535) return fallback;
+  return parsed;
+}
+
+export function parseSmtpSecure(raw: string | undefined, port: number): boolean {
+  const normalized = raw?.trim().toLowerCase();
+  if (normalized === "true" || normalized === "1") return true;
+  if (normalized === "false" || normalized === "0") return false;
+  return port === 465;
+}
+
 export function loadConfig(): AppConfig {
   const nodeEnv = process.env.NODE_ENV || "development";
   const appUrl = cleanUrl(process.env.APP_URL || "http://localhost:3000");
   const b2Endpoint = normalizeB2Endpoint(process.env.B2_ENDPOINT || "");
   const b2Region = deriveB2Region(b2Endpoint, process.env.B2_REGION || "");
   const metaGraphVersion = process.env.META_GRAPH_VERSION || "v26.0";
+  const smtpPort = parseSmtpPort(process.env.SMTP_PORT, 465);
+  const smtpSecure = parseSmtpSecure(process.env.SMTP_SECURE, smtpPort);
 
   return {
     appUrl,
@@ -131,12 +155,33 @@ export function loadConfig(): AppConfig {
       model: process.env.LLM_MODEL || "gpt-4o-mini",
       baseUrl: cleanUrl(process.env.LLM_BASE_URL || "")
     },
+    smtp: {
+      host: (process.env.SMTP_HOST || "").trim() || "smtp.gmail.com",
+      port: smtpPort,
+      secure: smtpSecure,
+      user: (process.env.SMTP_USER || "").trim(),
+      pass: process.env.SMTP_PASS || "",
+      to: (process.env.NOTIFY_EMAIL_TO || "").trim(),
+      from: (process.env.NOTIFY_EMAIL_FROM || "").trim()
+    },
     enableAnalyticsScopes: process.env.ENABLE_ANALYTICS_SCOPES === "true",
     r2CleanupDays: parseCleanupDays(process.env.B2_CLEANUP_DAYS || process.env.R2_CLEANUP_DAYS, 7)
   };
 }
 
 export const config = loadConfig();
+
+export function getMissingSmtpEnvVars(smtp = config.smtp): string[] {
+  const missing: string[] = [];
+  if (!smtp.user.trim()) missing.push("SMTP_USER");
+  if (!smtp.pass) missing.push("SMTP_PASS");
+  if (!smtp.to.trim()) missing.push("NOTIFY_EMAIL_TO");
+  return missing;
+}
+
+export function isSmtpConfigured(smtp = config.smtp): boolean {
+  return getMissingSmtpEnvVars(smtp).length === 0;
+}
 
 export function getRedirectUri(provider: "google" | "facebook" | "instagram" | "tiktok"): string {
   return `${config.appUrl}/api/oauth/${provider}/callback`;

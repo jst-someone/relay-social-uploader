@@ -423,12 +423,25 @@ export const api = {
     request<{ ok: boolean }>("/api/notifications/read-all", { method: "POST" }),
 
   // Settings, Logs, Backup
-  getSettings: () => request<{ settings: AppSettingsDTO }>("/api/settings"),
+  getSettings: () =>
+    request<{
+      settings: AppSettingsDTO;
+      emailStatus?: import("../shared/types").EmailStatusDTO;
+      lastCleanupAt?: string | null;
+    }>("/api/settings"),
   updateSettings: (patch: Partial<AppSettingsDTO>) =>
-    request<{ settings: AppSettingsDTO }>("/api/settings", {
-      method: "PATCH",
-      body: JSON.stringify(patch)
-    }),
+    request<{ settings: AppSettingsDTO; emailStatus?: import("../shared/types").EmailStatusDTO }>(
+      "/api/settings",
+      {
+        method: "PATCH",
+        body: JSON.stringify(patch)
+      }
+    ),
+  sendTestEmail: () =>
+    request<{ ok: boolean; sentAt?: string; error?: string; emailStatus?: import("../shared/types").EmailStatusDTO }>(
+      "/api/settings/test-email",
+      { method: "POST" }
+    ),
   getLogs: (limit = 100) => request<{ logs: AppLogDTO[] }>(`/api/settings/logs?limit=${limit}`),
   restoreBackup: (payload: Record<string, unknown>) =>
     request<{ ok: boolean; note?: string; restored?: Record<string, number | boolean> }>("/api/settings/restore", {

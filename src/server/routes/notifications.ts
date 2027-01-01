@@ -36,8 +36,15 @@ notificationsRouter.get("/", async (_req, res) => {
   });
 });
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 notificationsRouter.post("/:id/read", async (req, res) => {
-  await query(`UPDATE notifications SET read_at = NOW() WHERE id = $1`, [String(req.params.id)]);
+  const id = String(req.params.id);
+  if (!UUID_RE.test(id)) {
+    res.status(400).json({ error: "Invalid notification ID." });
+    return;
+  }
+  await query(`UPDATE notifications SET read_at = NOW() WHERE id = $1`, [id]);
   res.json({ ok: true });
 });
 

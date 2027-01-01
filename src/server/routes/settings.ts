@@ -2,6 +2,12 @@ import { Router } from "express";
 import { z } from "zod";
 import { requireAuth } from "../auth.js";
 import { query, withTransaction } from "../db.js";
+import {
+  DEFAULT_EMAIL_NOTIFICATION_FILTERS,
+  getEmailStatus,
+  normalizeEmailFilters,
+  sendTestEmail
+} from "../email.js";
 import type { AppLogDTO, AppSettingsDTO } from "../../shared/types.js";
 
 export const settingsRouter = Router();
@@ -13,14 +19,38 @@ const DEFAULT_SETTINGS: AppSettingsDTO = {
   autoCleanupEnabled: false,
   autoCleanupDays: 7,
   automationGlobalPaused: false,
-  browserNotificationsEnabled: false
+  browserNotificationsEnabled: false,
+  emailNotifications: { ...DEFAULT_EMAIL_NOTIFICATION_FILTERS }
 };
 
+function mergeSettings(raw: Partial<AppSettingsDTO> | undefined): AppSettingsDTO {
+  return {
+    ...DEFAULT_SETTINGS,
+    ...(raw ?? {}),
+    emailNotifications: normalizeEmailFilters(raw?.emailNotifications)
+  };
+}
+
 settingsRouter.get("/", async (_req, res) => {
-  const result = await query<{ value_json: Partial<AppSettingsDTO> }>(
-    `SELECT value_json FROM app_settings WHERE key = 'general'`
-  );
-  res.json({ settings: { ...DEFAULT_SETTINGS, ...(result.rows[0]?.value_json ?? {}) } });
+  const [result, schedResult, emailStatus] = await Promise.all([
+    query<{ value_json: Partial<AppSettingsDTO> }>(
+      `SELECT value_json FROM app_settings WHERE key = 'general'`
+    ),
+    query<{ value_json: { lastCleanupAt?: string | null } | null }>(
+      `SELECT value_json FROM app_settings WHERE key = 'scheduler_status'`
+    ),
+    getEmailStatus()
+  ]);
+  const lastCleanupAt = schedResult.rows[0]?.value_json?.lastCleanupAt ?? null;
+  res.json({ settings: mergeSettings(result.rows[0]?.value_json), emailStatus, lastCleanupAt });
+});
+
+const emailFiltersSchema = z.object({
+  failed: z.boolean().optional(),
+  reconnect: z.boolean().optional(),
+  automation: z.boolean().optional(),
+  published: z.boolean().optional(),
+  info: z.boolean().optional()
 });
 
 const patchSchema = z.object({
@@ -29,7 +59,8 @@ const patchSchema = z.object({
   autoCleanupEnabled: z.boolean().optional(),
   autoCleanupDays: z.number().int().min(0).max(365).optional(),
   automationGlobalPaused: z.boolean().optional(),
-  browserNotificationsEnabled: z.boolean().optional()
+  browserNotificationsEnabled: z.boolean().optional(),
+  emailNotifications: emailFiltersSchema.optional()
 });
 
 settingsRouter.patch("/", async (req, res) => {
@@ -48,14 +79,37 @@ settingsRouter.patch("/", async (req, res) => {
   const existing = await query<{ value_json: Partial<AppSettingsDTO> }>(
     `SELECT value_json FROM app_settings WHERE key = 'general'`
   );
-  const merged = { ...DEFAULT_SETTINGS, ...(existing.rows[0]?.value_json ?? {}), ...parsed.data };
+  const current = mergeSettings(existing.rows[0]?.value_json);
+  const merged: AppSettingsDTO = {
+    ...current,
+    ...parsed.data,
+    emailNotifications: normalizeEmailFilters({
+      ...current.emailNotifications,
+      ...(parsed.data.emailNotifications ?? {})
+    })
+  };
   await query(
     `INSERT INTO app_settings (key, value_json, updated_at)
      VALUES ('general', $1::jsonb, NOW())
      ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
     [JSON.stringify(merged)]
   );
-  res.json({ settings: merged });
+  const emailStatus = await getEmailStatus();
+  res.json({ settings: merged, emailStatus });
+});
+
+settingsRouter.post("/test-email", async (_req, res) => {
+  const result = await sendTestEmail();
+  if (result.ok) {
+    res.json({ ok: true, sentAt: result.sentAt, emailStatus: result.status });
+    return;
+  }
+  const statusCode = result.status.configured ? 502 : 400;
+  res.status(statusCode).json({
+    ok: false,
+    error: result.error || "Failed to send test email.",
+    emailStatus: result.status
+  });
 });
 
 // Downloadable sanitized logs (NO tokens or secrets)
@@ -140,7 +194,7 @@ settingsRouter.get("/backup", async (_req, res) => {
     version: 3,
     exportedAt: new Date().toISOString(),
     note: "Tokens and account credentials are strictly excluded from Relay backups. Restored automation rules start paused with no attached accounts.",
-    settings: settingsRes.rows[0]?.value_json ?? DEFAULT_SETTINGS,
+    settings: mergeSettings(settingsRes.rows[0]?.value_json),
     folders: foldersRes.rows,
     templates: templatesRes.rows,
     scheduleSlots: slotsRes.rows,
@@ -223,6 +277,14 @@ settingsRouter.post("/restore", async (req, res) => {
         const check = patchSchema.shape.browserNotificationsEnabled.safeParse(raw.browserNotificationsEnabled);
         if (check.success && check.data !== undefined) next.browserNotificationsEnabled = check.data;
         else warnings.push(`Ignored invalid settings.browserNotificationsEnabled; used default.`);
+      }
+      if (raw.emailNotifications !== undefined) {
+        const check = emailFiltersSchema.safeParse(raw.emailNotifications);
+        if (check.success && check.data !== undefined) {
+          next.emailNotifications = normalizeEmailFilters(check.data);
+        } else {
+          warnings.push(`Ignored invalid settings.emailNotifications; used defaults.`);
+        }
       }
       await client.query(
         `INSERT INTO app_settings (key, value_json, updated_at)

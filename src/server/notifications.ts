@@ -1,4 +1,5 @@
 import { query } from "./db.js";
+import { forwardNotificationEmail } from "./email.js";
 import type { NotificationDTO } from "../shared/types.js";
 
 export async function createNotification(input: {
@@ -15,5 +16,9 @@ export async function createNotification(input: {
     );
   } catch {
     // Non-fatal
+    return;
   }
+
+  // Fire-and-forget email forwarding: never blocks, delays, or fails callers
+  void forwardNotificationEmail(input).catch(() => undefined);
 }
