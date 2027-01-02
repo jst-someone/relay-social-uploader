@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import nodemailer from "nodemailer";
-import { config, getMissingSmtpEnvVars, type AppConfig } from "./config.js";
+import { config, getEmailDeliveryState, type AppConfig } from "./config.js";
 import { query } from "./db.js";
 import { redactSecrets, recordLog } from "./logger.js";
 import type {
@@ -76,6 +76,24 @@ let memoryStatus: PersistedEmailStatus = {
   lastErrorAt: null
 };
 
+class EmailAuthError extends Error {
+  readonly isAuthError = true;
+  readonly isWebhookAuth: boolean;
+  constructor(message: string, isWebhookAuth = false) {
+    super(message);
+    this.name = "EmailAuthError";
+    this.isWebhookAuth = isWebhookAuth;
+  }
+}
+
+class NonRetryableEmailError extends Error {
+  readonly noRetry = true;
+  constructor(message: string) {
+    super(message);
+    this.name = "NonRetryableEmailError";
+  }
+}
+
 export function mapKindToEmailCategory(kind: NotificationDTO["kind"]): MailCategory {
   switch (kind) {
     case "failure":
@@ -123,7 +141,11 @@ export function maskEmailAddress(email: string): string | null {
   return `${local[0]}***${local[local.length - 1]}@${domain}`;
 }
 
-export function stripSensitiveContent(input: string, smtp?: AppConfig["smtp"]): string {
+export function stripSensitiveContent(
+  input: string,
+  smtp?: AppConfig["smtp"],
+  webhook?: AppConfig["gmailWebhook"]
+): string {
   let out = input;
   // Strip signed media URLs / URLs carrying query auth parameters
   out = out.replace(
@@ -138,11 +160,20 @@ export function stripSensitiveContent(input: string, smtp?: AppConfig["smtp"]): 
   if (pass && pass.length >= 2) {
     out = out.split(pass).join("[REDACTED]");
   }
+  const whSecret = webhook?.secret ?? config.gmailWebhook.secret;
+  if (whSecret && whSecret.length >= 4) {
+    out = out.split(whSecret).join("[REDACTED]");
+  }
+  const whUrl = webhook?.url ?? config.gmailWebhook.url;
+  if (whUrl && whUrl.length >= 8) {
+    out = out.split(whUrl).join("[REDACTED_WEBHOOK_URL]");
+  }
   return out;
 }
 
 export function isSmtpAuthError(err: unknown): boolean {
   if (!err || typeof err !== "object") return false;
+  if (err instanceof EmailAuthError) return true;
   const obj = err as { responseCode?: unknown; code?: unknown; message?: unknown; response?: unknown };
   if (obj.responseCode === 535) return true;
   if (typeof obj.code === "string" && obj.code.toUpperCase() === "EAUTH") return true;
@@ -150,12 +181,24 @@ export function isSmtpAuthError(err: unknown): boolean {
   return /\b535\b|invalid login|username and password not accepted|badcredentials/i.test(combined);
 }
 
-export function sanitizeSmtpError(err: unknown, smtp?: AppConfig["smtp"]): string {
+function shouldSkipRetry(err: unknown): boolean {
+  if (isSmtpAuthError(err)) return true;
+  return err instanceof NonRetryableEmailError;
+}
+
+export function sanitizeSmtpError(
+  err: unknown,
+  smtp?: AppConfig["smtp"],
+  webhook?: AppConfig["gmailWebhook"]
+): string {
+  if (err instanceof EmailAuthError && err.isWebhookAuth) {
+    return "Webhook authentication failed — check GMAIL_WEBHOOK_SECRET";
+  }
   if (isSmtpAuthError(err)) {
     return "SMTP authentication failed (535) — check SMTP_USER/SMTP_PASS (App Password)";
   }
-  const raw = err instanceof Error ? err.message : String(err ?? "Unknown SMTP error");
-  let clean = stripSensitiveContent(raw, smtp);
+  const raw = err instanceof Error ? err.message : String(err ?? "Unknown email error");
+  let clean = stripSensitiveContent(raw, smtp, webhook);
   const user = smtp?.user ?? config.smtp.user;
   const to = smtp?.to ?? config.smtp.to;
   const from = smtp?.from ?? config.smtp.from;
@@ -165,7 +208,7 @@ export function sanitizeSmtpError(err: unknown, smtp?: AppConfig["smtp"]): strin
     }
   }
   clean = clean.replace(/\s+/g, " ").trim();
-  return (clean || "Unknown SMTP error").slice(0, 240);
+  return (clean || "Unknown email error").slice(0, 240);
 }
 
 function escapeHtml(text: string): string {
@@ -211,17 +254,20 @@ export function buildNotificationEmail(
   opts: {
     appUrl: string;
     smtp: AppConfig["smtp"];
+    webhook?: AppConfig["gmailWebhook"];
     now?: Date;
     collapsedCount?: number;
   }
 ): EmailMessage {
   const now = opts.now ?? new Date();
   const isFailure = input.kind === "failure" || input.kind === "needs_check";
-  const cleanTitle = sanitizeHeaderLine(stripSensitiveContent(input.title, opts.smtp)).slice(0, 140);
+  const cleanTitle = sanitizeHeaderLine(
+    stripSensitiveContent(input.title, opts.smtp, opts.webhook)
+  ).slice(0, 140);
   const subjectPrefix = isFailure && !/^FAILED\s*:/i.test(cleanTitle) ? "FAILED: " : "";
   const subject = `[Relay Studio] ${subjectPrefix}${cleanTitle}`;
 
-  const cleanMessage = stripSensitiveContent(input.message, opts.smtp).slice(0, 1200);
+  const cleanMessage = stripSensitiveContent(input.message, opts.smtp, opts.webhook).slice(0, 1200);
   const timestamp = formatKolkataTimestamp(now);
   const baseUrl = opts.appUrl.replace(/\/+$/, "");
   const historyUrl = `${baseUrl}/history`;
@@ -238,7 +284,7 @@ export function buildNotificationEmail(
     `Time (Asia/Kolkata): ${timestamp}`
   ];
   if (input.videoId) {
-    lines.push(`Video ID: ${stripSensitiveContent(input.videoId, opts.smtp)}`);
+    lines.push(`Video ID: ${stripSensitiveContent(input.videoId, opts.smtp, opts.webhook)}`);
   }
   if (collapsedNote) {
     lines.push("", collapsedNote);
@@ -254,7 +300,7 @@ export function buildNotificationEmail(
     `<tr><td style="padding:2px 12px 2px 0;font-weight:600">Time</td><td style="padding:2px 0">${escapeHtml(timestamp)}</td></tr>`,
     ...(input.videoId
       ? [
-          `<tr><td style="padding:2px 12px 2px 0;font-weight:600">Video ID</td><td style="padding:2px 0;font-family:monospace">${escapeHtml(stripSensitiveContent(input.videoId, opts.smtp))}</td></tr>`
+          `<tr><td style="padding:2px 12px 2px 0;font-weight:600">Video ID</td><td style="padding:2px 0;font-family:monospace">${escapeHtml(stripSensitiveContent(input.videoId, opts.smtp, opts.webhook))}</td></tr>`
         ]
       : []),
     `</table>`,
@@ -306,10 +352,98 @@ function getOrCreateTransporter(smtp: AppConfig["smtp"]): MailTransport {
   return transporter;
 }
 
+/**
+ * HTTPS transport for a Google Apps Script Web App (`doPost(e)`).
+ * Works on Render Free (uses port 443 instead of blocked SMTP ports 25/465/587).
+ * Secret is sent in the JSON body because Apps Script Web Apps do not expose custom headers.
+ */
+export function createWebhookTransport(
+  webhook: AppConfig["gmailWebhook"],
+  fetchImpl: typeof fetch = fetch,
+  timeoutMs = SMTP_TIMEOUT_MS
+): MailTransport {
+  return {
+    async sendMail(message: EmailMessage): Promise<void> {
+      let parsedUrl: URL;
+      try {
+        parsedUrl = new URL(webhook.url.trim());
+      } catch {
+        throw new NonRetryableEmailError("Invalid GMAIL_WEBHOOK_URL — must be a valid https:// URL");
+      }
+      if (parsedUrl.protocol !== "https:") {
+        throw new NonRetryableEmailError("GMAIL_WEBHOOK_URL must use https://");
+      }
+
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+      let res: Response;
+      let rawBody: string;
+      try {
+        res = await fetchImpl(parsedUrl.toString(), {
+          method: "POST",
+          redirect: "follow",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            secret: webhook.secret,
+            to: message.to || undefined,
+            subject: message.subject,
+            text: message.text,
+            html: message.html
+          }),
+          signal: controller.signal
+        });
+        rawBody = await res.text();
+      } catch (err) {
+        if (err instanceof Error && err.name === "AbortError") {
+          throw new Error(`Gmail webhook timed out after ${timeoutMs}ms`);
+        }
+        throw err;
+      } finally {
+        clearTimeout(timer);
+      }
+
+      if (res.status === 401 || res.status === 403) {
+        throw new EmailAuthError(
+          "Webhook authentication failed — check GMAIL_WEBHOOK_SECRET",
+          true
+        );
+      }
+      if (!res.ok) {
+        throw new Error(`Gmail webhook returned HTTP ${res.status}`);
+      }
+
+      const trimmed = rawBody.trim();
+      if (!trimmed) return;
+      if (/^<!doctype\s+html|^<html/i.test(trimmed)) {
+        throw new NonRetryableEmailError(
+          "Webhook returned HTML instead of JSON — set Apps Script Web App access to 'Anyone' and redeploy"
+        );
+      }
+
+      let data: unknown;
+      try {
+        data = JSON.parse(trimmed);
+      } catch {
+        throw new Error("Gmail webhook returned invalid JSON response");
+      }
+
+      if (data && typeof data === "object" && "ok" in data && (data as { ok?: unknown }).ok === false) {
+        const errMsg = String((data as { error?: unknown }).error ?? "Webhook rejected request");
+        if (/unauth|forbidden|invalid secret|wrong secret|bad secret|\b401\b|\b403\b/i.test(errMsg)) {
+          throw new EmailAuthError(
+            "Webhook authentication failed — check GMAIL_WEBHOOK_SECRET",
+            true
+          );
+        }
+        throw new Error(`Gmail webhook error: ${errMsg}`);
+      }
+    }
+  };
+}
+
 function pruneDedupeMap(nowMs: number): void {
   for (const [k, entry] of dedupeMap) {
     if (nowMs - entry.firstSentAt >= EMAIL_DEDUPE_WINDOW_MS) {
-      // Keep expired entries with suppressedCount > 0 only until map grows too large
       if (dedupeMap.size > EMAIL_DEDUPE_MAX_ENTRIES || nowMs - entry.firstSentAt >= EMAIL_DEDUPE_WINDOW_MS * 6) {
         dedupeMap.delete(k);
       }
@@ -359,7 +493,7 @@ async function sendWithTimeout(transport: MailTransport, message: EmailMessage, 
       transport.sendMail(message),
       new Promise<never>((_, reject) => {
         timer = setTimeout(() => {
-          reject(new Error(`SMTP send timed out after ${timeoutMs}ms`));
+          reject(new Error(`Email send timed out after ${timeoutMs}ms`));
         }, timeoutMs);
       })
     ]);
@@ -385,8 +519,12 @@ async function persistEmailStatus(patch: Partial<PersistedEmailStatus>, persist 
   }
 }
 
-export async function getEmailStatus(smtp = config.smtp): Promise<EmailStatusDTO> {
-  const missing = getMissingSmtpEnvVars(smtp);
+export async function getEmailStatus(
+  smtp = config.smtp,
+  gmailWebhook = config.gmailWebhook
+): Promise<EmailStatusDTO> {
+  const state = getEmailDeliveryState(smtp, gmailWebhook);
+  const configured = state.mode !== null && state.missing.length === 0;
   let status = memoryStatus;
   if (!status.lastSentAt && !status.lastErrorAt) {
     try {
@@ -407,10 +545,18 @@ export async function getEmailStatus(smtp = config.smtp): Promise<EmailStatusDTO
       // Non-fatal
     }
   }
+  const recipientMasked = configured
+    ? smtp.to.trim()
+      ? maskEmailAddress(smtp.to)
+      : state.mode === "webhook"
+        ? "Apps Script Gmail account"
+        : null
+    : null;
   return {
-    configured: missing.length === 0,
-    missing,
-    recipientMasked: missing.length === 0 ? maskEmailAddress(smtp.to) : null,
+    configured,
+    mode: state.mode,
+    missing: state.missing,
+    recipientMasked,
     lastSentAt: status.lastSentAt,
     lastError: status.lastError,
     lastErrorAt: status.lastErrorAt
@@ -430,6 +576,8 @@ async function loadEmailFiltersFromDb(): Promise<EmailNotificationFilters> {
 
 export interface SendMailDeps {
   smtp?: AppConfig["smtp"];
+  webhook?: AppConfig["gmailWebhook"];
+  fetchImpl?: typeof fetch;
   appUrl?: string;
   transport?: MailTransport;
   filters?: EmailNotificationFilters;
@@ -452,11 +600,17 @@ export interface EmailSendResult {
 
 async function executeSendWithRetry(
   message: EmailMessage,
+  mode: "webhook" | "smtp",
   smtp: AppConfig["smtp"],
+  webhook: AppConfig["gmailWebhook"],
   deps: SendMailDeps
 ): Promise<{ ok: true; attempts: number; sentAt: string } | { ok: false; attempts: number; error: string }> {
-  const transport = deps.transport ?? getOrCreateTransporter(smtp);
   const timeoutMs = deps.timeoutMs ?? SMTP_TIMEOUT_MS;
+  const transport =
+    deps.transport ??
+    (mode === "webhook"
+      ? createWebhookTransport(webhook, deps.fetchImpl ?? fetch, timeoutMs)
+      : getOrCreateTransporter(smtp));
   const retryDelayMs = deps.retryDelayMs ?? EMAIL_RETRY_DELAY_MS;
   const persist = deps.persistStatus ?? true;
 
@@ -472,15 +626,14 @@ async function executeSendWithRetry(
       return { ok: true, attempts, sentAt };
     } catch (err) {
       lastErr = err;
-      // Never retry authentication failures (535 / EAUTH)
-      if (isSmtpAuthError(err)) break;
+      if (shouldSkipRetry(err)) break;
       if (attempts < 2 && retryDelayMs > 0) {
         await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
       }
     }
   }
 
-  const sanitized = sanitizeSmtpError(lastErr, smtp);
+  const sanitized = sanitizeSmtpError(lastErr, smtp, webhook);
   const errAt = new Date(deps.nowMs ?? Date.now()).toISOString();
   await persistEmailStatus(
     {
@@ -502,8 +655,9 @@ export async function forwardNotificationEmail(
   deps: SendMailDeps = {}
 ): Promise<EmailSendResult> {
   const smtp = deps.smtp ?? config.smtp;
-  const missing = getMissingSmtpEnvVars(smtp);
-  if (missing.length > 0) {
+  const webhook = deps.webhook ?? config.gmailWebhook;
+  const state = getEmailDeliveryState(smtp, webhook);
+  if (!state.mode || state.missing.length > 0) {
     return { sent: false, skippedReason: "not_configured", attempts: 0 };
   }
 
@@ -525,11 +679,12 @@ export async function forwardNotificationEmail(
   const message = buildNotificationEmail(input, {
     appUrl: deps.appUrl ?? config.appUrl,
     smtp,
+    webhook,
     now: new Date(deps.nowMs ?? Date.now()),
     collapsedCount
   });
 
-  const result = await executeSendWithRetry(message, smtp, deps);
+  const result = await executeSendWithRetry(message, state.mode, smtp, webhook, deps);
   if (result.ok) {
     return {
       sent: true,
@@ -553,31 +708,35 @@ export async function sendTestEmail(deps: SendMailDeps = {}): Promise<{
   status: EmailStatusDTO;
 }> {
   const smtp = deps.smtp ?? config.smtp;
-  const missing = getMissingSmtpEnvVars(smtp);
-  if (missing.length > 0) {
-    const status = await getEmailStatus(smtp);
+  const webhook = deps.webhook ?? config.gmailWebhook;
+  const state = getEmailDeliveryState(smtp, webhook);
+  if (!state.mode || state.missing.length > 0) {
+    const status = await getEmailStatus(smtp, webhook);
     return {
       ok: false,
-      error: `Email notifications are not configured. Missing: ${missing.join(", ")}`,
+      error: `Email notifications are not configured. Missing: ${state.missing.join(", ")}`,
       status
     };
   }
 
+  const modeLabel =
+    state.mode === "webhook" ? "Google Apps Script (HTTPS)" : "Gmail SMTP";
   const message = buildNotificationEmail(
     {
       kind: "info",
       title: "Test email notification",
-      message: "Gmail SMTP is configured correctly. Relay Studio alerts will arrive at this address."
+      message: `${modeLabel} is configured correctly. Relay Studio alerts will arrive at this address.`
     },
     {
       appUrl: deps.appUrl ?? config.appUrl,
       smtp,
+      webhook,
       now: new Date(deps.nowMs ?? Date.now())
     }
   );
 
-  const result = await executeSendWithRetry(message, smtp, deps);
-  const status = await getEmailStatus(smtp);
+  const result = await executeSendWithRetry(message, state.mode, smtp, webhook, deps);
+  const status = await getEmailStatus(smtp, webhook);
   if (result.ok) {
     return { ok: true, sentAt: result.sentAt, status };
   }

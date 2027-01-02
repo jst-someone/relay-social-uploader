@@ -367,15 +367,15 @@ export function SettingsPage({
         </div>
       </div>
 
-      {/* Email Notifications (Gmail SMTP) */}
+      {/* Email Notifications (Gmail HTTPS Webhook / SMTP) */}
       <div className="studio-card p-5 space-y-4">
         <div className="flex flex-wrap items-start justify-between gap-3">
           <div className="flex items-start gap-2.5">
             <Mail className="h-4 w-4 text-ink-secondary mt-0.5 shrink-0" />
             <div>
-              <h2 className="text-sm font-semibold text-ink">Email notifications (Gmail SMTP)</h2>
+              <h2 className="text-sm font-semibold text-ink">Email notifications</h2>
               <p className="text-xs text-ink-muted">
-                Forwards in-site alerts to Gmail even when Relay Studio is closed. Configured via Render environment variables only.
+                Forwards in-site alerts to Gmail even when Relay Studio is closed. Uses Google Apps Script (HTTPS) on Render Free, or Gmail SMTP on paid/local setups.
               </p>
             </div>
           </div>
@@ -389,7 +389,9 @@ export function SettingsPage({
             {!loaded
               ? "Checking..."
               : emailStatus?.configured
-                ? "Configured"
+                ? emailStatus.mode === "webhook"
+                  ? "Configured (HTTPS)"
+                  : "Configured (SMTP)"
                 : "Not configured"}
           </span>
         </div>
@@ -400,7 +402,10 @@ export function SettingsPage({
           ) : emailStatus?.configured ? (
             <>
               <p className="text-ink">
-                Status: <span className="font-medium text-emerald-500">Email notifications active</span>
+                Status:{" "}
+                <span className="font-medium text-emerald-500">
+                  Active ({emailStatus.mode === "webhook" ? "Google Apps Script HTTPS" : "Gmail SMTP"})
+                </span>
                 {emailStatus.recipientMasked ? (
                   <>
                     {" "}
@@ -423,10 +428,10 @@ export function SettingsPage({
             <>
               <p className="font-medium text-ink">Email notifications: not configured</p>
               <p className="text-ink-muted">
-                In-site notifications continue working normally. Set these environment variables on Render to enable Gmail alerts:
+                In-site notifications continue working normally. Set these environment variables on Render to enable Gmail alerts (use Google Apps Script on Render Free — SMTP ports 25/465/587 are blocked on free plans):
               </p>
               <p className="font-mono text-[11px] text-amber-500">
-                Missing: {emailStatus?.missing.length ? emailStatus.missing.join(", ") : "SMTP_USER, SMTP_PASS, NOTIFY_EMAIL_TO"}
+                Missing: {emailStatus?.missing.length ? emailStatus.missing.join(", ") : "GMAIL_WEBHOOK_URL, GMAIL_WEBHOOK_SECRET"}
               </p>
             </>
           )}

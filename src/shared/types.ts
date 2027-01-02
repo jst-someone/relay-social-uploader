@@ -343,6 +343,7 @@ export interface EmailNotificationFilters {
 
 export interface EmailStatusDTO {
   configured: boolean;
+  mode?: "webhook" | "smtp" | null;
   missing: string[];
   recipientMasked: string | null;
   lastSentAt: string | null;

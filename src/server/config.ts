@@ -53,6 +53,10 @@ export interface AppConfig {
     to: string;
     from: string;
   };
+  gmailWebhook: {
+    url: string;
+    secret: string;
+  };
   enableAnalyticsScopes: boolean;
   r2CleanupDays: number;
 }
@@ -164,6 +168,10 @@ export function loadConfig(): AppConfig {
       to: (process.env.NOTIFY_EMAIL_TO || "").trim(),
       from: (process.env.NOTIFY_EMAIL_FROM || "").trim()
     },
+    gmailWebhook: {
+      url: (process.env.GMAIL_WEBHOOK_URL || "").trim(),
+      secret: process.env.GMAIL_WEBHOOK_SECRET || ""
+    },
     enableAnalyticsScopes: process.env.ENABLE_ANALYTICS_SCOPES === "true",
     r2CleanupDays: parseCleanupDays(process.env.B2_CLEANUP_DAYS || process.env.R2_CLEANUP_DAYS, 7)
   };
@@ -181,6 +189,25 @@ export function getMissingSmtpEnvVars(smtp = config.smtp): string[] {
 
 export function isSmtpConfigured(smtp = config.smtp): boolean {
   return getMissingSmtpEnvVars(smtp).length === 0;
+}
+
+export function getEmailDeliveryState(
+  smtp = config.smtp,
+  gmailWebhook = config.gmailWebhook
+): { mode: "webhook" | "smtp" | null; missing: string[] } {
+  const webhookUrl = gmailWebhook.url.trim();
+  const webhookSecret = gmailWebhook.secret;
+  if (webhookUrl || webhookSecret) {
+    const missing: string[] = [];
+    if (!webhookUrl) missing.push("GMAIL_WEBHOOK_URL");
+    if (!webhookSecret) missing.push("GMAIL_WEBHOOK_SECRET");
+    return { mode: "webhook", missing };
+  }
+  const hasAnySmtp = Boolean(smtp.user.trim() || smtp.pass || smtp.to.trim());
+  if (hasAnySmtp) {
+    return { mode: "smtp", missing: getMissingSmtpEnvVars(smtp) };
+  }
+  return { mode: null, missing: ["GMAIL_WEBHOOK_URL", "GMAIL_WEBHOOK_SECRET"] };
 }
 
 export function getRedirectUri(provider: "google" | "facebook" | "instagram" | "tiktok"): string {

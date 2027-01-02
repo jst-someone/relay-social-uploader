@@ -377,3 +377,148 @@ test("formatFromHeader handles angle-bracketed NOTIFY_EMAIL_FROM and email.ts av
   const notifRouteSrc = fs.readFileSync(path.join(process.cwd(), "src/server/routes/notifications.ts"), "utf8");
   assert.match(notifRouteSrc, /UUID_RE\.test\(id\)/);
 });
+
+test("Google Apps Script webhook: state detection, successful HTTPS POST, secret stripping", async () => {
+  resetEmailDedupeForTests();
+  const { getEmailDeliveryState } = await import("../src/server/config.js");
+
+  const SAMPLE_WEBHOOK: AppConfig["gmailWebhook"] = {
+    url: "https://script.google.com/macros/s/AKfycbx-test/exec",
+    secret: "whsec-super-secret-value-123456"
+  };
+
+  assert.deepEqual(getEmailDeliveryState(EMPTY_SMTP, SAMPLE_WEBHOOK), {
+    mode: "webhook",
+    missing: []
+  });
+  assert.deepEqual(
+    getEmailDeliveryState(EMPTY_SMTP, { ...SAMPLE_WEBHOOK, secret: "" }),
+    { mode: "webhook", missing: ["GMAIL_WEBHOOK_SECRET"] }
+  );
+  assert.deepEqual(getEmailDeliveryState(SAMPLE_SMTP, { url: "", secret: "" }), {
+    mode: "smtp",
+    missing: []
+  });
+  assert.deepEqual(getEmailDeliveryState(EMPTY_SMTP, { url: "", secret: "" }), {
+    mode: null,
+    missing: ["GMAIL_WEBHOOK_URL", "GMAIL_WEBHOOK_SECRET"]
+  });
+
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+  const mockFetch = (async (url: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(url), init: init ?? {} });
+    return new Response(JSON.stringify({ ok: true }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  const res = await forwardNotificationEmail(
+    {
+      kind: "failure",
+      title: "youtube upload failed",
+      message: `Oops secret ${SAMPLE_WEBHOOK.secret} leaked in message`
+    },
+    {
+      smtp: EMPTY_SMTP,
+      webhook: SAMPLE_WEBHOOK,
+      fetchImpl: mockFetch,
+      appUrl: "https://relay-social-uploader.onrender.com",
+      filters: DEFAULT_EMAIL_NOTIFICATION_FILTERS,
+      persistStatus: false
+    }
+  );
+
+  assert.equal(res.sent, true);
+  assert.equal(res.attempts, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, SAMPLE_WEBHOOK.url);
+  assert.equal(calls[0].init.method, "POST");
+  assert.equal(calls[0].init.redirect, "follow");
+
+  const payload = JSON.parse(String(calls[0].init.body)) as Record<string, unknown>;
+  assert.equal(payload.secret, SAMPLE_WEBHOOK.secret);
+  assert.equal(payload.subject, "[Relay Studio] FAILED: youtube upload failed");
+  assert.ok(!String(payload.text).includes(SAMPLE_WEBHOOK.secret));
+  assert.ok(!String(payload.html).includes(SAMPLE_WEBHOOK.secret));
+
+  const status = await getEmailStatus(EMPTY_SMTP, SAMPLE_WEBHOOK);
+  assert.equal(status.configured, true);
+  assert.equal(status.mode, "webhook");
+  assert.equal(status.recipientMasked, "Apps Script Gmail account");
+});
+
+test("Google Apps Script webhook: handles HTTP 200 unauthorized JSON, HTML response, and non-HTTPS URL without retrying", async () => {
+  const SAMPLE_WEBHOOK: AppConfig["gmailWebhook"] = {
+    url: "https://script.google.com/macros/s/AKfycbx-test/exec",
+    secret: "whsec-wrong-secret-123456"
+  };
+
+  // 1) Apps Script returns HTTP 200 with { ok: false, error: "Unauthorized" }
+  resetEmailDedupeForTests();
+  let authCalls = 0;
+  const authLogged: string[] = [];
+  const authFetch = (async () => {
+    authCalls += 1;
+    return new Response(JSON.stringify({ ok: false, error: "Unauthorized" }), {
+      status: 200,
+      headers: { "Content-Type": "application/json" }
+    });
+  }) as typeof fetch;
+
+  const authRes = await sendTestEmail({
+    smtp: EMPTY_SMTP,
+    webhook: SAMPLE_WEBHOOK,
+    fetchImpl: authFetch,
+    retryDelayMs: 0,
+    persistStatus: false,
+    logError: (m) => authLogged.push(m)
+  });
+  assert.equal(authRes.ok, false);
+  assert.equal(authCalls, 1, "Webhook auth error must not retry");
+  assert.match(authRes.error ?? "", /check GMAIL_WEBHOOK_SECRET/);
+  assert.ok(!authLogged[0].includes(SAMPLE_WEBHOOK.secret));
+
+  // 2) Deployed as "Only myself" -> returns HTML sign-in page
+  resetEmailDedupeForTests();
+  let htmlCalls = 0;
+  const htmlFetch = (async () => {
+    htmlCalls += 1;
+    return new Response("<!doctype html><html><body>Sign in</body></html>", {
+      status: 200,
+      headers: { "Content-Type": "text/html" }
+    });
+  }) as typeof fetch;
+
+  const htmlRes = await sendTestEmail({
+    smtp: EMPTY_SMTP,
+    webhook: SAMPLE_WEBHOOK,
+    fetchImpl: htmlFetch,
+    retryDelayMs: 0,
+    persistStatus: false,
+    logError: () => undefined
+  });
+  assert.equal(htmlRes.ok, false);
+  assert.equal(htmlCalls, 1, "HTML login page error must not retry");
+  assert.match(htmlRes.error ?? "", /access to 'Anyone'/);
+
+  // 3) Reject non-HTTPS URL without calling fetch
+  resetEmailDedupeForTests();
+  let httpCalls = 0;
+  const httpFetch = (async () => {
+    httpCalls += 1;
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  }) as typeof fetch;
+
+  const httpRes = await sendTestEmail({
+    smtp: EMPTY_SMTP,
+    webhook: { ...SAMPLE_WEBHOOK, url: "http://script.google.com/macros/s/test/exec" },
+    fetchImpl: httpFetch,
+    retryDelayMs: 0,
+    persistStatus: false,
+    logError: () => undefined
+  });
+  assert.equal(httpRes.ok, false);
+  assert.equal(httpCalls, 0);
+  assert.match(httpRes.error ?? "", /must use https:\/\//);
+});
